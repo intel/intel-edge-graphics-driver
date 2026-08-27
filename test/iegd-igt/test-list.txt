@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright (c) 2026 Intel Corporation
+
+get_info_api
+alloc_bo_api
+free_bo_api
+import_bo_api
+exec_queue_create_api
+exec_queue_destroy_api
+exec_batchbuffer_api
+core_module_load
+core_exec_queue
+sec_privilege
+sec_param_validation
+sec_memory
+sec_resource_limits
+sec_zombie_context
+sec_exec_bounds
+sec_sharing
+sec_wait_seqno
+sched_preempt_clean
+display_initialization
+get_display_info_api
+page_flip_api
+wait_page_flip_api
+set_mode_api
+debug_wedge_api
+configurator

@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: MIT
+/*
+ * Copyright © 2026 Intel Corporation
+ *
+ * GT frequency management (HAL layer) for the IEGD driver.
+ *
+ * Mirrors the frequency I/O paths from xe_guc_pc.c in the Xe reference
+ * driver, adapted for IEGD's non-DRM architecture.
+ *
+ * Frequency read paths:
+ *   act_freq - MMIO MTL_MIRROR_TARGET_WP1 (CAGF field)
+ *   cur_freq - MMIO RPNSWREQ (REQ_RATIO_MASK field)
+ *   rp0/rpn  - MMIO MTL_RP_STATE_CAP fused values
+ *   rpe      - MMIO MTL_GT_RPE_FREQUENCY
+ *
+ * Frequency write paths (min/max policy):
+ *   SLPC H2G PARAMETER_SET action, params 6 (min) and 7 (max)
+ *
+ * All register values use: MHz = raw * 50 / 3
+ */
+
+#include "oal.h"
+#include "hal.h"
+#include "guc_ct.h"
+#include "buffer.h"
+#include "iegd.h"
+#include "guc_pc.h"
+#include "regs/xe_gt_regs.h"
+#include "regs/xe_display_regs.h"
+
+/* -------------------------------------------------------------------------
+ * Frequency encoding (matches Xe xe_guc_pc.c)
+ * -------------------------------------------------------------------------
+ */
+#define GT_FREQUENCY_MULTIPLIER 50
+#define GT_FREQUENCY_SCALER 3
+
+static u32 decode_freq(u32 raw) { return DIV_ROUND_CLOSEST(raw * GT_FREQUENCY_MULTIPLIER, GT_FREQUENCY_SCALER); }
+
+/* -------------------------------------------------------------------------
+ * SLPC H2G constants (from Xe abi/guc_actions_slpc_abi.h)
+ * -------------------------------------------------------------------------
+ */
+#define IEGD_GUC_ACTION_SLPC_REQUEST 0x3003
+
+/* event_id in bits [15:8], argc in bits [7:0] */
+#define IEGD_SLPC_EVENT(id, count) (((id) << 8) | (count))
+#define IEGD_SLPC_EVENT_QUERY_TASK_STATE 5
+#define IEGD_SLPC_EVENT_PARAMETER_SET 6
+
+#define SLPC_PARAM_GLOBAL_MIN_GT_UNSLICE_FREQ_MHZ 6
+#define SLPC_PARAM_GLOBAL_MAX_GT_UNSLICE_FREQ_MHZ 7
+#define SLPC_PARAM_POWER_PROFILE 27
+#define SLPC_PARAM_IGNORE_EFFICIENT_FREQUENCY 28
+
+/*
+ * Offset of task_state_data.freq in the SLPC shared data buffer:
+ *   [0..63]   header            (slpc_shared_data_header + 52-byte pad)
+ *   [64..127] platform_info_pad (64 bytes)
+ *   [128]     task_state_data.status (u32)
+ *   [132]     task_state_data.freq   (u32)  <-- read this
+ */
+#define SLPC_TASK_STATE_FREQ_OFFSET 132
+
+/* Freq subfields of task_state_data.freq */
+#define SLPC_MAX_UNSLICE_FREQ_MASK REG_GENMASK(7, 0)
+#define SLPC_MIN_UNSLICE_FREQ_MASK REG_GENMASK(15, 8)
+
+/* -------------------------------------------------------------------------
+ * Public: MMIO frequency reads
+ * -------------------------------------------------------------------------
+ */
+
+/**
+ * iegd_guc_pc_get_act_freq() - Actual frequency reported by pcode.
+ *
+ * Reads MTL_MIRROR_TARGET_WP1 (CAGF field). Returns 0 when GT is in RC6.
+ */
+u32 iegd_guc_pc_get_act_freq(struct iegd_device *dev)
+{
+	u32 val = mmio_read32(dev->mmio_base, MTL_MIRROR_TARGET_WP1);
+
+	return decode_freq(REG_FIELD_GET(MTL_CAGF_MASK, val));
+}
+
+/**
+ * iegd_guc_pc_get_cur_freq() - SLPC-requested GT frequency (force-wake read).
+ *
+ * Reads RPNSWREQ (REQ_RATIO_MASK field) with force-wake held.  Force-wake
+ * keeps the GT awake for the read, so the value reflects the operating-point
+ * request of an active GT.  Used by the sysfs cur_freq node.
+ *
+ * Return: requested frequency in MHz.
+ */
+u32 iegd_guc_pc_get_cur_freq(struct iegd_device *dev)
+{
+	u32 val = 0;
+
+	force_wake_get(dev, XE_GT_TYPE_MAIN);
+	val = mmio_read32(dev->mmio_base, RPNSWREQ);
+	force_wake_put(dev, XE_GT_TYPE_MAIN);
+
+	return decode_freq(REG_FIELD_GET(REQ_RATIO_MASK, val));
+}
+
+/**
+ * iegd_guc_pc_get_cur_freq_cold() - SLPC-requested GT frequency (cold read).
+ *
+ * Reads the same RPNSWREQ (REQ_RATIO_MASK field) as iegd_guc_pc_get_cur_freq()
+ * without force-wake.  Force-wake wakes the GT and raises the SLPC request, so
+ * a cold read is required to observe the request at the GT's current power
+ * state.  Used by the telemetry snapshot, where this field must be consistent
+ * with the other cold samples (CAGF, RC6, C-state) taken for the same instant.
+ *
+ * Return: requested frequency in MHz.
+ */
+u32 iegd_guc_pc_get_cur_freq_cold(struct iegd_device *dev)
+{
+	u32 val = mmio_read32(dev->mmio_base, RPNSWREQ);
+
+	return decode_freq(REG_FIELD_GET(REQ_RATIO_MASK, val));
+}
+
+/*
+ * struct iegd_gt_freq_caps is defined in guc_pc.h (public).
+ *
+ * iegd_guc_pc_get_freq_caps() - Read all hardware frequency caps (3 MMIO reads).
+ * All registers are above the GT GSI range and not force-wake-gated.
+ */
+void iegd_guc_pc_get_freq_caps(struct iegd_device *dev, struct iegd_gt_freq_caps *caps)
+{
+	u32 cap_reg = mmio_read32(dev->mmio_base, MTL_RP_STATE_CAP);
+
+	caps->rp0 = decode_freq(REG_FIELD_GET(MTL_RP0_CAP_MASK, cap_reg));
+	caps->rpn = decode_freq(REG_FIELD_GET(MTL_RPN_CAP_MASK, cap_reg));
+	caps->rpe = decode_freq(REG_FIELD_GET(MTL_RPE_MASK, mmio_read32(dev->mmio_base, MTL_GT_RPE_FREQUENCY)));
+	caps->rpa = decode_freq(REG_FIELD_GET(MTL_RPA_MASK, mmio_read32(dev->mmio_base, MTL_GT_RPA_FREQUENCY)));
+}
+
+/* -------------------------------------------------------------------------
+ * Static helpers: SLPC H2G actions
+ * -------------------------------------------------------------------------
+ */
+
+static int slpc_set_param(struct iegd_device *dev, u8 id, u32 value)
+{
+	u32 action[] = {
+		IEGD_GUC_ACTION_SLPC_REQUEST,
+		IEGD_SLPC_EVENT(IEGD_SLPC_EVENT_PARAMETER_SET, 2),
+		id,
+		value,
+	};
+	int ret = iegd_ct_send_recv(dev, action, ARRAY_SIZE(action));
+
+	/* iegd_ct_send_recv returns DATA0 (>= 0) on success; normalize to 0. */
+	return ret < 0 ? ret : 0;
+}
+
+/*
+ * slpc_query_task_state() - Ask GuC to refresh task_state_data in shared buffer.
+ *
+ * Mirrors xe's pc_action_query_task_state(): must be called before reading
+ * min_freq / max_freq from the SLPC shared data, otherwise the fields are 0.
+ */
+static int slpc_query_task_state(struct iegd_device *dev)
+{
+	u32 action[] = {
+		IEGD_GUC_ACTION_SLPC_REQUEST,
+		IEGD_SLPC_EVENT(IEGD_SLPC_EVENT_QUERY_TASK_STATE, 2),
+		dev->guc.slpc_ggtt_addr,
+		0,
+	};
+	int ret = iegd_ct_send_recv(dev, action, ARRAY_SIZE(action));
+
+	/* iegd_ct_send_recv returns DATA0 (>= 0) on success; normalize to 0. */
+	return ret < 0 ? ret : 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Public: SLPC shared-data frequency reads
+ * -------------------------------------------------------------------------
+ */
+
+/*
+ * Common helper: query SLPC task state and read one freq field from shared data.
+ */
+static int slpc_get_policy_freq(struct iegd_device *dev, u32 mask, u32 *freq_mhz)
+{
+	const u8 *base = NULL;
+	u32 val = 0;
+	int ret = 0;
+
+	if (!dev->guc.slpc_bo) {
+		return -ENODEV;
+	}
+
+	ret = slpc_query_task_state(dev);
+	if (ret) {
+		return ret;
+	}
+
+	base = (const u8 *)BUFFER_VIRT_ADDR(dev->guc.slpc_bo);
+	val = READ_ONCE(*(const u32 *)(base + SLPC_TASK_STATE_FREQ_OFFSET));
+	*freq_mhz = decode_freq(REG_FIELD_GET(mask, val));
+	return 0;
+}
+
+/**
+ * iegd_guc_pc_get_min_freq() - Minimum frequency currently set in SLPC policy.
+ * @dev: the iegd device
+ * @freq_mhz: output, set to current SLPC minimum in MHz
+ *
+ * Returns 0 on success, -ENODEV if SLPC shared data is not allocated.
+ */
+int iegd_guc_pc_get_min_freq(struct iegd_device *dev, u32 *freq_mhz)
+{
+	return slpc_get_policy_freq(dev, SLPC_MIN_UNSLICE_FREQ_MASK, freq_mhz);
+}
+
+/**
+ * iegd_guc_pc_get_max_freq() - Maximum frequency currently set in SLPC policy.
+ * @dev: the iegd device
+ * @freq_mhz: output, set to current SLPC maximum in MHz
+ *
+ * Returns 0 on success, -ENODEV if SLPC shared data is not allocated,
+ * negative errno on CT error.
+ */
+int iegd_guc_pc_get_max_freq(struct iegd_device *dev, u32 *freq_mhz)
+{
+	return slpc_get_policy_freq(dev, SLPC_MAX_UNSLICE_FREQ_MASK, freq_mhz);
+}
+
+/* -------------------------------------------------------------------------
+ * Public: SLPC H2G frequency writes
+ * -------------------------------------------------------------------------
+ */
+
+/**
+ * iegd_guc_pc_set_min_freq() - Set SLPC minimum frequency policy.
+ * @dev: the iegd device
+ * @freq_mhz: requested minimum in MHz; must be in [rpn, rp0]
+ *
+ * Also controls SLPC_PARAM_IGNORE_EFFICIENT_FREQUENCY: when min < RPe,
+ * SLPC is told not to auto-elevate to the efficient frequency (mirrors Xe).
+ *
+ * Returns 0 on success, -EINVAL if out of range, negative errno on CT error.
+ */
+int iegd_guc_pc_set_min_freq(struct iegd_device *dev, u32 freq_mhz)
+{
+	struct iegd_gt_freq_caps caps;
+	int ret = 0;
+
+	iegd_guc_pc_get_freq_caps(dev, &caps);
+
+	if (freq_mhz < caps.rpn || freq_mhz > caps.rp0) {
+		return -EINVAL;
+	}
+
+	ret = slpc_set_param(dev, SLPC_PARAM_GLOBAL_MIN_GT_UNSLICE_FREQ_MHZ, freq_mhz);
+	if (ret) {
+		return ret;
+	}
+
+	return slpc_set_param(dev, SLPC_PARAM_IGNORE_EFFICIENT_FREQUENCY, freq_mhz < caps.rpe ? 1 : 0);
+}
+
+/**
+ * iegd_guc_pc_set_max_freq() - Set SLPC maximum frequency policy.
+ * @dev: the iegd device
+ * @freq_mhz: requested maximum in MHz; must be in [rpn, rp0]
+ *
+ * Returns 0 on success, -EINVAL if out of range, negative errno on CT error.
+ */
+int iegd_guc_pc_set_max_freq(struct iegd_device *dev, u32 freq_mhz)
+{
+	struct iegd_gt_freq_caps caps;
+
+	iegd_guc_pc_get_freq_caps(dev, &caps);
+
+	if (freq_mhz < caps.rpn || freq_mhz > caps.rp0) {
+		return -EINVAL;
+	}
+
+	return slpc_set_param(dev, SLPC_PARAM_GLOBAL_MAX_GT_UNSLICE_FREQ_MHZ, freq_mhz);
+}
+
+/**
+ * iegd_guc_pc_adjust_freq_bounds() - Clamp SLPC policy max/min down to fused RP0.
+ *
+ * GuC initializes SLPC's shared-data policy max to 0xFF (saturated 8-bit
+ * field, decodes to 4250 MHz), which on most SKUs is above the fused RP0
+ * and is not actually achievable.  Similarly on server parts the default
+ * policy min can end up above RP0.  Mirror xe's pc_adjust_freq_bounds()
+ * (drivers/gpu/drm/xe/xe_guc_pc.c) and clamp both bounds to the fused
+ * RP0 so sysfs values reflect reality and SLPC stops asking pcode for
+ * ratios it will never grant.
+ *
+ * Must be called after slpc_start() succeeds.
+ */
+int iegd_guc_pc_adjust_freq_bounds(struct iegd_device *dev)
+{
+	struct iegd_gt_freq_caps caps;
+	u32 rp0 = 0;
+	u32 cur_max = 0, cur_min = 0;
+	int ret = 0;
+
+	iegd_guc_pc_get_freq_caps(dev, &caps);
+	rp0 = caps.rp0;
+
+	ret = iegd_guc_pc_get_max_freq(dev, &cur_max);
+	if (ret) {
+		return ret;
+	}
+
+	if (cur_max > rp0) {
+		INFO("SLPC: clamping policy max %u -> fused RP0 %u MHz\n", cur_max, rp0);
+		ret = slpc_set_param(dev, SLPC_PARAM_GLOBAL_MAX_GT_UNSLICE_FREQ_MHZ, rp0);
+		if (ret) {
+			return ret;
+		}
+	}
+
+	ret = iegd_guc_pc_get_min_freq(dev, &cur_min);
+	if (ret) {
+		return ret;
+	}
+
+	if (cur_min > rp0) {
+		INFO("SLPC: clamping policy min %u -> fused RP0 %u MHz\n", cur_min, rp0);
+		ret = slpc_set_param(dev, SLPC_PARAM_GLOBAL_MIN_GT_UNSLICE_FREQ_MHZ, rp0);
+		if (ret) {
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Public: SLPC power profile
+ * -------------------------------------------------------------------------
+ */
+
+/**
+ * iegd_guc_pc_get_power_profile() - Emit the cached SLPC power profile.
+ * @dev: the iegd device
+ * @buf: output buffer, filled with the sysfs-style selectable list
+ *
+ * Mirrors xe_guc_pc_get_power_profile(): the currently active profile is
+ * shown in brackets, e.g. "[base]    power_saving".
+ */
+ssize_t iegd_guc_pc_get_power_profile(struct iegd_device *dev, char *buf)
+{
+	u32 power_profile = READ_ONCE(dev->guc.power_profile);
+
+	switch (power_profile) {
+	case IEGD_POWER_PROFILE_BASE:
+		return sysfs_emit(buf, "[%s]    %s\n", "base", "power_saving");
+	case IEGD_POWER_PROFILE_POWER_SAVING:
+		return sysfs_emit(buf, "%s    [%s]\n", "base", "power_saving");
+	default:
+		return sysfs_emit(buf, "invalid\n");
+	}
+}
+
+/**
+ * iegd_guc_pc_set_power_profile() - Set the SLPC power profile.
+ * @dev: the iegd device
+ * @buf: requested profile string ("base" or "power_saving")
+ *
+ * Sends SLPC_PARAM_POWER_PROFILE via H2G and caches the value on success.
+ *
+ * Returns 0 on success, -EINVAL for an unknown profile, negative errno on
+ * CT error.
+ */
+int iegd_guc_pc_set_power_profile(struct iegd_device *dev, const char *buf)
+{
+	u32 val = 0;
+	int ret = 0;
+
+	if (sysfs_streq(buf, "base")) {
+		val = IEGD_POWER_PROFILE_BASE;
+	} else if (sysfs_streq(buf, "power_saving")) {
+		val = IEGD_POWER_PROFILE_POWER_SAVING;
+	} else {
+		return -EINVAL;
+	}
+
+	ret = slpc_set_param(dev, SLPC_PARAM_POWER_PROFILE, val);
+	if (ret) {
+		return ret;
+	}
+
+	WRITE_ONCE(dev->guc.power_profile, val);
+	return 0;
+}

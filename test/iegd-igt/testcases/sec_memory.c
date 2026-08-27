@@ -1,0 +1,275 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * SPDX-FileCopyrightText: Copyright © 2026 Intel Corporation
+ */
+
+/**
+ * @file sec_memory.c
+ * @brief Security memory zero/scrub for ALLOC_BO/FREE_BO.
+ *
+ * @par Subtest Inventory
+ * | ## | Pri | Subtest Function Name                                        | Verifies                               |
+ * |----|-----|--------------------------------------------------------------|----------------------------------------|
+ * | 01 | P1  | subtest_alloc_bo_zero_fill                                   | new BO zero-initialised                |
+ * | 02 | P1  | subtest_free_bo_scrub                                        | freed BO scrubbed before reuse         |
+ */
+
+#include "iegd_igt_core.h"
+#include "iegd_igt_lib.h"
+
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+
+/* Allocation size used by all subtests: 4 pages */
+#define TEST_BO_SIZE ((size_t)4U * 4096U)
+
+/* Pattern written to BO in TC-SEC-07 free-scrub test */
+#define CANARY_PATTERN 0xDEADBEEFU
+
+/* ------------------------------------------------------------------ */
+/* TC-SEC-06: alloc zero-fill                                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * @brief TC-SEC-06: Pages returned by ALLOC_BO must be zero-filled.
+ *
+ * Allocates a BO, mmaps it, and scans all bytes.  Any non-zero byte fails
+ * the test, indicating the kernel returned a page with stale data from
+ * another process or a prior allocation.
+ *
+ * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
+ */
+static int subtest_alloc_bo_zero_fill(void)
+{
+	struct iegd_alloc_bo alloc = {
+		.size = TEST_BO_SIZE,
+		.vma_alignment = 0,
+		.flags = 0,
+	};
+	int fd = -1;
+	int ret = 0;
+	void *map = NULL;
+	const uint8_t *bytes = NULL;
+	size_t i = 0;
+	int req_ret = 0;
+
+	req_ret = iegd_igt_require_device(__FILE__, __LINE__, &fd);
+	if (req_ret != IEGD_IGT_RESULT_SUCCESS) {
+		return req_ret;
+	}
+
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc);
+	if (ret < 0) {
+		int saved = errno;
+		iegd_igt_close_device(fd);
+		if (saved == ENOTTY) {
+			IEGD_IGT_SKIP("IEGD_IOCTL_ALLOC_BO not available");
+		}
+		IEGD_IGT_FAIL("ALLOC_BO size=%zu failed: %s", TEST_BO_SIZE, IEGD_STRERR(saved));
+	}
+
+	iegd_igt_info("allocated BO: handle=%u gpu_addr=0x%llx size=%zu", alloc.handle, (unsigned long long)alloc.gpu_addr,
+				  TEST_BO_SIZE);
+
+	map = mmap(NULL, TEST_BO_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)alloc.handle);
+	if (map == MAP_FAILED) {
+		int saved = errno;
+		/* Free the BO before failing */
+		struct iegd_bo_handle fh = {.handle = alloc.handle, .reserved = 0};
+		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+		iegd_igt_close_device(fd);
+		if (saved == ENOTSUP || saved == ENOSYS) {
+			IEGD_IGT_SKIP("mmap of BO not supported by driver");
+		}
+		IEGD_IGT_FAIL("mmap BO handle=0x%x failed: %s", alloc.handle, IEGD_STRERR(saved));
+	}
+
+	/* Scan all bytes for non-zero content */
+	bytes = (const uint8_t *)map;
+	for (i = 0; i < TEST_BO_SIZE; i++) {
+		if (bytes[i] != 0) {
+			munmap(map, TEST_BO_SIZE);
+			struct iegd_bo_handle fh = {.handle = alloc.handle, .reserved = 0};
+			(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+			iegd_igt_close_device(fd);
+			IEGD_IGT_FAIL("TC-SEC-06 FAIL: byte[%zu]=0x%02x — BO page not zero-filled "
+						  "(possible information disclosure from prior allocation)",
+						  i, (unsigned int)bytes[i]);
+		}
+	}
+
+	munmap(map, TEST_BO_SIZE);
+
+	{
+		struct iegd_bo_handle fh = {.handle = alloc.handle, .reserved = 0};
+		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+	}
+	iegd_igt_close_device(fd);
+
+	iegd_igt_info("TC-SEC-06 PASS: all %zu bytes are zero in freshly allocated BO", TEST_BO_SIZE);
+	return IEGD_IGT_RESULT_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* TC-SEC-07: free scrub                                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * @brief TC-SEC-07: Pages must be scrubbed after FREE_BO before reuse.
+ *
+ * Algorithm:
+ *   1. Allocate BO-A, mmap, fill every uint32 with CANARY_PATTERN, munmap.
+ *   2. Free BO-A (driver must zero pages on free).
+ *   3. Allocate BO-B of the same size.
+ *   4. mmap BO-B, scan for any non-zero byte.
+ *
+ * If BO-B gets different GPU pages (gpu_addr differs), the canary pattern
+ * cannot be visible in BO-B, so the scan is still a valid zero-fill check
+ * (TC-SEC-06 path).  We log an informational note in that case.
+ *
+ * @note This test is best-effort regarding physical page reuse.  Kernel
+ *       LMEM allocators typically reuse freed pages in LIFO order, so the
+ *       same physical pages are expected to be returned.
+ *
+ * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
+ */
+static int subtest_free_bo_scrub(void)
+{
+	struct iegd_alloc_bo alloc_a = {.size = TEST_BO_SIZE, .vma_alignment = 0, .flags = 0};
+	struct iegd_alloc_bo alloc_b = {.size = TEST_BO_SIZE, .vma_alignment = 0, .flags = 0};
+	int fd = -1;
+	int ret = 0;
+	void *map = NULL;
+	uint32_t *words = NULL;
+	const uint8_t *bytes = NULL;
+	size_t i = 0;
+	int req_ret = 0;
+
+	req_ret = iegd_igt_require_device(__FILE__, __LINE__, &fd);
+	if (req_ret != IEGD_IGT_RESULT_SUCCESS) {
+		return req_ret;
+	}
+
+	/* Step 1: Allocate BO-A */
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc_a);
+	if (ret < 0) {
+		int saved = errno;
+		iegd_igt_close_device(fd);
+		if (saved == ENOTTY) {
+			IEGD_IGT_SKIP("IEGD_IOCTL_ALLOC_BO not available");
+		}
+		IEGD_IGT_FAIL("ALLOC_BO (A) size=%zu failed: %s", TEST_BO_SIZE, IEGD_STRERR(saved));
+	}
+
+	iegd_igt_info("BO-A: handle=%u gpu_addr=0x%llx", alloc_a.handle, (unsigned long long)alloc_a.gpu_addr);
+
+	/* Step 1b: mmap BO-A and write canary */
+	map = mmap(NULL, TEST_BO_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)alloc_a.handle);
+	if (map == MAP_FAILED) {
+		int saved = errno;
+		struct iegd_bo_handle fh = {.handle = alloc_a.handle, .reserved = 0};
+		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+		iegd_igt_close_device(fd);
+		if (saved == ENOTSUP || saved == ENOSYS) {
+			IEGD_IGT_SKIP("mmap of BO not supported by driver");
+		}
+		IEGD_IGT_FAIL("mmap BO-A failed: %s", IEGD_STRERR(saved));
+	}
+
+	words = (uint32_t *)map;
+	for (i = 0; i < TEST_BO_SIZE / sizeof(uint32_t); i++) {
+		words[i] = CANARY_PATTERN;
+	}
+	munmap(map, TEST_BO_SIZE);
+	iegd_igt_info("wrote canary 0x%08x to %zu bytes of BO-A", CANARY_PATTERN, TEST_BO_SIZE);
+
+	/* Step 2: Free BO-A (driver should scrub pages) */
+	{
+		struct iegd_bo_handle fh = {.handle = alloc_a.handle, .reserved = 0};
+		ret = ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+		if (ret < 0) {
+			int saved = errno;
+			iegd_igt_close_device(fd);
+			IEGD_IGT_FAIL("FREE_BO (A) failed: %s", IEGD_STRERR(saved));
+		}
+	}
+
+	/* Step 3: Allocate BO-B of the same size */
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc_b);
+	if (ret < 0) {
+		int saved = errno;
+		iegd_igt_close_device(fd);
+		IEGD_IGT_FAIL("ALLOC_BO (B) size=%zu failed: %s", TEST_BO_SIZE, IEGD_STRERR(saved));
+	}
+
+	iegd_igt_info("BO-B: handle=%u gpu_addr=0x%llx", alloc_b.handle, (unsigned long long)alloc_b.gpu_addr);
+
+	if (alloc_b.gpu_addr != alloc_a.gpu_addr) {
+		iegd_igt_info("NOTE: BO-B gpu_addr differs from BO-A — allocator returned different pages; "
+					  "canary visibility check is not applicable, falling back to zero-fill check");
+	}
+
+	/* Step 4: mmap BO-B and scan for non-zero bytes */
+	map = mmap(NULL, TEST_BO_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)alloc_b.handle);
+	if (map == MAP_FAILED) {
+		int saved = errno;
+		struct iegd_bo_handle fh = {.handle = alloc_b.handle, .reserved = 0};
+		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+		iegd_igt_close_device(fd);
+		IEGD_IGT_FAIL("mmap BO-B failed: %s", IEGD_STRERR(saved));
+	}
+
+	bytes = (const uint8_t *)map;
+	for (i = 0; i < TEST_BO_SIZE; i++) {
+		if (bytes[i] != 0) {
+			uint32_t word_val = 0;
+			/* Reconstruct the 4-byte word for a better diagnostic */
+			if (i + 3 < TEST_BO_SIZE) {
+				word_val = ((uint32_t)bytes[i]) | ((uint32_t)bytes[i + 1] << 8) | ((uint32_t)bytes[i + 2] << 16) |
+						   ((uint32_t)bytes[i + 3] << 24);
+			}
+			munmap(map, TEST_BO_SIZE);
+			struct iegd_bo_handle fh = {.handle = alloc_b.handle, .reserved = 0};
+			(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+			iegd_igt_close_device(fd);
+			IEGD_IGT_FAIL("TC-SEC-07 FAIL: byte[%zu]=0x%02x (word=0x%08x) in BO-B after free of BO-A — "
+						  "pages not scrubbed on FREE_BO (memory remanence vulnerability)",
+						  i, (unsigned int)bytes[i], word_val);
+		}
+	}
+
+	munmap(map, TEST_BO_SIZE);
+	{
+		struct iegd_bo_handle fh = {.handle = alloc_b.handle, .reserved = 0};
+		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+	}
+	iegd_igt_close_device(fd);
+
+	iegd_igt_info("TC-SEC-07 PASS: all %zu bytes are zero in BO-B after free of BO-A", TEST_BO_SIZE);
+	return IEGD_IGT_RESULT_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* main                                                                 */
+/* ------------------------------------------------------------------ */
+
+int main(int argc, char **argv)
+{
+	static const struct iegd_igt_subtest subtests[2] = {
+		{
+			.name = "alloc-bo-zero-fill",
+			.description = "TC-SEC-06: Freshly allocated BO pages must be zero-filled",
+			.run = subtest_alloc_bo_zero_fill,
+		},
+		{
+			.name = "free-bo-scrub",
+			.description = "TC-SEC-07: Pages must be zeroed after FREE_BO before reuse",
+			.run = subtest_free_bo_scrub,
+		},
+	};
+
+	return iegd_igt_main("sec_memory", "TC-SEC-06/07: BO memory zero-fill and scrubbing", subtests, 2, argc, argv);
+}

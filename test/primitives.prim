@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright (c) 2026 Intel Corporation
+
+# primitives.prim — Showcase of all supported 3D primitive types
+# Arranged in a 4x2 grid, no overlapping
+
+# 1) GL_POINTS — scattered points, large size, solid red
+primitive GL_POINTS color 1.0 0.2 0.1 1.0 size 12.0
+vertex -0.8700 0.3000
+vertex -0.6300 0.3000
+vertex -0.8100 0.5000
+vertex -0.6900 0.5000
+vertex -0.7500 0.7000
+vertex -0.9000 0.6000
+vertex -0.6000 0.6000
+vertex -0.7500 0.4000
+end
+
+# 2) GL_LINES — parallel lines, green, thick
+primitive GL_LINES color 0.1 0.9 0.2 1.0 size 4.0
+vertex -0.4000 0.3000
+vertex -0.1000 0.3000
+vertex -0.4000 0.4300
+vertex -0.1000 0.4300
+vertex -0.4000 0.5600
+vertex -0.1000 0.5600
+vertex -0.4000 0.6900
+vertex -0.1000 0.6900
+end
+
+# 3) GL_LINE_STRIP — zigzag pattern, cyan, medium width
+primitive GL_LINE_STRIP color 0.1 0.8 0.9 1.0 size 3.0
+vertex 0.1000 0.6800
+vertex 0.1429 0.3200
+vertex 0.1857 0.6800
+vertex 0.2286 0.3200
+vertex 0.2714 0.6800
+vertex 0.3143 0.3200
+vertex 0.3571 0.6800
+vertex 0.4000 0.3200
+end
+
+# 4) GL_LINE_LOOP — hexagon outline, magenta
+primitive GL_LINE_LOOP color 0.9 0.2 0.9 1.0 size 3.0
+vertex 0.7500 0.7000
+vertex 0.5768 0.6000
+vertex 0.5768 0.4000
+vertex 0.7500 0.3000
+vertex 0.9232 0.4000
+vertex 0.9232 0.6000
+end
+
+# 5) GL_TRIANGLES — two solid triangles, yellow
+primitive GL_TRIANGLES color 1.0 0.9 0.1 1.0
+vertex -0.9300 -0.7000
+vertex -0.7700 -0.7000
+vertex -0.8500 -0.3500
+vertex -0.7300 -0.7000
+vertex -0.5700 -0.7000
+vertex -0.6500 -0.3500
+end
+
+# 6) GL_TRIANGLES wireframe — diamond shape, orange
+primitive GL_TRIANGLES fill wireframe color 1.0 0.5 0.0 1.0 size 2.0
+vertex -0.4200 -0.5000
+vertex -0.0800 -0.5000
+vertex -0.2500 -0.2500
+vertex -0.4200 -0.5000
+vertex -0.0800 -0.5000
+vertex -0.2500 -0.7500
+end
+
+# 7) GL_TRIANGLE_STRIP — wavy ribbon, blue
+primitive GL_TRIANGLE_STRIP color 0.2 0.4 1.0 1.0
+vertex 0.0800 -0.3800
+vertex 0.0800 -0.6200
+vertex 0.1286 -0.3487
+vertex 0.1286 -0.5887
+vertex 0.1771 -0.3410
+vertex 0.1771 -0.5810
+vertex 0.2257 -0.3629
+vertex 0.2257 -0.6029
+vertex 0.2743 -0.3977
+vertex 0.2743 -0.6377
+vertex 0.3229 -0.4191
+vertex 0.3229 -0.6591
+vertex 0.3714 -0.4109
+vertex 0.3714 -0.6509
+vertex 0.4200 -0.3793
+vertex 0.4200 -0.6193
+end
+
+# 8) GL_TRIANGLE_FAN — solid octagon, purple
+primitive GL_TRIANGLE_FAN color 0.6 0.2 0.9 1.0
+vertex 0.7500 -0.5000
+vertex 0.7500 -0.3000
+vertex 0.6086 -0.3586
+vertex 0.5500 -0.5000
+vertex 0.6086 -0.6414
+vertex 0.7500 -0.7000
+vertex 0.8914 -0.6414
+vertex 0.9500 -0.5000
+vertex 0.8914 -0.3586
+vertex 0.7500 -0.3000
+end
+

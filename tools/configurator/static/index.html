@@ -1,0 +1,369 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 Intel Corporation -->
+
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>IEGD Customer Bundle Generator</title>
+	<style>
+		:root {
+			--bg: #dceeff;
+			--panel: rgba(248, 252, 255, 0.88);
+			--ink: #1b1b18;
+			--muted: #5d5a51;
+			--accent: #0f6b50;
+			--accent-strong: #0a513d;
+			--border: rgba(27, 27, 24, 0.12);
+			--warning: #915f00;
+			--shadow: 0 24px 60px rgba(59, 46, 20, 0.14);
+		}
+
+		* {
+			box-sizing: border-box;
+		}
+
+		body {
+			margin: 0;
+			font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
+			color: var(--ink);
+			background:
+				radial-gradient(circle at top left, rgba(120, 182, 255, 0.32), transparent 28%),
+				radial-gradient(circle at bottom right, rgba(88, 150, 240, 0.22), transparent 24%),
+				linear-gradient(135deg, #eff7ff 0%, #dcebff 48%, #c9defc 100%);
+			min-height: 100vh;
+		}
+
+		main {
+			width: min(1460px, calc(100% - 12px));
+			margin: 48px auto;
+		}
+
+		.hero {
+			display: grid;
+			gap: 24px;
+			grid-template-columns: minmax(0, 2.1fr) minmax(240px, 0.5fr);
+			align-items: stretch;
+		}
+
+		.card {
+			background: var(--panel);
+			backdrop-filter: blur(8px);
+			border: 1px solid var(--border);
+			border-radius: 24px;
+			box-shadow: var(--shadow);
+		}
+
+		.intro {
+			padding: 44px;
+		}
+
+		h1 {
+			margin: 0 0 12px;
+			font-family: "IBM Plex Serif", Georgia, serif;
+			font-size: clamp(2.2rem, 4vw, 3.6rem);
+			line-height: 0.98;
+			letter-spacing: -0.04em;
+		}
+
+		.lead {
+			margin: 0;
+			color: var(--muted);
+			font-size: 1rem;
+			line-height: 1.6;
+			max-width: 72ch;
+		}
+
+		.summary {
+			padding: 34px;
+			display: grid;
+			align-content: center;
+			gap: 14px;
+		}
+
+		.summary strong {
+			display: block;
+			font-size: 0.82rem;
+			text-transform: uppercase;
+			letter-spacing: 0.12em;
+			color: var(--muted);
+		}
+
+		.summary span {
+			font-family: "IBM Plex Serif", Georgia, serif;
+			font-size: 2rem;
+		}
+
+		form {
+			margin-top: 24px;
+			display: grid;
+			gap: 18px;
+		}
+
+		.component-grid {
+			display: grid;
+			gap: 16px;
+		}
+
+		.component {
+			display: grid;
+			gap: 10px;
+			padding: 26px 30px;
+			border: 1px solid var(--border);
+			border-radius: 18px;
+			background: rgba(255, 255, 255, 0.52);
+			transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+		}
+
+		.component:hover {
+			transform: translateY(-2px);
+			border-color: rgba(15, 107, 80, 0.28);
+			box-shadow: 0 14px 28px rgba(15, 107, 80, 0.08);
+		}
+
+		.component-header {
+			display: flex;
+			align-items: start;
+			gap: 14px;
+		}
+
+		.component input {
+			width: 20px;
+			height: 20px;
+			margin-top: 4px;
+			accent-color: var(--accent);
+			flex: 0 0 auto;
+		}
+
+		.component-title {
+			margin: 0;
+			font-size: 1.3rem;
+		}
+
+		.component-copy {
+			margin: 0;
+			color: var(--muted);
+			line-height: 1.55;
+			font-size: 1rem;
+		}
+
+		.badge {
+			display: inline-flex;
+			width: fit-content;
+			padding: 6px 10px;
+			border-radius: 999px;
+			background: rgba(145, 95, 0, 0.12);
+			color: var(--warning);
+			font-size: 0.8rem;
+			font-weight: 600;
+			letter-spacing: 0.02em;
+		}
+
+		.toolbar {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 12px;
+			align-items: center;
+			justify-content: space-between;
+			margin-top: 6px;
+		}
+
+		button {
+			border: 0;
+			border-radius: 999px;
+			background: linear-gradient(135deg, var(--accent) 0%, var(--accent-strong) 100%);
+			color: #fff;
+			padding: 14px 22px;
+			font-size: 1rem;
+			font-weight: 700;
+			cursor: pointer;
+			transition: transform 160ms ease, box-shadow 160ms ease, opacity 160ms ease;
+			box-shadow: 0 12px 24px rgba(15, 107, 80, 0.22);
+		}
+
+		button:hover:not(:disabled) {
+			transform: translateY(-1px);
+			box-shadow: 0 18px 28px rgba(15, 107, 80, 0.28);
+		}
+
+		button:disabled {
+			opacity: 0.6;
+			cursor: progress;
+		}
+
+		.status {
+			min-height: 1.5em;
+			color: var(--muted);
+			font-size: 0.96rem;
+		}
+
+		.status.error {
+			color: #9b2226;
+		}
+
+		.footnote {
+			margin-top: 20px;
+			color: var(--muted);
+			font-size: 0.92rem;
+			line-height: 1.6;
+		}
+
+		@media (max-width: 760px) {
+			main {
+				margin: 20px auto;
+			}
+
+			.hero {
+				grid-template-columns: 1fr;
+			}
+
+			.intro,
+			.summary {
+				padding: 24px;
+			}
+		}
+	</style>
+</head>
+
+<body>
+	<main>
+		<section class="hero">
+			<article class="card intro">
+				<p class="badge">Customer Bundle Generator</p>
+				<h1>What components of IEGD do you want?</h1>
+				<p class="lead">
+					Choose the display components your customer needs, then generate a source tarball with the matching
+					defaults, exclusions, and bundle metadata already applied.
+				</p>
+
+				<form id="bundle-form">
+					<div id="component-grid" class="component-grid"></div>
+
+					<div class="toolbar">
+						<div id="status" class="status">Loading available components…</div>
+						<button id="generate-button" type="submit" disabled>Generate Code</button>
+					</div>
+				</form>
+
+				<p class="footnote">
+					DP and HDMI can both be physically pruned now that their protocol-specific bring-up paths live in
+					dedicated modules.
+				</p>
+			</article>
+
+			<aside class="card summary">
+				<div>
+					<strong>Output</strong>
+					<span>tar.gz bundle</span>
+				</div>
+				<div>
+					<strong>Selection model</strong>
+					<span>Source prune + build defaults</span>
+				</div>
+				<div>
+					<strong>Runtime</strong>
+					<span>Local only</span>
+				</div>
+			</aside>
+		</section>
+	</main>
+
+	<script>
+		const componentGrid = document.getElementById('component-grid');
+		const statusEl = document.getElementById('status');
+		const formEl = document.getElementById('bundle-form');
+		const generateButton = document.getElementById('generate-button');
+
+		function setStatus(message, isError = false) {
+			statusEl.textContent = message;
+			statusEl.classList.toggle('error', isError);
+		}
+
+		function renderComponents(components) {
+			componentGrid.innerHTML = '';
+
+			for (const component of components) {
+				const wrapper = document.createElement('label');
+				wrapper.className = 'component';
+				wrapper.innerHTML = `
+          <div class="component-header">
+            <input type="checkbox" name="${component.key}" ${component.default ? 'checked' : ''}>
+            <div>
+              <h2 class="component-title">${component.label}</h2>
+              <p class="component-copy">${component.description}</p>
+            </div>
+          </div>
+          <p class="component-copy">${component.note}</p>
+          <span class="badge">${component.removalMode === 'physical-prune' ? 'Physically pruned when disabled' : 'Build-gated when disabled'}</span>
+        `;
+				componentGrid.appendChild(wrapper);
+			}
+		}
+
+		async function loadComponents() {
+			try {
+				const response = await fetch('/api/components');
+				if (!response.ok) {
+					throw new Error(`Unable to load components (${response.status})`);
+				}
+
+				const payload = await response.json();
+				renderComponents(payload.components);
+				generateButton.disabled = false;
+				setStatus('Select the components to include, then generate the customer bundle.');
+			} catch (error) {
+				setStatus(error.message, true);
+			}
+		}
+
+		async function submitForm(event) {
+			event.preventDefault();
+			generateButton.disabled = true;
+			setStatus('Generating source tarball…');
+
+			const components = {};
+			for (const input of formEl.querySelectorAll('input[type="checkbox"]')) {
+				components[input.name] = input.checked;
+			}
+
+			try {
+				const response = await fetch('/api/generate', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ components })
+				});
+
+				if (!response.ok) {
+					const payload = await response.json().catch(() => ({ error: `Generation failed (${response.status})` }));
+					throw new Error(payload.error || `Generation failed (${response.status})`);
+				}
+
+				const blob = await response.blob();
+				const contentDisposition = response.headers.get('Content-Disposition') || '';
+				const match = contentDisposition.match(/filename="([^"]+)"/);
+				const filename = match ? match[1] : 'iegd-customer-bundle.tar.gz';
+				const downloadUrl = URL.createObjectURL(blob);
+				const anchor = document.createElement('a');
+				anchor.href = downloadUrl;
+				anchor.download = filename;
+				document.body.appendChild(anchor);
+				anchor.click();
+				anchor.remove();
+				URL.revokeObjectURL(downloadUrl);
+
+				setStatus(`Bundle generated: ${filename}`);
+			} catch (error) {
+				setStatus(error.message, true);
+			} finally {
+				generateButton.disabled = false;
+			}
+		}
+
+		formEl.addEventListener('submit', submitForm);
+		loadComponents();
+	</script>
+</body>
+
+</html>
