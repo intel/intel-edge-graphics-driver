@@ -24,7 +24,7 @@
 #define MI_STORE_DWORD_IMM_GEN4 MI_INSTR(0x20, 2)
 #define MI_BATCH_BUFFER_END MI_INSTR(0x0a, 0)
 
-struct iegd_bo
+struct iegd_gpuvm
 {
 	uint32_t handle;
 	uint32_t size;
@@ -33,69 +33,70 @@ struct iegd_bo
 };
 
 /**
- * iegd_new_bo - Allocate a new buffer object
+ * iegd_new_gpuvm - Allocate a new GPUVM
  * @fd: Open file descriptor for /dev/iegd
  * @size: Size of the buffer to allocate
- * Returns: Pointer to allocated iegd_bo struct, or NULL on failure
+ * Returns: Pointer to allocated iegd_gpuvm struct, or NULL on failure
  */
-static struct iegd_bo *iegd_new_bo(int fd, uint32_t size)
+static struct iegd_gpuvm *iegd_new_gpuvm(int fd, uint32_t size)
 {
-	struct iegd_bo *bo = calloc(1, sizeof(*bo));
-	struct iegd_alloc_bo alloc = {
+	struct iegd_gpuvm *gpuvm = calloc(1, sizeof(*gpuvm));
+	struct iegd_alloc_gpuvm alloc = {
 		.size = size,
 		.vma_alignment = 4096,
 	};
 	int ret = 0;
 
-	if (!bo) {
-		(void)dprintf(STDERR_FILENO, "ERROR: Failed to allocate iegd_bo struct\n");
+	if (!gpuvm) {
+		(void)dprintf(STDERR_FILENO, "ERROR: Failed to allocate iegd_gpuvm struct\n");
 		return NULL;
 	}
 
-	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc);
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc);
 	if (ret < 0) {
-		(void)dprintf(STDERR_FILENO, "ERROR: IEGD_IOCTL_ALLOC_BO failed: %s\n", IEGD_TEST_STRERR(errno));
-		free(bo);
+		(void)dprintf(STDERR_FILENO, "ERROR: IEGD_IOCTL_ALLOC_GPUVM failed: %s\n", IEGD_TEST_STRERR(errno));
+		free(gpuvm);
 		return NULL;
 	}
 
-	bo->size = size;
-	bo->handle = alloc.handle;
-	bo->gpu_addr = alloc.gpu_addr;
-	printf("  Allocated BO: handle=0x%x gpu_addr=0x%llx size=%u\n", bo->handle, (unsigned long long)bo->gpu_addr,
-		   bo->size);
-	return bo;
+	gpuvm->size = size;
+	gpuvm->handle = alloc.handle;
+	gpuvm->gpu_addr = alloc.gpu_addr;
+	printf("  Allocated GPUVM: handle=0x%x gpu_addr=0x%llx size=%u\n", gpuvm->handle,
+		   (unsigned long long)gpuvm->gpu_addr, gpuvm->size);
+	return gpuvm;
 }
 
-static void iegd_free_bo(int fd, struct iegd_bo *bo)
+static void iegd_free_gpuvm(int fd, struct iegd_gpuvm *gpuvm)
 {
-	struct iegd_bo_handle destroy = {
-		.handle = bo->handle,
+	struct iegd_close_gpuvm destroy = {
+		.handle = gpuvm->handle,
 	};
 
-	if (ioctl(fd, IEGD_IOCTL_FREE_BO, &destroy) < 0)
-		(void)dprintf(STDERR_FILENO, "ERROR: IEGD_IOCTL_FREE_BO failed for handle 0x%x: %s\n", bo->handle,
+	if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &destroy) < 0)
+		(void)dprintf(STDERR_FILENO, "ERROR: IEGD_IOCTL_CLOSE_GPUVM failed for handle 0x%x: %s\n", gpuvm->handle,
 					  IEGD_TEST_STRERR(errno));
-	free(bo);
+	free(gpuvm);
 }
 
 /**
- * iegd_mmap_bo - Map a buffer object into user space
+ * iegd_mmap_gpuvm - Map a GPUVM into user space
  * @fd: Open file descriptor for /dev/iegd
- * @bo: Pointer to the buffer object to map
+ * @gpuvm: Pointer to the GPUVM to map
  * Returns: Pointer to the mapped memory, or NULL on failure
  */
-static void *iegd_mmap_bo(int fd, struct iegd_bo *bo)
+static void *iegd_mmap_gpuvm(int fd, struct iegd_gpuvm *gpuvm)
 {
 	void *ptr = NULL;
 
 	/*
-	 * Our driver uses the BO handle as the mmap offset (via vm_pgoff).
+	 * Our driver uses the GPUVM handle as the mmap offset (via vm_pgoff).
 	 * The handle is already page-aligned from the IDR allocator.
 	 */
-	ptr = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)bo->handle);
+	ptr = mmap(NULL, gpuvm->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)gpuvm->handle);
 	if (ptr == MAP_FAILED) {
-		(void)dprintf(STDERR_FILENO, "ERROR: mmap failed for handle 0x%x: %s\n", bo->handle, IEGD_TEST_STRERR(errno));
+		(void)dprintf(STDERR_FILENO, "ERROR: mmap failed for handle 0x%x: %s\n", gpuvm->handle,
+					  IEGD_TEST_STRERR(errno));
 		return NULL;
 	}
 	return ptr;
@@ -152,23 +153,23 @@ static inline void bb_out(uint32_t **map, uint32_t dword)
 
 /**
  * emit_store_dword - Emit a MI_STORE_DWORD_IMM command into the batch buffer to
- * store a specific value into the target BO's GPU address
+ * store a specific value into the target GPUVM's GPU address
  * @fd: Open file descriptor for /dev/iegd
- * bb: Pointer to the batch buffer BO to write commands into
- * target: Pointer to the target BO where the GPU should write the value
+ * bb: Pointer to the batch buffer GPUVM to write commands into
+ * target: Pointer to the target GPUVM where the GPU should write the value
  * Returns: 0 on success, or negative value on failure
  */
-static int emit_store_dword(int fd, struct iegd_bo *bb, struct iegd_bo *target)
+static int emit_store_dword(int fd, struct iegd_gpuvm *bb, struct iegd_gpuvm *target)
 {
 	uint32_t *ptr = NULL;
 
-	ptr = iegd_mmap_bo(fd, bb);
+	ptr = iegd_mmap_gpuvm(fd, bb);
 	if (!ptr)
 		return -1;
 
 	bb->map = ptr;
 
-	/* MI_STORE_DWORD_IMM: write 0xc0ffeeee to target BO's GPU address */
+	/* MI_STORE_DWORD_IMM: write 0xc0ffeeee to target GPUVM's GPU address */
 	bb_out(&bb->map, MI_STORE_DWORD_IMM_GEN4);
 	bb_out(&bb->map, (uint32_t)(target->gpu_addr & 0xFFFFFFFF));
 	bb_out(&bb->map, (uint32_t)(target->gpu_addr >> 32));
@@ -183,19 +184,20 @@ static int emit_store_dword(int fd, struct iegd_bo *bb, struct iegd_bo *target)
  * iegd_exec_batchbuffer_fn - Submit a batch buffer for execution on a given exec queue
  * @fd: Open file descriptor for /dev/iegd
  * eq_id: ID of the exec queue to submit to
- * bb: Pointer to the batch buffer BO containing the commands to execute
- * bo_handles: Array of BO handles that the batch buffer references (for validation)
- * num_bos: Number of BO handles in the array
+ * bb: Pointer to the batch buffer GPUVM containing the commands to execute
+ * gpuvm_handles: Array of GPUVM handles that the batch buffer references (for validation)
+ * num_gpuvms: Number of GPUVM handles in the array
  * Returns: 0 on success, or negative value on failure
  */
-static int iegd_exec_batchbuffer_fn(int fd, uint32_t eq_id, struct iegd_bo *bb, uint32_t *bo_handles, uint32_t num_bos)
+static int iegd_exec_batchbuffer_fn(int fd, uint32_t eq_id, struct iegd_gpuvm *bb, uint32_t *gpuvm_handles,
+									uint32_t num_gpuvms)
 {
 	struct iegd_exec_batchbuffer exec = {
 		.batch_handles = (uintptr_t)&bb->handle,
 		.num_batchbuffers = 1,
 		.exec_queue_id = eq_id,
-		.bo_handles = (uintptr_t)bo_handles,
-		.bo_handle_count = num_bos,
+		.gpuvm_handles = (uintptr_t)gpuvm_handles,
+		.gpuvm_handle_count = num_gpuvms,
 	};
 
 	if (ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &exec) < 0) {
@@ -219,18 +221,18 @@ static int iegd_exec_batchbuffer_fn(int fd, uint32_t eq_id, struct iegd_bo *bb, 
 }
 
 /**
- * check_buf - Map the target BO and check if it contains the expected value
+ * check_buf - Map the target GPUVM and check if it contains the expected value
  * @fd: Open file descriptor for /dev/iegd
- * bo: Pointer to the target BO to check
- * expected: The expected dword value that the GPU should have written into the BO
+ * gpuvm: Pointer to the target GPUVM to check
+ * expected: The expected dword value that the GPU should have written into the GPUVM
  * Returns: 0 if the value matches, or -1 if it does not match or on error
  */
-static int check_buf(int fd, struct iegd_bo *bo, uint32_t expected)
+static int check_buf(int fd, struct iegd_gpuvm *gpuvm, uint32_t expected)
 {
 	uint32_t *ptr = NULL;
 	int result = 0;
 
-	ptr = iegd_mmap_bo(fd, bo);
+	ptr = iegd_mmap_gpuvm(fd, gpuvm);
 	if (!ptr)
 		return -1;
 
@@ -241,14 +243,14 @@ static int check_buf(int fd, struct iegd_bo *bo, uint32_t expected)
 		result = -1;
 	}
 
-	munmap(ptr, bo->size);
+	munmap(ptr, gpuvm->size);
 	return result;
 }
 
 int main(void)
 {
-	struct iegd_bo *bo = NULL, *bb = NULL;
-	uint32_t bo_handles[2];
+	struct iegd_gpuvm *gpuvm = NULL, *bb = NULL;
+	uint32_t gpuvm_handles[2];
 	int fd = 0, eq_id = 0, ret = -1;
 
 	printf("IEGD MI_STORE_DWORD_IMM Test\n");
@@ -260,15 +262,15 @@ int main(void)
 		return 1;
 	}
 
-	/* 1. Allocate target BO (GPU will write into this) */
-	printf("1. Allocating target BO (4096 bytes)...\n");
-	bo = iegd_new_bo(fd, 4096);
-	if (!bo)
+	/* 1. Allocate target GPUVM (GPU will write into this) */
+	printf("1. Allocating target GPUVM (4096 bytes)...\n");
+	gpuvm = iegd_new_gpuvm(fd, 4096);
+	if (!gpuvm)
 		goto err_close;
 
-	/* 2. Allocate batch buffer BO */
-	printf("2. Allocating batch buffer BO...\n");
-	bb = iegd_new_bo(fd, 4096);
+	/* 2. Allocate batch buffer GPUVM */
+	printf("2. Allocating batch buffer GPUVM...\n");
+	bb = iegd_new_gpuvm(fd, 4096);
 	if (!bb)
 		goto err_close;
 
@@ -280,16 +282,16 @@ int main(void)
 	printf("  Exec queue ID: %d\n", eq_id);
 
 	/* 4. Emit MI_STORE_DWORD_IMM into batch buffer */
-	printf("4. Emitting MI_STORE_DWORD_IMM (write 0xc0ffeeee to target BO)...\n");
-	ret = emit_store_dword(fd, bb, bo);
+	printf("4. Emitting MI_STORE_DWORD_IMM (write 0xc0ffeeee to target GPUVM)...\n");
+	ret = emit_store_dword(fd, bb, gpuvm);
 	if (ret < 0)
 		goto err_eq;
 
 	/* 5. Submit batch buffer */
 	printf("5. Submitting batch buffer...\n");
-	bo_handles[0] = bo->handle;
-	bo_handles[1] = bb->handle;
-	ret = iegd_exec_batchbuffer_fn(fd, eq_id, bb, bo_handles, 2);
+	gpuvm_handles[0] = gpuvm->handle;
+	gpuvm_handles[1] = bb->handle;
+	ret = iegd_exec_batchbuffer_fn(fd, eq_id, bb, gpuvm_handles, 2);
 	if (ret < 0)
 		goto err_eq;
 	printf("  Submitted OK\n");
@@ -298,8 +300,8 @@ int main(void)
 	usleep(50000); /* 50ms */
 
 	/* 7. Verify GPU wrote the expected value */
-	printf("6. Verifying target BO contents...\n");
-	ret = check_buf(fd, bo, 0xc0ffeeee);
+	printf("6. Verifying target GPUVM contents...\n");
+	ret = check_buf(fd, gpuvm, 0xc0ffeeee);
 	if (ret == 0) {
 		printf("\n=== TEST PASSED ===\n");
 	} else {
@@ -311,10 +313,10 @@ int main(void)
 err_eq:
 	iegd_exec_queue_destroy_fn(fd, eq_id);
 err_close:
-	if (bo)
-		iegd_free_bo(fd, bo);
+	if (gpuvm)
+		iegd_free_gpuvm(fd, gpuvm);
 	if (bb)
-		iegd_free_bo(fd, bb);
+		iegd_free_gpuvm(fd, bb);
 	close(fd);
 	return ret < 0 ? 1 : 0;
 }

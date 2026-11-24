@@ -17,9 +17,9 @@ Primary use:
 - verify pixel-format correctness and image upload path.
 
 Ioctls used:
-- `IEGD_IOCTL_GET_DISPLAY_INFO`
-- `IEGD_IOCTL_ALLOC_BO`
-- `IEGD_IOCTL_FREE_BO`
+- `IEGD_IOCTL_GET_DISPLAY_LIST`
+- `IEGD_IOCTL_ALLOC_GPUVM`
+- `IEGD_IOCTL_CLOSE_GPUVM`
 - `IEGD_IOCTL_WAIT_PAGE_FLIP`
 - `IEGD_IOCTL_PAGE_FLIP`
 
@@ -32,9 +32,9 @@ Primary use:
 - temporal update test (multiple frame uploads over time).
 
 Ioctls used:
-- `IEGD_IOCTL_GET_DISPLAY_INFO`
-- `IEGD_IOCTL_ALLOC_BO`
-- `IEGD_IOCTL_FREE_BO`
+- `IEGD_IOCTL_GET_DISPLAY_LIST`
+- `IEGD_IOCTL_ALLOC_GPUVM`
+- `IEGD_IOCTL_CLOSE_GPUVM`
 - `IEGD_IOCTL_WAIT_PAGE_FLIP`
 - `IEGD_IOCTL_PAGE_FLIP`
 
@@ -46,7 +46,7 @@ Primary use:
 - quick sanity check of the display configuration after driver load.
 
 Ioctls used:
-- `IEGD_IOCTL_GET_DISPLAY_INFO`
+- `IEGD_IOCTL_GET_DISPLAY_LIST`
 
 ## Build
 

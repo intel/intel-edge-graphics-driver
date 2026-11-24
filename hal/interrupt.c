@@ -5,19 +5,21 @@
 
 #include "oal.h"
 #include "iegd.h"
+#include "iegd_render.h"
 #include "hal.h"
-#include "hw_engine.h"
-#include "xe_irq_regs.h"
-#include "xe_guc_regs.h"
+#include "cmn_irq_regs.h"
 #include "display/fb.h"
-#include "guc_ct.h"
 #include "buffer.h"
 
 /* Interrupt Handling
  *
- * Implements DG1/PTL-style interrupt dispatch for IEGD (Panther Lake).
+ * Common display and GT/GuC interrupt code for IEGD.  The top-level MSI
+ * service routine, reset, and postinstall sequences are platform-specific and
+ * reached through &iegd_interrupt_ops (hal/interrupt_<platform>.c).
  *
- * Four-level interrupt hierarchy (top to bottom):
+ * Interrupt hierarchy (top to bottom).  DG1_MSTR_TILE_INTR exists only on
+ * tile-wrapper platforms such as PTL; elsewhere the graphics master register
+ * is the top-level gate.
  *
  *   DG1_MSTR_TILE_INTR (0x190008)  ← actual PCIe MSI gate on PTL
  *     bit 31  – DG1_MSTR_IRQ: arm / pending
@@ -35,42 +37,39 @@
  *   Per-pipe IIR (0x44400 + pipe*0x10): GEN8_PIPE_VBLANK, FIFO_UNDERRUN
  *
  *   --- GT / Command Streamer path (MASTER_IRQ) ---
- *   GT_INTR_DW0/DW1 (0x190018/0x19001c): per-engine pending bits
- *   (placeholder — not yet implemented)
+ *   GT_INTR_DW0/DW1 (0x190018/0x19001c): per-engine pending bits and the
+ *   GuC G2H notification (INTR_GUC)
+ *   (handled in hal/gt_irq.c, render-enabled devices only)
  *
- *   --- GuC / GU_MISC path (GU_MISC_IRQ) ---
- *   GU_MISC_IIR: GuC CT, GSC events
- *   (placeholder — not yet implemented)
+ *   --- GU_MISC path (GU_MISC_IRQ) ---
+ *   GU_MISC_IIR: HECI/GSC events
+ *   (placeholder — not yet implemented; guc_irq_handler() in hal/gt_irq.c is a
+ *   TODO stub.  GuC CT interrupts arrive through the GT path above, not here)
  *
  * Code structure:
  *   display_de_pipe_irq_handler() – per-pipe vblank / underrun dispatch
  *   display_irq_handler()         – display sub-system dispatch (DISPLAY_IRQ)
  *   display_irq_reset()           – mask/clear display pipe registers
- *   display_irq_postinstall()     – unmask vblank, enable GEN11_DISPLAY_INT_CTL
+ *   interrupt_display_postinstall() – program per-pipe IMR/IER; vblank stays
+ *                                   masked until a flip is queued
+ *                                   (irq_enable_pipe_vblank())
  *
- *   gt_irq_handler()              – GT/CS dispatch stub
- *   gt_irq_reset()                – GT reset stub
- *   gt_irq_postinstall()          – GT postinstall stub
+ *   gt_irq_handler(), guc_irq_handler() and their postinstall
+ *   counterparts – GT/GuC dispatch; render-only, live in hal/gt_irq.c
+ *   and are reached via IEGD_RENDER_IRQ_DISPATCH/POSTINSTALL.
+ *   gt_guc_irq_reset() masks/clears the same GT/GuC registers but is
+ *   common code, since a display-only build still must not leave a
+ *   stale GT/GuC source unmasked when the top-level MSI gate is armed.
  *
- *   guc_irq_handler()             – GuC dispatch stub
- *   guc_irq_reset()               – GuC reset stub
- *   guc_irq_postinstall()         – GuC postinstall stub
- *
- *   iegd_irq_handler()            – top-level MSI ISR: DG1_MSTR_TILE_INTR +
- *                                   GFX_MSTR_IRQ dispatch to subsystems
- *   irq_reset()                   – full top-down reset (all subsystems)
- *   irq_postinstall()             – full bottom-up enable (all subsystems)
+ *   iegd_dev->platform_desc->interrupt_ops->handler
+ *                                 – platform top-level MSI ISR: samples the
+ *                                   master gate(s) and dispatches to subsystems
+ *   irq_reset()                   – platform full reset (all subsystems)
+ *   irq_postinstall()             – platform full enable (all subsystems)
  *
  *   interrupt_install()           – MSI alloc + request_irq + irq_postinstall
  *   interrupt_uninstall()         – irq_reset + free_irq
  */
-
-/* Forward declarations for subsystem reset/postinstall called by the
- * top-level irq_reset() and irq_postinstall() aggregators below. */
-static void gt_irq_reset(struct iegd_device *iegd_dev);
-static void gt_irq_postinstall(struct iegd_device *iegd_dev);
-static void guc_irq_reset(struct iegd_device *iegd_dev);
-static void guc_irq_postinstall(struct iegd_device *iegd_dev);
 
 /**
  * @brief Release the prev_fb buffer displaced by the most recent flip.
@@ -87,18 +86,18 @@ static void guc_irq_postinstall(struct iegd_device *iegd_dev);
 static void flip_put_work_fn(oal_work_t *work)
 {
 	struct iegd_flip_state *flip = oal_container_of(work, struct iegd_flip_state, put_work);
-	struct iegd_buffer *buffer = NULL;
+	struct iegd_buffer_object *bo = NULL;
 	unsigned long flags = 0;
 
 	oal_spin_lock_irqsave(&flip->lock, flags);
 	if (!flip->pending) {
-		buffer = flip->prev_fb;
+		bo = flip->prev_fb;
 		flip->prev_fb = NULL;
 	}
 	oal_spin_unlock_irqrestore(&flip->lock, flags);
 
-	if (buffer) {
-		free_buffer(buffer);
+	if (bo) {
+		free_buffer(bo);
 	}
 }
 
@@ -123,19 +122,20 @@ static void display_de_pipe_irq_handler(struct iegd_device *iegd_dev, u8 pipe, u
 	}
 }
 
-/*
+/**
  * display_irq_handler - dispatch display sub-system interrupts
  * @iegd_dev:   device
  * @master_ctl: snapshot of GFX_MSTR_IRQ already acked
  *
- * Called from iegd_irq_handler() when DISPLAY_IRQ is set in GFX_MSTR_IRQ.
+ * Called from the platform MSI handler when DISPLAY_IRQ is set in GFX_MSTR_IRQ.
  * Mirrors xe_display_irq_handler() from the Xe driver.
  */
-static void display_irq_handler(struct iegd_device *iegd_dev, u32 master_ctl)
+void display_irq_handler(struct iegd_device *iegd_dev, u32 master_ctl)
 {
+	const struct iegd_interrupt_ops *ops = iegd_dev->platform_desc->interrupt_ops;
 	u32 disp_ctl = 0;
 	u32 iir = 0;
-	u8 pipe = 0;
+	int pipe = 0;
 
 	if (!(master_ctl & DISPLAY_IRQ)) {
 		return;
@@ -158,327 +158,56 @@ static void display_irq_handler(struct iegd_device *iegd_dev, u32 master_ctl)
 		display_de_pipe_irq_handler(iegd_dev, pipe, iir);
 	}
 
-	hal_write_reg(GEN11_DISPLAY_INT_CTL, GEN11_DISPLAY_IRQ_ENABLE);
-}
+	if (ops->display_ack_sources) {
+		ops->display_ack_sources(iegd_dev, disp_ctl);
+	}
 
-/* ====================================================================
- * GT / Command Streamer interrupt handling
- *
- * Handles MI_USER_INTERRUPT from GPU engines to wake job completion
- * waiters.  Mirrors the GT IRQ path in xe_irq.c:
- *   GT_INTR_DW(bank) → IIR_REG_SELECTOR → INTR_IDENTITY_REG →
- *   per-engine dispatch via xe_hw_engine_handle_irq().
- *
- * For iegd we only need bank 0 (RCS0 + BCS0) and the USER_INTERRUPT
- * bit to trigger iegd_hw_fence_irq_run(), which signals pending fences
- * and drives IEGD_IOCTL_WAIT_SEQNO completion.
- * ==================================================================== */
+	if (!ops->display_gate_until_flip) {
+		hal_write_reg(GEN11_DISPLAY_INT_CTL, GEN11_DISPLAY_IRQ_ENABLE);
+		return;
+	}
 
-/*
- * gt_engine_identity - Read the engine interrupt identity register
- *
- * Writes IIR_REG_SELECTOR to latch the identity, spins using
- * oal_local_clock() for up to 100µs until INTR_DATA_VALID is set, acks
- * by writing back, and returns the raw identity word.  Uses
- * oal_local_clock() rather than udelay() because this runs in hard IRQ
- * context where sleeping or spin-delay helpers are unsafe.
- */
-static u32 gt_engine_identity(struct iegd_device *dev, u32 bank, u32 bit)
-{
-	u32 ident = 0;
-	u64 start = oal_local_clock();
-
-	mmio_write32(dev->mmio_base, IIR_REG_SELECTOR(bank), BIT(bit));
-
-	do {
-		ident = mmio_read32(dev->mmio_base, INTR_IDENTITY_REG(bank));
-		if (ident & INTR_DATA_VALID) {
+	/* Keep the display gate closed while no page flip is pending. */
+	for (pipe = 0; pipe < MAX_NUM_PIPES; pipe++) {
+		if (!(iegd_dev->irq.de_pipe_imr[pipe] & GEN8_PIPE_VBLANK)) {
+			hal_write_reg(GEN11_DISPLAY_INT_CTL, GEN11_DISPLAY_IRQ_ENABLE);
 			break;
 		}
-	} while (oal_local_clock() - start < 100 * 1000ULL); /* 100µs in ns */
-
-	if (!(ident & INTR_DATA_VALID)) {
-		return 0;
-	}
-
-	/* Ack the identity register */
-	mmio_write32(dev->mmio_base, INTR_IDENTITY_REG(bank), ident);
-
-	return ident;
-}
-
-/*
- * gt_irq_handler - dispatch GT / engine interrupts
- *
- * Called from iegd_irq_handler() when MASTER_IRQ (bit 31) is set.
- * Reads GT_INTR_DW(0) to identify which engine fired, resolves the
- * identity to get the interrupt vector, and wakes job completion
- * waiters on the matching engine.
- */
-static void gt_irq_handler(struct iegd_device *iegd_dev, u32 master_ctl)
-{
-	u32 intr_dw = 0;
-	u32 acked_dw = 0;
-	u32 identity = 0;
-	u16 intr_vec = 0;
-	u8 engine_class = 0;
-	unsigned long tmp = 0;
-	int bit = 0;
-	struct iegd_hw_engine *hwe = NULL;
-
-	/*
-	 * Check GT_DW_IRQ(0) — bit 0 in GFX_MSTR_IRQ for GT bank 0.
-	 * Bank 0 contains RCS0 (bit 0) and BCS0 (bit 15) and GUC (bit 25).
-	 */
-	if (!(master_ctl & GT_DW_IRQ(0))) {
-		return;
-	}
-
-	intr_dw = mmio_read32(iegd_dev->mmio_base, GT_INTR_DW(0));
-
-	if (!intr_dw) {
-		return;
-	}
-
-	tmp = intr_dw;
-	for_each_set_bit(bit, &tmp, 32)
-	{
-		identity = gt_engine_identity(iegd_dev, 0, bit);
-		if (!identity) {
-			/*
-			 * INTR_DATA_VALID did not assert within the 100µs spin.
-			 * Do NOT include this bit in acked_dw so GT_INTR_DW(0)
-			 * retains it; the polling fallback in iegd_fence_wait()
-			 * will recover if the GPU already wrote the seqno.
-			 */
-			WARN_ONCE(1, "iegd: gt_irq_handler: identity timeout bank 0 bit %d\n", bit);
-			continue;
-		}
-
-		engine_class = (identity >> 16) & 0x7; /* INTR_ENGINE_CLASS */
-		intr_vec = identity & 0xFFFF;		   /* INTR_ENGINE_INTR */
-
-		/*
-		 * INTR_GUC (bit 25) — GuC G2H notification.
-		 * Wake ct->g2h_wq waiters and queue g2h_worker to drain the
-		 * G2H ring.  Must be handled before the engine-class dispatch
-		 * below since GuC has no IEGD engine-class mapping.
-		 */
-		if (BIT(bit) & INTR_GUC) {
-			if (intr_vec & GUC_INTR_GUC2HOST) {
-				iegd_guc_ct_irq_handler(iegd_dev);
-			}
-			acked_dw |= BIT(bit);
-			continue;
-		}
-
-		/* Map GT engine class to iegd engine class.
-		 * HW identity classes: 0=Render, 1=Video, 2=VideoEnhance, 3=Copy, 4=Compute
-		 */
-		if (engine_class == 0) { /* RENDER */
-			hwe = iegd_dev->hw_engines[IEGD_ENGINE_CLASS_RENDER];
-		} else if (engine_class == 3) { /* COPY / BLITTER */
-			hwe = iegd_dev->hw_engines[IEGD_ENGINE_CLASS_BLITTER];
-		} else {
-			hwe = NULL;
-		}
-
-		if (hwe && (intr_vec & GT_RENDER_USER_INTERRUPT)) {
-			iegd_hw_fence_irq_run(&hwe->fence_irq);
-		}
-		acked_dw |= BIT(bit);
-	}
-
-	/*
-	 * W1C-ack only the bits we successfully processed.  Bits for which
-	 * gt_engine_identity() timed out are intentionally left set so the
-	 * hardware retains them; iegd_fence_wait()'s polling fallback will
-	 * catch the completion if the interrupt is not re-delivered.
-	 */
-	if (acked_dw) {
-		mmio_write32(iegd_dev->mmio_base, GT_INTR_DW(0), acked_dw);
 	}
 }
 
-/*
- * gt_irq_reset - mask and disable all GT engine interrupts
- */
-static void gt_irq_reset(struct iegd_device *iegd_dev)
-{
-	/* Disable per-engine class interrupt enable */
-	mmio_write32(iegd_dev->mmio_base, RENDER_COPY_INTR_ENABLE, 0);
-
-	/* Mask all per-engine interrupts */
-	mmio_write32(iegd_dev->mmio_base, RCS0_RSVD_INTR_MASK, ~0u);
-	mmio_write32(iegd_dev->mmio_base, BCS_RSVD_INTR_MASK, ~0u);
-
-	/* Clear any pending GT interrupts */
-	mmio_write32(iegd_dev->mmio_base, GT_INTR_DW(0), ~0u);
-	mmio_write32(iegd_dev->mmio_base, GT_INTR_DW(1), ~0u);
-}
-
-/*
- * gt_irq_postinstall - unmask and enable GT engine interrupts
- *
- * Programs the per-class enable registers and per-engine masks
- * so MI_USER_INTERRUPT from RCS0 and BCS0 can reach the CPU.
- *
- * Register hierarchy (DG1/PTL with GuC):
- *   RENDER_COPY_INTR_ENABLE — per-class enable (ENGINE1=RCS, ENGINE0=BCS)
- *   RCS0_RSVD_INTR_MASK    — per-instance mask (active-low, ENGINE1 field)
- *   BCS_RSVD_INTR_MASK     — per-instance mask (active-low, ENGINE1 field)
- */
-static void gt_irq_postinstall(struct iegd_device *iegd_dev)
-{
-	u32 unmask = GT_RENDER_USER_INTERRUPT;
-	u32 val = 0;
-	u32 stale = 0;
-	unsigned long tmp = 0;
-	int bit = 0;
-
-	/*
-	 * Drain stale GT_INTR_DW bits via the identity register protocol.
-	 *
-	 * Between irq_reset() and now, the GuC and engines may have
-	 * generated interrupts that set GT_INTR_DW bits.  These bits
-	 * must be consumed through the IIR_REG_SELECTOR / INTR_IDENTITY_REG
-	 * handshake before the hardware will propagate NEW interrupts up
-	 * through GFX_MSTR_IRQ → DG1_MSTR_TILE_INTR → MSI.
-	 */
-	stale = mmio_read32(iegd_dev->mmio_base, GT_INTR_DW(0));
-	if (stale) {
-		tmp = stale;
-		for_each_set_bit(bit, &tmp, 32) gt_engine_identity(iegd_dev, 0, bit);
-		mmio_write32(iegd_dev->mmio_base, GT_INTR_DW(0), stale);
-		DBG("iegd: gt_irq_postinstall: drained stale GT_INTR_DW(0)=0x%x\n", stale);
-	}
-
-	stale = mmio_read32(iegd_dev->mmio_base, GT_INTR_DW(1));
-	if (stale) {
-		tmp = stale;
-		for_each_set_bit(bit, &tmp, 32) gt_engine_identity(iegd_dev, 1, bit);
-		mmio_write32(iegd_dev->mmio_base, GT_INTR_DW(1), stale);
-	}
-
-	/* Enable MI_USER_INTERRUPT for RCS (ENGINE1) and BCS (ENGINE0) */
-	mmio_write32(iegd_dev->mmio_base, RENDER_COPY_INTR_ENABLE,
-				 REG_FIELD_PREP(ENGINE1_MASK, unmask) | REG_FIELD_PREP(ENGINE0_MASK, unmask));
-
-	/* Unmask RCS0 — ENGINE1 field, active-low */
-	val = ~REG_FIELD_PREP(ENGINE1_MASK, unmask);
-	mmio_write32(iegd_dev->mmio_base, RCS0_RSVD_INTR_MASK, val);
-
-	/* Unmask BCS0 — ENGINE1 field, active-low */
-	val = ~REG_FIELD_PREP(ENGINE1_MASK, unmask);
-	mmio_write32(iegd_dev->mmio_base, BCS_RSVD_INTR_MASK, val);
-
-	DBG("iegd: GT interrupts enabled (MI_USER_INTERRUPT for RCS0 + BCS0)\n");
-}
-
-/* ====================================================================
- * GuC / GU_MISC interrupt handling
- *
- * TODO: read GU_MISC_IIR when GU_MISC_IRQ (bit 29) is set in
- * GFX_MSTR_IRQ and dispatch GuC CT response / GSC events.
- * ==================================================================== */
-
-static void guc_irq_handler(struct iegd_device *iegd_dev, u32 master_ctl)
-{
-	/* TODO: handle GU_MISC_IRQ (bit 29) path for HECI/GSC events.
-	 * GuC G2H CT interrupts are handled in gt_irq_handler via INTR_GUC
-	 * (bit 25 of GT_INTR_DW(0)), not through the GU_MISC path.
-	 */
-}
-
-static void guc_irq_reset(struct iegd_device *iegd_dev)
-{
-	/* Disable GuC SG interrupt delivery and mask all bits */
-	mmio_write32(iegd_dev->mmio_base, GUC_SG_INTR_ENABLE, 0);
-	mmio_write32(iegd_dev->mmio_base, GUC_SG_INTR_MASK, ~0u);
-}
-
-static void guc_irq_postinstall(struct iegd_device *iegd_dev)
-{
-	/*
-	 * GuC G2H interrupt enable is deferred until after the microkernel boots:
-	 * guc_enable_irq() is called from iegd_guc_init() just before CT enable,
-	 * using RMW so other GuC interrupt bits are left intact.  Nothing to do
-	 * here — guc_irq_reset() has already zeroed ENABLE and masked all bits.
-	 */
-	(void)iegd_dev;
-}
-
-/* ====================================================================
- * Top-level DG1/PTL interrupt dispatch
- * ==================================================================== */
-
-/*
- * iegd_irq_handler - top-level MSI interrupt service routine
- *
- * Mirrors dg1_irq_handler() from the Xe driver (xe_irq.c).
- * Handles the DG1_MSTR_TILE_INTR / GFX_MSTR_IRQ protocol and
- * dispatches to per-subsystem handlers.  Both WCL (single-tile) and
- * PTL (multi-tile) use this same path: TILE_INTR bit 0 is set when tile
- * 0 has a pending interrupt, and MSIs only fire when the gate (bit 31) is
- * armed.  Writing 0 disables the gate but leaves tile pending bits intact.
- */
-static oal_irqreturn_t iegd_irq_handler(int irq, void *arg)
-{
-	struct iegd_device *iegd_dev = arg;
-	u32 master_tile_ctl = 0;
-	u32 master_ctl = 0;
-
-	/* Step 1: disable MSI gate and read pending tile bits. */
-	hal_write_reg(DG1_MSTR_TILE_INTR.addr, 0);
-	hal_read_reg(DG1_MSTR_TILE_INTR.addr, &master_tile_ctl);
-
-	if (!master_tile_ctl) {
-		hal_write_reg(DG1_MSTR_TILE_INTR.addr, DG1_MSTR_IRQ);
-		return IRQ_NONE;
-	}
-
-	/* Step 2: W1C-ack tile 0. */
-	hal_write_reg(DG1_MSTR_TILE_INTR.addr, master_tile_ctl);
-
-	/* Step 3: read and W1C-ack GFX_MSTR_IRQ. */
-	hal_read_reg(GFX_MSTR_IRQ.addr, &master_ctl);
-	hal_write_reg(GFX_MSTR_IRQ.addr, master_ctl);
-
-	/* Step 4: dispatch to each sub-system based on GFX_MSTR_IRQ bits */
-	display_irq_handler(iegd_dev, master_ctl); /* bit 16 */
-	gt_irq_handler(iegd_dev, master_ctl);	   /* bit 31 — stub */
-	guc_irq_handler(iegd_dev, master_ctl);	   /* bit 29 — stub */
-
-	/* Step 5: re-arm the top-level MSI gate */
-	hal_write_reg(DG1_MSTR_TILE_INTR.addr, DG1_MSTR_IRQ);
-
-	return IRQ_HANDLED;
-}
-
-/*
+/**
  * display_irq_reset - mask and clear display pipe interrupt registers
  * @iegd_dev: device
  *
- * Resets only the display-specific registers (GEN11_DISPLAY_INT_CTL
- * and GEN8_DE_PIPE_*).  The top-level gates (DG1_MSTR_TILE_INTR and
- * GFX_MSTR_IRQ) are handled by irq_reset().
+ * Resets only the display-specific registers (GEN11_DISPLAY_INT_CTL,
+ * GEN8_DE_PIPE_* and any platform-specific display sources reset through
+ * &iegd_interrupt_ops.display_reset_sources).  The top-level gates are handled
+ * by the platform reset callback invoked through irq_reset().
+ *
+ * Pipe registers are skipped while the pipe's power well is off: they are
+ * inaccessible then, and the hardware resets them when the well powers down.
+ * This makes the reset safe at probe, before display power is initialized,
+ * and at uninstall, after display power has been released.
  */
-static void display_irq_reset(struct iegd_device *iegd_dev)
+void display_irq_reset(struct iegd_device *iegd_dev)
 {
-	u8 pipe = 0;
-	u32 iir = 0;
+	int pipe = 0;
 
 	hal_write_reg(GEN11_DISPLAY_INT_CTL, 0);
 
 	for (pipe = 0; pipe < MAX_NUM_PIPES; pipe++) {
+		iegd_dev->irq.de_pipe_imr[pipe] = 0xffffffff;
+		if (!power_is_pipe_enabled(iegd_dev, (u8)pipe)) {
+			continue;
+		}
 		hal_write_reg(GEN8_DE_PIPE_IMR(pipe), 0xffffffff);
 		hal_write_reg(GEN8_DE_PIPE_IER(pipe), 0);
-		hal_read_reg(GEN8_DE_PIPE_IIR(pipe), &iir);
-		if (iir) {
-			hal_write_reg(GEN8_DE_PIPE_IIR(pipe), iir);
-		}
+		hal_write_reg(GEN8_DE_PIPE_IIR(pipe), 0xffffffff);
+	}
 
-		iegd_dev->irq.de_pipe_imr[pipe] = 0xffffffff;
+	if (iegd_dev->platform_desc->interrupt_ops->display_reset_sources) {
+		iegd_dev->platform_desc->interrupt_ops->display_reset_sources(iegd_dev);
 	}
 }
 
@@ -506,6 +235,9 @@ void irq_enable_pipe_vblank(struct iegd_device *iegd_dev, u8 pipe)
 
 	hal_write_reg(GEN8_DE_PIPE_IMR(pipe), imr);
 	iegd_dev->irq.de_pipe_imr[pipe] = imr;
+	if (iegd_dev->platform_desc->interrupt_ops->display_gate_until_flip) {
+		hal_write_reg(GEN11_DISPLAY_INT_CTL, GEN11_DISPLAY_IRQ_ENABLE);
+	}
 }
 
 /*
@@ -527,7 +259,7 @@ void irq_disable_pipe_vblank(struct iegd_device *iegd_dev, u8 pipe)
 }
 
 /*
- * display_irq_postinstall - enable display pipe interrupts
+ * interrupt_display_postinstall - enable display pipe interrupts
  * @iegd_dev: device
  *
  * Programs only the display-specific registers.  The top-level MSI gate
@@ -536,11 +268,15 @@ void irq_disable_pipe_vblank(struct iegd_device *iegd_dev, u8 pipe)
  *
  * Vblank is left MASKED in IMR at this point; irq_enable_pipe_vblank() will
  * unmask it on demand when a flip is queued.
- * IER enables both VBLANK and FIFO_UNDERRUN so delivery propagates once
- * IMR is opened and underrun status can be serviced/cleared.
+ *
+ * When the platform reports FIFO underrun (&iegd_interrupt_ops.display_report_underrun),
+ * IMR unmasks it and IER enables both VBLANK and FIFO_UNDERRUN so delivery
+ * propagates once IMR is opened and underrun status can be serviced/cleared.
+ * Otherwise all pipe events stay masked and IER enables vblank only.
  */
 void interrupt_display_postinstall(struct iegd_device *iegd_dev)
 {
+	const struct iegd_interrupt_ops *ops = iegd_dev->platform_desc->interrupt_ops;
 	u8 pipe = 0;
 	u32 imr = 0;
 	u32 ier = 0;
@@ -550,6 +286,7 @@ void interrupt_display_postinstall(struct iegd_device *iegd_dev)
 	 * IMR bit = 1 means masked; 0 means unmasked.  IER bit = 1 enables
 	 * IIR propagation to DISPLAY_INT_CTL (required for MSI delivery).
 	 *
+	 * With underrun reporting:
 	 * IMR: unmask FIFO_UNDERRUN (bit 31) so the handler can clear stale
 	 * IIR bits and prevent them from blocking vblank latching.  Vblank
 	 * (bit 0) stays masked here; irq_enable_pipe_vblank() opens it per-flip.
@@ -560,11 +297,20 @@ void interrupt_display_postinstall(struct iegd_device *iegd_dev)
 	 * in IER so the handler can W1C-clear IIR bit 31; if bit 31 is
 	 * unmasked in IMR but not enabled in IER, it latches but is never
 	 * cleared and blocks vblank from latching.
+	 *
+	 * Without underrun reporting, all events stay masked and only vblank
+	 * is enabled in IER, which avoids delivering a persistent underrun
+	 * condition before the display has framebuffer/watermark programming.
 	 */
-	imr = (u32)~GEN8_PIPE_FIFO_UNDERRUN;
-	ier = GEN8_PIPE_VBLANK | GEN8_PIPE_FIFO_UNDERRUN;
+	if (ops->display_report_underrun) {
+		imr = (u32)~GEN8_PIPE_FIFO_UNDERRUN;
+		ier = GEN8_PIPE_VBLANK | GEN8_PIPE_FIFO_UNDERRUN;
+	} else {
+		imr = 0xffffffff;
+		ier = GEN8_PIPE_VBLANK;
+	}
 
-	for (u8 port = 0; port < MAX_DDI_PORTS; port++) {
+	for (int port = 0; port < MAX_DDI_PORTS; port++) {
 		if (!iegd_dev->port_configs[port].initialized) {
 			continue;
 		}
@@ -591,76 +337,53 @@ void interrupt_display_postinstall(struct iegd_device *iegd_dev)
 			hal_write_reg(GEN8_DE_PIPE_IER(pipe), ier);
 
 			hal_read_reg(GEN8_DE_PIPE_IER(pipe), &readback);
-			INFO("iegd: pipe %c underrun enabled, vblank gated — IER readback=0x%x\n", 'A' + pipe, readback);
+			INFO("iegd: pipe %c underrun %s, vblank gated — IER readback=0x%x\n", 'A' + pipe,
+				 ops->display_report_underrun ? "enabled" : "masked", readback);
 
 			iegd_dev->irq.de_pipe_imr[pipe] = imr;
 		}
 	}
 
+	if (ops->display_ack_sources) {
+		ops->display_ack_sources(iegd_dev, 0xffffffff);
+	}
+
+	if (ops->display_gate_until_flip) {
+		INFO("iegd: display irq configured; DISPLAY_INT_CTL gated off until first flip\n");
+		return;
+	}
+
 	hal_write_reg(GEN11_DISPLAY_INT_CTL, GEN11_DISPLAY_IRQ_ENABLE);
 }
 
-/*
- * irq_reset - full top-down interrupt reset across all subsystems
+/**
+ * gt_guc_irq_reset - mask, disable, and clear GT/GuC interrupt sources
  * @iegd_dev: device
  *
- * Mirrors the DG1/PTL reset sequence from Xe (xe_irq_reset):
- *   1. dg1_intr_disable: write 0, read-back + ack pending tile bits.
- *      Required so tile 0 is not left set across rmmod/insmod — if it
- *      remains set hardware treats it as "in service" and will NOT
- *      re-assert the MSI edge on the next insmod.
- *   2. dg1_irq_reset per subsystem (display, GT, GuC).
- *   3. dg1_irq_reset_mstr: write ~0 to GFX_MSTR_IRQ (W1C) to clear
- *      all stale pending bits LAST.
+ * Common code (not gated behind IEGD_ENABLE_RENDER): a display-only
+ * build never calls into hal/gt_irq.c, so without this the GT/GuC
+ * interrupt-enable and mask registers would be left in whatever state
+ * firmware or a previous driver instance left them.  irq_postinstall()
+ * still arms the top-level MSI gate, so an unmasked stale GT/GuC source
+ * would otherwise generate interrupts the display-only dispatch path
+ * never acknowledges.
  */
-static void irq_reset(struct iegd_device *iegd_dev)
+void gt_guc_irq_reset(struct iegd_device *iegd_dev)
 {
-	u32 pending = 0;
+	/* Disable per-engine class interrupt enable */
+	mmio_write32(iegd_dev->mmio_base, RENDER_COPY_INTR_ENABLE, 0);
 
-	/* Step 1: disable MSI gate and ack any pending tile bits */
-	hal_write_reg(DG1_MSTR_TILE_INTR.addr, 0);
-	hal_read_reg(DG1_MSTR_TILE_INTR.addr, &pending);
-	if (pending) {
-		hal_write_reg(DG1_MSTR_TILE_INTR.addr, pending);
-	}
+	/* Mask all per-engine interrupts */
+	mmio_write32(iegd_dev->mmio_base, RCS0_RSVD_INTR_MASK, ~0u);
+	mmio_write32(iegd_dev->mmio_base, BCS_RSVD_INTR_MASK, ~0u);
 
-	/* Step 2: reset each sub-system */
-	display_irq_reset(iegd_dev);
-	gt_irq_reset(iegd_dev);
-	guc_irq_reset(iegd_dev);
+	/* Clear any pending GT interrupts */
+	mmio_write32(iegd_dev->mmio_base, GT_INTR_DW(0), ~0u);
+	mmio_write32(iegd_dev->mmio_base, GT_INTR_DW(1), ~0u);
 
-	/* Step 3: W1C-clear all pending bits in GFX_MSTR_IRQ last */
-	hal_write_reg(GFX_MSTR_IRQ.addr, ~0u);
-}
-
-/*
- * irq_postinstall - full bottom-up interrupt enable across all subsystems
- * @iegd_dev: device
- *
- * Mirrors xe_irq_postinstall() for GRAPHICS_VERx100 >= 1210:
- *   1. Enable sub-system registers (display pipes, GT engines, GuC).
- *   2. Arm DG1_MSTR_TILE_INTR LAST — this is the only top-level write
- *      for DG1/PTL.  GFX_MSTR_IRQ is W1C and must NOT be written here
- *      (that is the xelp path only).
- *   3. Stall readback to flush the PCI write before returning.
- */
-static void irq_postinstall(struct iegd_device *iegd_dev)
-{
-	u32 rb_tile = 0;
-
-	/* Program non-display sub-system interrupt registers bottom-up.
-	 * Display IRQ postinstall is run from display_hw_init() after ports are
-	 * initialized and pipes are known.
-	 */
-	gt_irq_postinstall(iegd_dev);
-	guc_irq_postinstall(iegd_dev);
-
-	/*
-	 * Arm the top-level MSI gate last — mirrors dg1_intr_enable(stall=true).
-	 */
-	hal_write_reg(DG1_MSTR_TILE_INTR.addr, DG1_MSTR_IRQ);
-	hal_read_reg(DG1_MSTR_TILE_INTR.addr, &rb_tile); /* stall / flush */
-	INFO("iegd: MSI gate armed — TILE_INTR readback=0x%x\n", rb_tile);
+	/* Disable GuC SG interrupt delivery and mask all bits */
+	mmio_write32(iegd_dev->mmio_base, GUC_SG_INTR_ENABLE, 0);
+	mmio_write32(iegd_dev->mmio_base, GUC_SG_INTR_MASK, ~0u);
 }
 
 /**
@@ -671,7 +394,7 @@ static void irq_postinstall(struct iegd_device *iegd_dev)
  */
 void interrupt_init(struct iegd_device *iegd_dev)
 {
-	u8 pipe = 0;
+	int pipe = 0;
 
 	for (pipe = 0; pipe < MAX_NUM_PIPES; pipe++) {
 		oal_spin_lock_init(&iegd_dev->irq.flip[pipe].lock);
@@ -721,7 +444,7 @@ int interrupt_install(struct iegd_device *iegd_dev)
 	irq_reset(iegd_dev);
 
 	/* Flags must be 0 for MSI/MSI-X — no sharing, no threading */
-	ret = oal_request_irq(irq, iegd_irq_handler, 0, DRIVER_NAME, iegd_dev);
+	ret = oal_request_irq(irq, iegd_dev->platform_desc->interrupt_ops->handler, 0, DRIVER_NAME, iegd_dev);
 	if (ret) {
 		ERR("iegd: Failed to request IRQ %d: %d\n", irq, ret);
 		oal_pci_free_irq_vectors(pdev);
@@ -760,3 +483,15 @@ void interrupt_uninstall(struct iegd_device *iegd_dev)
 
 	INFO("iegd: Interrupts uninstalled\n");
 }
+
+/**
+ * irq_postinstall - Install subsystem interrupts and enable the platform gate
+ * @iegd_dev: Device providing the platform interrupt backend
+ */
+void irq_postinstall(struct iegd_device *iegd_dev) { iegd_dev->platform_desc->interrupt_ops->postinstall(iegd_dev); }
+
+/**
+ * irq_reset - Reset interrupt sources through the platform backend
+ * @iegd_dev: Device whose interrupt sources and master gate are reset
+ */
+void irq_reset(struct iegd_device *iegd_dev) { iegd_dev->platform_desc->interrupt_ops->reset(iegd_dev); }

@@ -6,7 +6,7 @@
  *
  * Spawns N threads, each of which repeatedly:
  *   1. Creates an exec queue         (exercises alloc_guc_id under lock)
- *   2. Allocates BOs + batch buffer
+ *   2. Allocates GPUVMs + batch buffer
  *   3. Submits MI_STORE_DWORD_IMM    (exercises seqno++ under lock,
  *                                      register + submit outside lock)
  *   4. Verifies GPU wrote correctly
@@ -45,7 +45,7 @@
 #define MAX_THREADS 128
 #define MAX_ITERATIONS 100000
 #define MAGIC_BASE 0xCAFE0000u
-#define BO_SIZE 4096
+#define GPUVM_SIZE 4096
 
 /* Shared state */
 static atomic_int total_pass;
@@ -57,10 +57,10 @@ struct thread_args
 	int iterations;
 };
 
-/* ── BO helpers ──────────────────────────────────────────── */
+/* ── GPUVM helpers ──────────────────────────────────────────── */
 
-/** BO tracking structure for handle, size, and GPU address */
-struct iegd_bo
+/** GPUVM tracking structure for handle, size, and GPU address */
+struct iegd_gpuvm
 {
 	uint32_t handle;
 	uint32_t size;
@@ -68,57 +68,57 @@ struct iegd_bo
 };
 
 /**
- * alloc_bo - Allocate a buffer object via ioctl
+ * alloc_gpuvm - Allocate a GPUVM via ioctl
  * @fd: file descriptor for /dev/iegd
  * @size: size in bytes to allocate
  *
- * Returns pointer to allocated iegd_bo or NULL on failure.
+ * Returns pointer to allocated iegd_gpuvm or NULL on failure.
  */
-static struct iegd_bo *alloc_bo(int fd, uint32_t size)
+static struct iegd_gpuvm *alloc_gpuvm(int fd, uint32_t size)
 {
-	struct iegd_bo *bo = calloc(1, sizeof(*bo));
-	struct iegd_alloc_bo alloc = {
+	struct iegd_gpuvm *gpuvm = calloc(1, sizeof(*gpuvm));
+	struct iegd_alloc_gpuvm alloc = {
 		.size = size,
 		.vma_alignment = 4096,
 	};
 
-	if (!bo) {
+	if (!gpuvm) {
 		return NULL;
 	}
 
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc) < 0) {
-		free(bo);
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc) < 0) {
+		free(gpuvm);
 		return NULL;
 	}
 
-	bo->handle = alloc.handle;
-	bo->size = size;
-	bo->gpu_addr = alloc.gpu_addr;
-	return bo;
+	gpuvm->handle = alloc.handle;
+	gpuvm->size = size;
+	gpuvm->gpu_addr = alloc.gpu_addr;
+	return gpuvm;
 }
 
 /**
- * free_bo - Free a buffer object via ioctl
+ * free_gpuvm - Free a GPUVM via ioctl
  * @fd: file descriptor for /dev/iegd
- * @bo: buffer object to free
+ * @gpuvm: GPUVM to free
  */
-static void free_bo(int fd, struct iegd_bo *bo)
+static void free_gpuvm(int fd, struct iegd_gpuvm *gpuvm)
 {
-	struct iegd_bo_handle fh = {.handle = bo->handle};
-	ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
-	free(bo);
+	struct iegd_close_gpuvm fh = {.handle = gpuvm->handle};
+	ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
+	free(gpuvm);
 }
 
 /**
- * mmap_bo - Memory-map a buffer object for CPU access
+ * mmap_gpuvm - Memory-map a GPUVM for CPU access
  * @fd: file descriptor for /dev/iegd
- * @bo: buffer object to map
+ * @gpuvm: GPUVM to map
  *
  * Returns mapped pointer or MAP_FAILED on error.
  */
-static void *mmap_bo(int fd, struct iegd_bo *bo)
+static void *mmap_gpuvm(int fd, struct iegd_gpuvm *gpuvm)
 {
-	return mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)bo->handle);
+	return mmap(NULL, gpuvm->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)gpuvm->handle);
 }
 
 /* ── Exec queue helpers ──────────────────────────────────── */
@@ -155,17 +155,17 @@ static void exec_queue_destroy(int fd, uint32_t eq_id)
 /* ── Batch buffer + submit ───────────────────────────────── */
 
 /**
- * emit_sdi - Write MI_STORE_DWORD_IMM batch into a buffer object
+ * emit_sdi - Write MI_STORE_DWORD_IMM batch into a GPUVM
  * @fd: file descriptor for /dev/iegd
- * @bb: batch buffer BO to write commands into
+ * @bb: batch buffer GPUVM to write commands into
  * @target_addr: GPU address to store to
  * @value: 32-bit value to store
  *
  * Returns 0 on success or -1 on mmap failure.
  */
-static int emit_sdi(int fd, struct iegd_bo *bb, uint64_t target_addr, uint32_t value)
+static int emit_sdi(int fd, struct iegd_gpuvm *bb, uint64_t target_addr, uint32_t value)
 {
-	uint32_t *ptr = mmap_bo(fd, bb);
+	uint32_t *ptr = mmap_gpuvm(fd, bb);
 	if (ptr == MAP_FAILED) {
 		return -1;
 	}
@@ -184,21 +184,22 @@ static int emit_sdi(int fd, struct iegd_bo *bb, uint64_t target_addr, uint32_t v
  * submit_and_verify - Submit a batch and verify GPU wrote the expected value
  * @fd: file descriptor for /dev/iegd
  * @eq_id: exec queue ID
- * @bb: batch buffer BO
- * @target: target BO to read back
+ * @bb: batch buffer GPUVM
+ * @target: target GPUVM to read back
  * @expected: expected 32-bit value at target[0]
  *
  * Returns 0 if GPU wrote the expected value, -1 otherwise.
  */
-static int submit_and_verify(int fd, uint32_t eq_id, struct iegd_bo *bb, struct iegd_bo *target, uint32_t expected)
+static int submit_and_verify(int fd, uint32_t eq_id, struct iegd_gpuvm *bb, struct iegd_gpuvm *target,
+							 uint32_t expected)
 {
 	uint32_t handles[2] = {target->handle, bb->handle};
 	struct iegd_exec_batchbuffer exec = {
 		.batch_handles = (uintptr_t)&bb->handle,
 		.num_batchbuffers = 1,
 		.exec_queue_id = eq_id,
-		.bo_handles = (uintptr_t)handles,
-		.bo_handle_count = 2,
+		.gpuvm_handles = (uintptr_t)handles,
+		.gpuvm_handle_count = 2,
 	};
 	uint32_t *ptr = NULL;
 	int ok = 0;
@@ -229,7 +230,7 @@ static int submit_and_verify(int fd, uint32_t eq_id, struct iegd_bo *bb, struct 
 		return -1;
 	}
 
-	ptr = mmap_bo(fd, target);
+	ptr = mmap_gpuvm(fd, target);
 	if (ptr == MAP_FAILED) {
 		return -1;
 	}
@@ -245,7 +246,7 @@ static int submit_and_verify(int fd, uint32_t eq_id, struct iegd_bo *bb, struct 
  * worker - Per-thread entry point for parallel submission stress test
  * @arg: pointer to thread_args with thread ID and iteration count
  *
- * Each iteration: create exec queue, allocate BOs, emit SDI batch,
+ * Each iteration: create exec queue, allocate GPUVMs, emit SDI batch,
  * submit, verify GPU result, destroy queue. Aggregates pass/fail counts.
  *
  * Returns NULL.
@@ -266,8 +267,8 @@ static void *worker(void *arg)
 
 	for (int i = 0; i < iters; i++) {
 		uint32_t magic = MAGIC_BASE | (tid << 8) | i;
-		struct iegd_bo *target = NULL;
-		struct iegd_bo *bb = NULL;
+		struct iegd_gpuvm *target = NULL;
+		struct iegd_gpuvm *bb = NULL;
 		int eq_id = -1;
 		int ret = 0;
 
@@ -279,11 +280,11 @@ static void *worker(void *arg)
 			continue;
 		}
 
-		/* 2. allocate BOs */
-		target = alloc_bo(fd, BO_SIZE);
-		bb = alloc_bo(fd, BO_SIZE);
+		/* 2. allocate GPUVMs */
+		target = alloc_gpuvm(fd, GPUVM_SIZE);
+		bb = alloc_gpuvm(fd, GPUVM_SIZE);
 		if (!target || !bb) {
-			(void)dprintf(STDERR_FILENO, "T%d iter %d: alloc_bo failed\n", tid, i);
+			(void)dprintf(STDERR_FILENO, "T%d iter %d: alloc_gpuvm failed\n", tid, i);
 			fail++;
 			goto cleanup;
 		}
@@ -291,9 +292,9 @@ static void *worker(void *arg)
 		/*
 		 * 3. emit SDI, submit, verify
 		 *
-		 * Note: target BO is not explicitly poisoned because GPU
+		 * Note: target GPUVM is not explicitly poisoned because GPU
 		 * cache coherency with CPU mmap isn't guaranteed yet;
-		 * false passes are unlikely since kzalloc'd BOs start
+		 * false passes are unlikely since kzalloc'd GPUVMs start
 		 * zeroed and magic != 0.
 		 */
 		ret = emit_sdi(fd, bb, target->gpu_addr, magic);
@@ -318,10 +319,10 @@ static void *worker(void *arg)
 			exec_queue_destroy(fd, eq_id);
 		}
 		if (bb) {
-			free_bo(fd, bb);
+			free_gpuvm(fd, bb);
 		}
 		if (target) {
-			free_bo(fd, target);
+			free_gpuvm(fd, target);
 		}
 	}
 

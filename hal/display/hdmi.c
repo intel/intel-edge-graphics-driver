@@ -7,7 +7,7 @@
 
 #include "oal.h"
 #include "hal.h"
-#include "xe_display_regs.h"
+#include "cmn_display_regs.h"
 #include "display/init.h"
 #include "display/ops.h"
 #include "display/hdmi.h"
@@ -115,11 +115,12 @@ static void hdmi_prepare_phy(UNUSED struct iegd_device *iegd_dev, UNUSED struct 
  * @iegd_dev: IEGD device context (unused)
  * @port: DDI port number (unused)
  * @pipe: Pipe index (unused)
+ * @lane_count: Number of active lanes (unused)
  * @link_rate_khz: Link rate in kHz (unused)
  *
  * Return: 0 (no-op for HDMI)
  */
-static int hdmi_prepare_link(UNUSED struct iegd_device *iegd_dev, UNUSED u8 port, UNUSED u8 pipe,
+static int hdmi_prepare_link(UNUSED struct iegd_device *iegd_dev, UNUSED u8 port, UNUSED u8 pipe, UNUSED u8 lane_count,
 							 UNUSED u32 link_rate_khz)
 {
 	return 0;
@@ -131,10 +132,12 @@ static int hdmi_prepare_link(UNUSED struct iegd_device *iegd_dev, UNUSED u8 port
  * @port: DDI port number (unused)
  * @pipe: Pipe index (unused)
  * @pxl_clk_khz: Pixel clock in kHz (unused)
+ * @lane_count: Programmed lane count, in/out (unused)
  *
  * Return: 0 (no-op for HDMI)
  */
-static int hdmi_finish_link(UNUSED struct iegd_device *iegd_dev, UNUSED u8 port, UNUSED u8 pipe, UNUSED u32 pxl_clk_khz)
+static int hdmi_finish_link(UNUSED struct iegd_device *iegd_dev, UNUSED u8 port, UNUSED u8 pipe, UNUSED u32 pxl_clk_khz,
+							UNUSED u8 *lane_count)
 {
 	return 0;
 }
@@ -144,7 +147,7 @@ static int hdmi_finish_link(UNUSED struct iegd_device *iegd_dev, UNUSED u8 port,
  * @port: DDI port number (unused)
  * @pipe: Pipe index (unused)
  */
-static void hdmi_cleanup_port(UNUSED u8 port, UNUSED u8 pipe) {}
+static void hdmi_cleanup_port(UNUSED struct iegd_device *iegd_dev, UNUSED u8 port, UNUSED u8 pipe) {}
 
 static const struct display_proto_ops hdmi_ops = {
 	.panel_type = DISPLAY_PANEL_HDMI,

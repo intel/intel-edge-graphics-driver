@@ -8,20 +8,20 @@
  * @brief Module load/unload/reload and basic open/ioctl tests.
  *
  * @par Subtest Inventory
- * | ## | Pri | Subtest Function Name                                        | Verifies                               |
- * |----|-----|--------------------------------------------------------------|----------------------------------------|
- * | 01 | P1  | subtest_open_get_info                                        | open + GET_INFO succeeds               |
- * | 02 | P2  | subtest_open_close_repeated                                  | open/close repeated: stable            |
- * | 03 | P2  | subtest_double_open                                          | two open fds independent               |
- * | 04 | P3  | subtest_open_read_only                                       | O_RDONLY rejects write ioctl           |
- * | 05 | P2  | subtest_invalid_ioctl                                        | unknown ioctl -> ENOTTY                |
- * | 06 | P1  | subtest_load                                                 | module load: dev node appears          |
- * | 07 | P2  | subtest_unload_with_open_fd                                  | unload blocked by open fd              |
- * | 08 | P1  | subtest_unload                                               | module unload: dev node gone           |
- * | 09 | P1  | subtest_reload                                               | unload + reload: clean state           |
- * | 10 | P3  | subtest_many_reload                                          | N x load/unload: no leak               |
- * | 11 | P3  | subtest_load_with_debug_param                                | load with debug param                  |
- * | 12 | P3  | subtest_reload_no_display                                    | load with port=99 (no display)         |
+ * | ## | Pri | Subtest Function Name             | Verifies                        |
+ * |----|-----|------------------------------------|----------------------------------|
+ * | 01 | P1  | subtest_01_open_get_info           | open + GET_INFO succeeds         |
+ * | 02 | P2  | subtest_02_open_close_repeated     | open/close repeated: stable      |
+ * | 03 | P2  | subtest_03_double_open             | two open fds independent         |
+ * | 04 | P3  | subtest_04_open_read_only          | O_RDONLY ioctl path still responds |
+ * | 05 | P2  | subtest_05_invalid_ioctl           | unknown ioctl -> ENOTTY          |
+ * | 06 | P1  | subtest_06_load                    | module load: dev node appears    |
+ * | 07 | P2  | subtest_07_unload_with_open_fd     | unload blocked by open fd        |
+ * | 08 | P1  | subtest_08_unload                  | module unload: dev node gone     |
+ * | 09 | P1  | subtest_09_reload                  | unload + reload: clean state     |
+ * | 10 | P3  | subtest_10_many_reload             | N x load/unload: no leak         |
+ * | 11 | P3  | subtest_11_load_with_debug_param   | load with debug param            |
+ * | 12 | P3  | subtest_12_reload_no_display       | load with port=99 (no display)   |
  */
 
 #include "iegd_igt_core.h"
@@ -74,7 +74,7 @@ static void wait_for_device_node(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_open_get_info(void)
+static int subtest_01_open_get_info(void)
 {
 	struct iegd_info info;
 	int ret = 0;
@@ -105,7 +105,7 @@ static int subtest_open_get_info(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_open_close_repeated(void)
+static int subtest_02_open_close_repeated(void)
 {
 	int i = 0;
 	int fd = 0;
@@ -150,7 +150,7 @@ static int subtest_open_close_repeated(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_double_open(void)
+static int subtest_03_double_open(void)
 {
 	int fd1 = 0;
 	int fd2 = 0;
@@ -186,7 +186,7 @@ static int subtest_double_open(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_open_read_only(void)
+static int subtest_04_open_read_only(void)
 {
 	int fd = 0;
 	int saved_errno = 0;
@@ -246,7 +246,7 @@ static int subtest_open_read_only(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_invalid_ioctl(void)
+static int subtest_05_invalid_ioctl(void)
 {
 	int fd = 0;
 	int ret = 0;
@@ -283,7 +283,7 @@ static int subtest_invalid_ioctl(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_load(void)
+static int subtest_06_load(void)
 {
 	struct iegd_info info;
 	int fd = 0;
@@ -365,7 +365,7 @@ static int subtest_load(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_unload_with_open_fd(void)
+static int subtest_07_unload_with_open_fd(void)
 {
 	long sysret = 0;
 	int saved_errno = 0;
@@ -451,7 +451,7 @@ static int subtest_unload_with_open_fd(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_unload(void)
+static int subtest_08_unload(void)
 {
 	int ret = 0;
 
@@ -493,7 +493,7 @@ static int subtest_unload(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_reload(void)
+static int subtest_09_reload(void)
 {
 	struct iegd_info info;
 	int fd = 0;
@@ -563,7 +563,7 @@ static int subtest_reload(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_many_reload(void)
+static int subtest_10_many_reload(void)
 {
 	struct iegd_info info;
 	int fd = 0;
@@ -649,7 +649,7 @@ static int subtest_many_reload(void)
  * Confirms a non-default modparam does not corrupt driver init. Restores
  * default module state before returning. Requires CAP_SYS_MODULE.
  */
-static int subtest_load_with_debug_param(void)
+static int subtest_11_load_with_debug_param(void)
 {
 	struct iegd_info info;
 	int fd = 0;
@@ -734,15 +734,15 @@ unload_restore:
 /**
  * @brief Load iegd.ko with port=99 to force a non-fatal display init failure.
  *
- * Verifies that GET_INFO, ALLOC_BO, and EXEC_QUEUE_CREATE succeed when
+ * Verifies that GET_INFO, ALLOC_GPUVM, and EXEC_QUEUE_CREATE succeed when
  * display init is skipped — proving memory and exec paths are display-
  * independent. Restores default module state before returning.
  * Requires CAP_SYS_MODULE.
  */
-static int subtest_reload_no_display(void)
+static int subtest_12_reload_no_display(void)
 {
 	struct iegd_info info;
-	struct iegd_alloc_bo bo = {0};
+	struct iegd_alloc_gpuvm gpuvm = {0};
 	struct iegd_exec_queue_create eq = {0};
 	int fd = -1;
 	int ret = 0;
@@ -807,47 +807,47 @@ static int subtest_reload_no_display(void)
 	iegd_igt_info("GET_INFO ok: vendor=0x%04x device=0x%04x", (unsigned int)info.vendor_id,
 				  (unsigned int)info.device_id);
 
-	/* ALLOC_BO: memory management must be independent of display state */
-	bo.size = 4096;
-	bo.vma_alignment = 4096; /* must be a non-zero power-of-two */
-	bo.flags = 0;
+	/* ALLOC_GPUVM: memory management must be independent of display state */
+	gpuvm.size = 4096;
+	gpuvm.vma_alignment = 4096; /* must be a non-zero power-of-two */
+	gpuvm.flags = 0;
 	{
 		int ioctl_ret = 0;
-		ioctl_ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &bo);
+		ioctl_ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &gpuvm);
 		int ioctl_errno = errno;
 
 		if (ioctl_ret != 0) {
 			if (ioctl_errno == ENOTTY) {
-				iegd_igt_warn("device %s does not expose IEGD_IOCTL_ALLOC_BO", iegd_igt_device_path());
+				iegd_igt_warn("device %s does not expose IEGD_IOCTL_ALLOC_GPUVM", iegd_igt_device_path());
 				skip_no_ioctl = 1;
 			} else {
-				iegd_igt_warn("ALLOC_BO after no-display load failed (errno=%d: %s)", ioctl_errno,
+				iegd_igt_warn("ALLOC_GPUVM after no-display load failed (errno=%d: %s)", ioctl_errno,
 							  iegd_igt_strerr(ioctl_errno));
 			}
 			goto out;
 		}
 	}
-	if (bo.handle == 0) {
-		iegd_igt_warn("ALLOC_BO after no-display load returned handle=0");
+	if (gpuvm.handle == 0) {
+		iegd_igt_warn("ALLOC_GPUVM after no-display load returned handle=0");
 		goto out;
 	}
-	iegd_igt_info("ALLOC_BO ok: handle=%u gpu_addr=0x%llx", bo.handle, (unsigned long long)bo.gpu_addr);
+	iegd_igt_info("ALLOC_GPUVM ok: handle=%u gpu_addr=0x%llx", gpuvm.handle, (unsigned long long)gpuvm.gpu_addr);
 
-	/* FREE_BO: must succeed on the same fd whose context owns the handle */
+	/* CLOSE_GPUVM: must succeed on the same fd whose context owns the handle */
 	{
-		struct iegd_bo_handle boh = {.handle = bo.handle};
+		struct iegd_close_gpuvm boh = {.handle = gpuvm.handle};
 		int ioctl_ret = 0;
-		ioctl_ret = ioctl(fd, IEGD_IOCTL_FREE_BO, &boh);
+		ioctl_ret = ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 		int ioctl_errno = errno;
 
 		if (ioctl_ret != 0) {
-			iegd_igt_warn("FREE_BO handle=%u after no-display load failed (errno=%d: %s)", bo.handle, ioctl_errno,
+			iegd_igt_warn("CLOSE_GPUVM handle=%u after no-display load failed (errno=%d: %s)", gpuvm.handle, ioctl_errno,
 						  iegd_igt_strerr(ioctl_errno));
 			goto out;
 		}
 	}
-	iegd_igt_info("FREE_BO ok: handle=%u", bo.handle);
-	bo.handle = 0;
+	iegd_igt_info("CLOSE_GPUVM ok: handle=%u", gpuvm.handle);
+	gpuvm.handle = 0;
 
 	/* EXEC_QUEUE_CREATE: engine init must be independent of display state */
 	eq.engine_class = IEGD_ENGINE_CLASS_RENDER;
@@ -903,14 +903,14 @@ out:
 						  eq_cleanup_errno, iegd_igt_strerr(eq_cleanup_errno));
 		}
 	}
-	if (fd >= 0 && bo.handle != 0) {
-		struct iegd_bo_handle boh = {.handle = bo.handle};
-		int bo_cleanup_errno = 0;
+	if (fd >= 0 && gpuvm.handle != 0) {
+		struct iegd_close_gpuvm boh = {.handle = gpuvm.handle};
+		int gpuvm_cleanup_errno = 0;
 
-		if (ioctl(fd, IEGD_IOCTL_FREE_BO, &boh) != 0) {
-			bo_cleanup_errno = errno;
-			iegd_igt_warn("cleanup: FREE_BO handle=%u failed (errno=%d: %s)", bo.handle, bo_cleanup_errno,
-						  iegd_igt_strerr(bo_cleanup_errno));
+		if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh) != 0) {
+			gpuvm_cleanup_errno = errno;
+			iegd_igt_warn("cleanup: CLOSE_GPUVM handle=%u failed (errno=%d: %s)", gpuvm.handle, gpuvm_cleanup_errno,
+						  iegd_igt_strerr(gpuvm_cleanup_errno));
 		}
 	}
 	if (fd >= 0) {
@@ -919,7 +919,7 @@ out:
 
 	ret = iegd_igt_module_unload();
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
-		iegd_igt_warn("subtest_reload_no_display: module_unload failed; module may still be loaded");
+		iegd_igt_warn("subtest_12_reload_no_display: module_unload failed; module may still be loaded");
 		if (result == IEGD_IGT_RESULT_SUCCESS) {
 			result = ret;
 		}
@@ -955,14 +955,14 @@ restore:
 	 */
 	if (iegd_igt_module_is_loaded()) {
 		if (iegd_igt_module_unload() != IEGD_IGT_RESULT_SUCCESS) {
-			iegd_igt_warn("subtest_reload_no_display: cannot unload port=99 module; "
+			iegd_igt_warn("subtest_12_reload_no_display: cannot unload port=99 module; "
 						  "default module state could not be restored");
 			restore_failed = 1;
 			goto emit_result;
 		}
 	}
 	if (iegd_igt_module_load() != IEGD_IGT_RESULT_SUCCESS) {
-		iegd_igt_warn("subtest_reload_no_display: failed to reload with default params");
+		iegd_igt_warn("subtest_12_reload_no_display: failed to reload with default params");
 		restore_failed = 1;
 	}
 	wait_for_device_node();
@@ -994,69 +994,69 @@ int main(int argc, char **argv)
 {
 	static const struct iegd_igt_subtest subtests[] = {
 		{
-			.name = "open-get-info",
+			.name = "subtest_01_open_get_info",
 			.description = "Open device, issue GET_INFO ioctl, close — confirms driver is loaded, bound, and ioctl "
 						   "handler is wired up",
-			.run = subtest_open_get_info,
+			.run = subtest_01_open_get_info,
 		},
 		{
-			.name = "open-close-repeated",
+			.name = "subtest_02_open_close_repeated",
 			.description = "Open and close the device 10 times — catches fd leaks and release bugs",
-			.run = subtest_open_close_repeated,
+			.run = subtest_02_open_close_repeated,
 		},
 		{
-			.name = "double-open",
+			.name = "subtest_03_double_open",
 			.description = "Two simultaneous opens — driver must support concurrent user contexts",
-			.run = subtest_double_open,
+			.run = subtest_03_double_open,
 		},
 		{
-			.name = "open-read-only",
+			.name = "subtest_04_open_read_only",
 			.description = "Open /dev/iegd with O_RDONLY and issue GET_INFO — IEGD ioctl handler must be reachable on "
 						   "read-only fd",
-			.run = subtest_open_read_only,
+			.run = subtest_04_open_read_only,
 		},
 		{
-			.name = "invalid-ioctl",
+			.name = "subtest_05_invalid_ioctl",
 			.description = "Unknown ioctl command must return ENOTTY from IEGD driver dispatch",
-			.run = subtest_invalid_ioctl,
+			.run = subtest_05_invalid_ioctl,
 		},
 		{
-			.name = "load",
+			.name = "subtest_06_load",
 			.description = "Load iegd.ko and confirm /dev/iegd appears (requires root)",
-			.run = subtest_load,
+			.run = subtest_06_load,
 		},
 		{
-			.name = "unload-with-open-fd",
+			.name = "subtest_07_unload_with_open_fd",
 			.description = "delete_module must be refused while /dev/iegd fd is held (requires root)",
-			.run = subtest_unload_with_open_fd,
+			.run = subtest_07_unload_with_open_fd,
 		},
 		{
-			.name = "unload",
+			.name = "subtest_08_unload",
 			.description = "Unload iegd and confirm it leaves /sys/module (requires root)",
-			.run = subtest_unload,
+			.run = subtest_08_unload,
 		},
 		{
-			.name = "reload",
+			.name = "subtest_09_reload",
 			.description = "Unload then reload iegd once and confirm /dev/iegd is accessible (requires root)",
-			.run = subtest_reload,
+			.run = subtest_09_reload,
 		},
 		{
-			.name = "many-reload",
+			.name = "subtest_10_many_reload",
 			.description = "Unload and reload iegd 10 times — catches init/exit resource leaks (requires root)",
-			.run = subtest_many_reload,
+			.run = subtest_10_many_reload,
 		},
 		{
-			.name = "load-with-debug-param",
+			.name = "subtest_11_load_with_debug_param",
 			.description = "Load with debug_enabled=1 modparam; verify init completes and "
 						   "GET_INFO works, then restore defaults (requires root)",
-			.run = subtest_load_with_debug_param,
+			.run = subtest_11_load_with_debug_param,
 		},
 		{
-			.name = "reload-no-display",
+			.name = "subtest_12_reload_no_display",
 			.description = "Load with invalid display port to force non-fatal display init "
 						   "failure; verify memory and exec subsystems work independently "
 						   "(requires root)",
-			.run = subtest_reload_no_display,
+			.run = subtest_12_reload_no_display,
 		},
 	};
 

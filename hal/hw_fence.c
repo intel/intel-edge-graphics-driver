@@ -73,6 +73,14 @@ static void fence_signal_locked(struct iegd_hw_fence *fence)
 	fence->signaled = true;
 	oal_list_del_init(&fence->irq_link);
 
+	/* Update the per-queue userspace seqno page so iris userspace can check
+	 * GPU completion with a zero-syscall volatile memory read instead of
+	 * issuing IEGD_IOCTL_WAIT_SEQNO(timeout=0).  Equivalent to Xe user fence
+	 * writes.  Written under irq->lock for ordering with iegd_bo_is_busy(). */
+	if (fence->user_seqno_va) {
+		oal_write_once(*fence->user_seqno_va, fence->seqno);
+	}
+
 	oal_list_for_each_entry_safe(cb, next, &fence->cb_list, node)
 	{
 		oal_list_del_init(&cb->node);

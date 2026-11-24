@@ -7,11 +7,13 @@
 #include "oal.h"
 #include "iegd.h"
 #include "hal.h"
-#include "xe_display_regs.h"
+#include "cmn_display_regs.h"
 #include "display/dp.h"
+#include "display/dp_platform.h"
 #include "display/phy.h"
 #include "display/init.h"
 #include "display/ops.h"
+#include "output_platform.h"
 
 /*
  * AUX native read/write command nibbles (DP spec §2.7.7.1)
@@ -23,8 +25,17 @@
 /* Number of AUX sync pulses (preamble).  Intel uses 31 (matches GOP value in PORT_AUX_CTL). */
 #define AUX_SYNC_PULSES 31
 
-/* Timeout for AUX DONE polling (DP spec allows up to 1600 µs per transaction) */
-#define AUX_TIMEOUT_US 2000
+/*
+ * Fallback software timeout for the SEND_BUSY poll when the platform ops do
+ * not set aux_transaction_timeout_us.  The hardware reply timer (1600 us on
+ * PTL, 4000 us on TGL) starts only after the request has gone out, so a
+ * no-reply transaction holds SEND_BUSY for a little longer than the timer
+ * value.  Poll well past that, like i915 (10 ms), so a silent sink always
+ * ends in the hardware TIMEOUT_ERROR path rather than being caught
+ * mid-flight here; the poll returns as soon as SEND_BUSY clears, so this
+ * costs nothing normally.
+ */
+#define AUX_TIMEOUT_US 10000
 
 /* Timeout for AUX PHY power-up (should be <1 ms) */
 #define AUX_POWER_TIMEOUT_US 2000
@@ -96,22 +107,33 @@ static u32 aux_pack(const u8 *buf, int remaining)
  *
  * Executes the four-step hardware sequence:
  *   1. Pack @send into DATA registers (big-endian, word-aligned)
- *   2. Write CTL with MSG_SIZE=send_bytes, TIMEOUT=1600us, SEND_BUSY
+ *   2. Write CTL with MSG_SIZE, platform timeout, and SEND_BUSY
  *   3. Poll DONE bit (timeout AUX_TIMEOUT_US)
  *   4. Clear sticky bits; read reply from DATA registers
  *
  * Returns number of bytes copied into @recv on success (native: payload bytes only;
  * I2C: reply-code byte + payload), negative errno on error.
  */
-int dp_aux_xfer(u8 port, enum dp_aux_protocol protocol, const u8 *send, int send_bytes, u8 *recv, int recv_size)
+int dp_aux_xfer(struct iegd_device *iegd_dev, u8 port, enum dp_aux_protocol protocol, const u8 *send, int send_bytes,
+				u8 *recv, int recv_size)
 {
-	u32 ctl_reg = PORT_AUX_CTL(port);
+	const struct iegd_display_dp_ops *dp_ops =
+		iegd_dev && iegd_dev->platform_desc ? iegd_dev->platform_desc->display_dp_ops : NULL;
+	u32 ctl_reg = 0;
+	u32 data0_reg = 0;
 	u32 ctl = 0;
 	u32 status = 0;
 	int i = 0;
 	int recv_bytes = 0;
 	int ret = 0;
 
+	if (!dp_ops || !dp_ops->aux_get_regs || !dp_ops->aux_transaction_control || !dp_ops->aux_data_stride) {
+		return -EOPNOTSUPP;
+	}
+	ret = dp_ops->aux_get_regs(iegd_dev, port, &ctl_reg, &data0_reg);
+	if (ret) {
+		return ret;
+	}
 	if (send_bytes > 20 || recv_size > 20) {
 		return -E2BIG;
 	}
@@ -131,24 +153,26 @@ int dp_aux_xfer(u8 port, enum dp_aux_protocol protocol, const u8 *send, int send
 
 	/* Pack send buffer into DATA registers */
 	for (i = 0; i < send_bytes; i += 4) {
-		hal_write_reg(PORT_AUX_DATA(port, i >> 2), aux_pack(send + i, send_bytes - i));
+		hal_write_reg(data0_reg + ((i >> 2) * dp_ops->aux_data_stride), aux_pack(send + i, send_bytes - i));
 	}
 
 	/* Issue the transaction */
 	ctl = PORT_AUX_CTL_SEND_BUSY | PORT_AUX_CTL_DONE | PORT_AUX_CTL_TIMEOUT_ERROR | PORT_AUX_CTL_RECEIVE_ERROR |
-		  PORT_AUX_CTL_TIMEOUT_1600US | PORT_AUX_CTL_PHY_POWER_REQ | PORT_AUX_CTL_MSG_SIZE(send_bytes) |
-		  PORT_AUX_CTL_SYNC_PULSES(AUX_SYNC_PULSES);
+		  PORT_AUX_CTL_MSG_SIZE(send_bytes) | dp_ops->aux_transaction_control(port);
 	hal_write_reg(ctl_reg, ctl);
 
 	/* Poll for DONE (SEND_BUSY clears when hardware finishes) */
-	ret = hal_wait_us(ctl_reg, PORT_AUX_CTL_SEND_BUSY, 0, AUX_TIMEOUT_US, &status);
+	ret =
+		hal_wait_us(ctl_reg, PORT_AUX_CTL_SEND_BUSY, 0,
+					dp_ops->aux_transaction_timeout_us ? dp_ops->aux_transaction_timeout_us : AUX_TIMEOUT_US, &status);
 	if (ret) {
 		ERR("iegd: AUX DDI-%c transaction timeout (CTL=0x%x)\n", 'A' + port, status);
 		return -ETIMEDOUT;
 	}
 
 	/* Clear sticky status bits */
-	hal_write_reg(ctl_reg, status | PORT_AUX_CTL_DONE | PORT_AUX_CTL_TIMEOUT_ERROR | PORT_AUX_CTL_RECEIVE_ERROR);
+	hal_write_reg(ctl_reg, PORT_AUX_CTL_DONE | PORT_AUX_CTL_TIMEOUT_ERROR | PORT_AUX_CTL_RECEIVE_ERROR |
+							   dp_ops->aux_transaction_control(port));
 
 	if (status & PORT_AUX_CTL_TIMEOUT_ERROR) {
 		/* Normal when sink is not connected, avoid log spam */
@@ -179,13 +203,13 @@ int dp_aux_xfer(u8 port, enum dp_aux_protocol protocol, const u8 *send, int send
 	u8 reply_code = 0;
 	int needed_words = 0;
 
-	hal_read_reg(PORT_AUX_DATA(port, 0), &words[0]);
+	hal_read_reg(data0_reg, &words[0]);
 	reply_code = (u8)(words[0] >> 24);
 
 	/* Read remaining DATA words as needed */
 	needed_words = (recv_bytes + 3) / 4;
 	for (i = 1; i < needed_words && i < AUX_DATA_REGS; i++) {
-		hal_read_reg(PORT_AUX_DATA(port, i), &words[i]);
+		hal_read_reg(data0_reg + (i * dp_ops->aux_data_stride), &words[i]);
 	}
 
 	if (protocol == DP_AUX_PROTOCOL_NATIVE) {
@@ -243,32 +267,39 @@ int dp_aux_xfer(u8 port, enum dp_aux_protocol protocol, const u8 *send, int send
  *
  * Return: 0 on success, negative on failure
  */
-int dp_aux_init(u8 port)
+int dp_aux_init(struct iegd_device *iegd_dev, u8 port)
 {
+	const struct iegd_display_dp_ops *dp_ops =
+		iegd_dev && iegd_dev->platform_desc ? iegd_dev->platform_desc->display_dp_ops : NULL;
+	u32 ctl_reg = 0;
+	u32 data0_reg = 0;
 	u32 ctl = 0;
 	int ret = 0;
 
-	/* Clear any stale sticky bits from a previous session */
-	hal_read_reg(PORT_AUX_CTL(port), &ctl);
-
-	/* Write 1 to DONE/TIMEOUT_ERROR/RECEIVE_ERROR to clear them (WC1 semantics),
-	 * and simultaneously request PHY power so the transceiver is ready to use.
-	 * BSpec (PORT_AUX_CTL): bit 19 = PHY_POWER_REQ, bit 18 = PHY_POWER_STATE (RO).
-	 */
-	ctl = PORT_AUX_CTL_DONE | PORT_AUX_CTL_TIMEOUT_ERROR | PORT_AUX_CTL_RECEIVE_ERROR | PORT_AUX_CTL_PHY_POWER_REQ |
-		  PORT_AUX_CTL_SYNC_PULSES(AUX_SYNC_PULSES);
-	hal_write_reg(PORT_AUX_CTL(port), ctl);
-
-	/* Poll for PHY_POWER_STATE (bit 18) to confirm the transceiver is powered */
-	ret = hal_wait_us(PORT_AUX_CTL(port), PORT_AUX_CTL_PHY_POWER_STATE, PORT_AUX_CTL_PHY_POWER_STATE,
-					  AUX_POWER_TIMEOUT_US, &ctl);
-	if (ret) {
-		ERR("iegd: AUX DDI-%c PHY power-up timeout (CTL=0x%08x)\n", 'A' + port, ctl);
-		return -ETIMEDOUT;
+	if (!dp_ops || !dp_ops->aux_get_regs || !dp_ops->aux_init) {
+		return -EOPNOTSUPP;
 	}
-
+	ret = dp_ops->aux_get_regs(iegd_dev, port, &ctl_reg, &data0_reg);
+	if (ret) {
+		return ret;
+	}
+	ret = dp_ops->aux_init(iegd_dev, port);
+	if (ret) {
+		return ret;
+	}
+	hal_read_reg(ctl_reg, &ctl);
 	INFO("iegd: AUX channel initialised for DDI-%c (CTL=0x%08x)\n", 'A' + port, ctl);
 	return 0;
+}
+
+void dp_aux_fini(struct iegd_device *iegd_dev, u8 port)
+{
+	const struct iegd_display_dp_ops *dp_ops =
+		iegd_dev && iegd_dev->platform_desc ? iegd_dev->platform_desc->display_dp_ops : NULL;
+
+	if (dp_ops && dp_ops->aux_fini) {
+		dp_ops->aux_fini(iegd_dev, port);
+	}
 }
 
 /**
@@ -280,7 +311,7 @@ int dp_aux_init(u8 port)
  *
  * Return: Number of bytes read on success, negative errno on failure.
  */
-int dp_aux_read(u8 port, u32 addr, u8 *buffer, size_t size)
+int dp_aux_read(struct iegd_device *iegd_dev, u8 port, u32 addr, u8 *buffer, size_t size)
 {
 	u8 hdr[4];
 	int ret = 0;
@@ -295,7 +326,7 @@ int dp_aux_read(u8 port, u32 addr, u8 *buffer, size_t size)
 	hdr[3] = (u8)(size - 1); /* LEN-1 per DP spec */
 
 	for (ret = 0; ret < 7; ret++) {
-		int n = dp_aux_xfer(port, DP_AUX_PROTOCOL_NATIVE, hdr, 4, buffer, (int)size);
+		int n = dp_aux_xfer(iegd_dev, port, DP_AUX_PROTOCOL_NATIVE, hdr, 4, buffer, (int)size);
 		if (n >= 0) {
 			return n;
 		}
@@ -317,7 +348,7 @@ int dp_aux_read(u8 port, u32 addr, u8 *buffer, size_t size)
  *
  * Return: Number of bytes written on success, negative errno on failure.
  */
-int dp_aux_write(u8 port, u32 addr, const u8 *buffer, size_t size)
+int dp_aux_write(struct iegd_device *iegd_dev, u8 port, u32 addr, const u8 *buffer, size_t size)
 {
 	u8 pkt[20]; /* 4-byte header + up to 16 data bytes */
 	int n = 0;
@@ -333,7 +364,7 @@ int dp_aux_write(u8 port, u32 addr, const u8 *buffer, size_t size)
 	memcpy(pkt + 4, buffer, size);
 
 	for (n = 0; n < 7; n++) {
-		int r = dp_aux_xfer(port, DP_AUX_PROTOCOL_NATIVE, pkt, (int)(4 + size), NULL, 0);
+		int r = dp_aux_xfer(iegd_dev, port, DP_AUX_PROTOCOL_NATIVE, pkt, (int)(4 + size), NULL, 0);
 		if (r >= 0) {
 			return (int)size;
 		}
@@ -360,11 +391,11 @@ int dp_aux_write(u8 port, u32 addr, const u8 *buffer, size_t size)
  *
  * Return: 0 on success, negative errno on failure.
  */
-int dp_read_dpcd(u8 port, u8 *dpcd)
+int dp_read_dpcd(struct iegd_device *iegd_dev, u8 port, u8 *dpcd)
 {
 	int ret = 0;
 
-	ret = dp_aux_read(port, 0x000, dpcd, 14);
+	ret = dp_aux_read(iegd_dev, port, 0x000, dpcd, 14);
 	if (ret != 14) {
 		ERR("iegd: DPCD read failed on DDI-%c: got %d bytes (expected 14)\n", 'A' + port, ret);
 		return ret < 0 ? ret : -EIO;
@@ -391,7 +422,7 @@ int dp_read_dpcd(u8 port, u8 *dpcd)
  * Read-only.  Best-effort: any individual AUX read failure is rendered as
  * "??" so the snapshot still prints whatever bytes did read.
  */
-void dp_log_sink_diag(u8 port, const char *tag)
+void dp_log_sink_diag(struct iegd_device *iegd_dev, u8 port, const char *tag)
 {
 	u8 buf[6] = {0};
 	int nread = 0;
@@ -399,7 +430,7 @@ void dp_log_sink_diag(u8 port, const char *tag)
 	char s200[4], s201[4], s202[4], s203[4], s204[4], s205[4];
 
 	/* Read 0x200–0x205 in a single 6-byte AUX transaction */
-	nread = dp_aux_read(port, 0x200, buf, 6);
+	nread = dp_aux_read(iegd_dev, port, 0x200, buf, 6);
 
 	b200 = buf[0];
 	b201 = buf[1];
@@ -450,7 +481,7 @@ void dp_log_sink_diag(u8 port, const char *tag)
  * Return: 0 if bit 0 is set (in sync); -ETIMEDOUT if bit 0 stays clear or
  *         AUX is unresponsive for timeout_ms.
  */
-int dp_wait_sink_port0_in_sync(u8 port, unsigned int timeout_ms)
+int dp_wait_sink_port0_in_sync(struct iegd_device *iegd_dev, u8 port, unsigned int timeout_ms)
 {
 	unsigned int elapsed = 0;
 	u8 status = 0;
@@ -464,7 +495,7 @@ int dp_wait_sink_port0_in_sync(u8 port, unsigned int timeout_ms)
 	 * timeout_ms = 0 gives a single one-shot read for diagnostic logging.
 	 */
 	for (;;) {
-		if (dp_aux_read(port, 0x205, &status, 1) == 1) {
+		if (dp_aux_read(iegd_dev, port, 0x205, &status, 1) == 1) {
 			if (status & BIT(0)) {
 				return 0;
 			}
@@ -525,10 +556,30 @@ static u32 dpcd_rate_to_khz(u8 rate_byte)
 void dp_get_max_link_rate_cached(u8 rate_byte, u32 *max_rate)
 {
 	*max_rate = dpcd_rate_to_khz(rate_byte);
-	/* C10 PHY supports HBR (2.7 Gbps) and HBR2 (5.4 Gbps); cap at HBR2. */
+	/* The PHYs support RBR, HBR and HBR2 (C20: HBR only, clamped by the
+	 * caller); HBR3 is not supported, so cap at HBR2. */
 	if (*max_rate > DP_LINK_RATE_5400) {
 		*max_rate = DP_LINK_RATE_5400;
 	}
+}
+
+/**
+ * dp_min_link_rate_khz - Minimum per-lane link rate that can carry a mode
+ * @pxl_clk_khz: Pixel clock in kHz
+ * @lane_count: Number of active lanes (1, 2 or 4)
+ *
+ * Assumes 24 bpp and 8b/10b encoding (one 8-bit byte per symbol per lane):
+ * ceil(pxl_clk * 24 / (8 * lane_count)).
+ *
+ * Return: Minimum link rate in kHz, or U32_MAX if lane_count is 0 (no rate
+ * can carry the mode).
+ */
+static u32 dp_min_link_rate_khz(u32 pxl_clk_khz, u8 lane_count)
+{
+	if (lane_count == 0) {
+		return U32_MAX;
+	}
+	return DIV_ROUND_UP(pxl_clk_khz * 24u, 8u * lane_count);
 }
 
 /**
@@ -562,17 +613,9 @@ void dp_get_max_lane_count_cached(u8 lane_byte, u8 *max_lanes, bool *enhanced_fr
  * PHY drive-strength is managed separately: the caller is responsible for
  * programming VDROVRD when needed (EQ phase only — CR uses the PHY default).
  */
-int dp_configure_link(const struct dp_link_config *config)
+static u8 dp_get_lane_set(const struct dp_link_config *config)
 {
-	/*
-	 * Write the same VS/PE level to all active lanes via DPCD 0x103...
-	 * Each byte: bits[1:0]=VS_level, bit 2=MAX_SWING_REACHED,
-	 *            bits[4:3]=PE_level, bit 5=MAX_PRE_EMPH_REACHED.
-	 */
-	u8 buf[4];
 	u8 lane_set = 0;
-	int i = 0;
-	int ret = 0;
 
 	lane_set = (config->voltage_swing & 0x3) | ((config->pre_emphasis & 0x3) << 3);
 	if (config->voltage_swing >= 3) {
@@ -581,6 +624,20 @@ int dp_configure_link(const struct dp_link_config *config)
 	if (config->pre_emphasis >= 3) {
 		lane_set |= BIT(5); /* MAX_PRE_EMPH_REACHED */
 	}
+	return lane_set;
+}
+
+int dp_configure_link(struct iegd_device *iegd_dev, const struct dp_link_config *config)
+{
+	/*
+	 * Write the same VS/PE level to all active lanes via DPCD 0x103...
+	 * Each byte: bits[1:0]=VS_level, bit 2=MAX_SWING_REACHED,
+	 *            bits[4:3]=PE_level, bit 5=MAX_PRE_EMPH_REACHED.
+	 */
+	u8 buf[4];
+	u8 lane_set = dp_get_lane_set(config);
+	int i = 0;
+	int ret = 0;
 
 	for (i = 0; i < config->lane_count; i++) {
 		buf[i] = lane_set;
@@ -589,9 +646,36 @@ int dp_configure_link(const struct dp_link_config *config)
 	INFO("iegd: Configuring DP link: port=%u, rate=%u kHz, lanes=%u, VS=%u, PE=%u\n", config->port, config->link_rate,
 		 config->lane_count, config->voltage_swing, config->pre_emphasis);
 
-	ret = dp_aux_write(config->port, DPCD_TRAINING_LANE0_SET, buf, config->lane_count);
+	ret = dp_aux_write(iegd_dev, config->port, DPCD_TRAINING_LANE0_SET, buf, config->lane_count);
 	if (ret < 0) {
 		return ret;
+	}
+
+	return 0;
+}
+
+static int dp_set_training_pattern_and_lane_set(struct iegd_device *iegd_dev, const struct dp_link_config *config,
+												u8 pattern)
+{
+	u8 buf[5];
+	u8 lane_set = dp_get_lane_set(config);
+	int size = config->lane_count + 1;
+	int ret = 0;
+	int i = 0;
+
+	if (config->lane_count == 0 || config->lane_count > 4) {
+		return -EINVAL;
+	}
+
+	buf[0] = pattern;
+	for (i = 0; i < config->lane_count; i++) {
+		buf[i + 1] = lane_set;
+	}
+
+	INFO("iegd: Setting DP training pattern %u and lane settings on DDI-%c\n", pattern & 0x3, 'A' + config->port);
+	ret = dp_aux_write(iegd_dev, config->port, DPCD_TRAINING_PATTERN_SET, buf, size);
+	if (ret != size) {
+		return ret < 0 ? ret : -EIO;
 	}
 
 	return 0;
@@ -604,7 +688,7 @@ int dp_configure_link(const struct dp_link_config *config)
  *
  * Return: 0 on success, negative on failure
  */
-int dp_set_training_pattern(u8 port, u8 pattern)
+int dp_set_training_pattern(struct iegd_device *iegd_dev, u8 port, u8 pattern)
 {
 	/*
 	 * Write the full pattern byte to DPCD 0x102 (Training_Pattern_Set).
@@ -613,7 +697,7 @@ int dp_set_training_pattern(u8 port, u8 pattern)
 	 */
 	INFO("iegd: Setting DP training pattern %u on DDI-%c\n", pattern & 0x3, 'A' + port);
 	{
-		int ret = dp_aux_write(port, DPCD_TRAINING_PATTERN_SET, &pattern, 1);
+		int ret = dp_aux_write(iegd_dev, port, DPCD_TRAINING_PATTERN_SET, &pattern, 1);
 
 		if (ret == 1) {
 			return 0;
@@ -629,10 +713,10 @@ int dp_set_training_pattern(u8 port, u8 pattern)
  *
  * Return: 0 on success, negative on failure
  */
-int dp_get_link_status(u8 port, u8 *link_status)
+int dp_get_link_status(struct iegd_device *iegd_dev, u8 port, u8 *link_status)
 {
 	/* DPCD 0x202–0x207: 6 bytes of per-lane status + alignment */
-	int ret = dp_aux_read(port, DPCD_LANE0_1_STATUS, link_status, 6);
+	int ret = dp_aux_read(iegd_dev, port, DPCD_LANE0_1_STATUS, link_status, 6);
 
 	if (ret != 6) {
 		return ret < 0 ? ret : -EIO;
@@ -798,11 +882,12 @@ static void dp_set_tp_ctl(const struct dp_link_config *config, u32 pattern)
 
 /**
  * dp_link_training_clock_recovery - Perform clock recovery phase
+ * @iegd_dev: Device context owning the PHY.
  * @config: Link configuration
  *
  * Return: DP_TRAINING_SUCCESS or error code
  */
-enum dp_training_status dp_link_training_clock_recovery(struct dp_link_config *config)
+enum dp_training_status dp_link_training_clock_recovery(struct iegd_device *iegd_dev, struct dp_link_config *config)
 {
 	u8 link_status[6];
 	int tries = 0;
@@ -821,22 +906,17 @@ enum dp_training_status dp_link_training_clock_recovery(struct dp_link_config *c
 		int ret = 0;
 
 		for (tries = 0; tries < 5; tries++) {
-			ret = dp_set_training_pattern(config->port, 1 | DPCD_SCRAMBLING_DISABLE); /* TPS1 */
+			ret = dp_set_training_pattern_and_lane_set(iegd_dev, config, 1 | DPCD_SCRAMBLING_DISABLE);
 			if (ret) {
-				ERR("iegd: DDI-%c TPS1 sink write failed: %d\n", 'A' + config->port, ret);
-				return DP_TRAINING_FAILED_AUX;
-			}
-			ret = dp_configure_link(config);
-			if (ret) {
-				ERR("iegd: DDI-%c configure link failed: %d\n", 'A' + config->port, ret);
+				ERR("iegd: DDI-%c TPS1/link settings write failed: %d\n", 'A' + config->port, ret);
 				return DP_TRAINING_FAILED_AUX;
 			}
 
 			/* Per bspec Link Training Notes: apply PHY swing whenever
 			 * VS or PE changes, during CR as well as EQ. */
 			if (config->voltage_swing != phy_vs || config->pre_emphasis != phy_pe) {
-				ret = phy_dp_set_signal_levels(config->platform, config->port, config->voltage_swing,
-											   config->pre_emphasis, config->link_rate);
+				ret = phy_dp_set_signal_levels(iegd_dev, config->port, config->voltage_swing, config->pre_emphasis,
+											   config->lane_count, config->link_rate);
 				if (ret) {
 					ERR("iegd: DDI-%c PHY signal levels failed: %d\n", 'A' + config->port, ret);
 					return DP_TRAINING_FAILED_CR;
@@ -847,7 +927,7 @@ enum dp_training_status dp_link_training_clock_recovery(struct dp_link_config *c
 
 			oal_udelay(4000); /* DP spec: ≥100µs; be generous for slow monitors */
 
-			ret = dp_get_link_status(config->port, link_status);
+			ret = dp_get_link_status(iegd_dev, config->port, link_status);
 			if (ret) {
 				ERR("iegd: DDI-%c link status read failed: %d\n", 'A' + config->port, ret);
 				return DP_TRAINING_FAILED_AUX;
@@ -863,17 +943,21 @@ enum dp_training_status dp_link_training_clock_recovery(struct dp_link_config *c
 		}
 	}
 
-	ERR("iegd: Clock recovery failed\n");
+	/* Expected on a marginal link: the caller bounces the PHY and steps
+	 * down the rate ladder, and reports an error only if that fails too. */
+	IEGD_WARN("iegd: DDI-%c clock recovery failed at %u kHz x%u (VS=%u PE=%u)\n", 'A' + config->port, config->link_rate,
+			  config->lane_count, config->voltage_swing, config->pre_emphasis);
 	return DP_TRAINING_FAILED_CR;
 }
 
 /**
  * dp_link_training_channel_eq - Perform channel equalization phase
+ * @iegd_dev: Device context owning the PHY.
  * @config: Link configuration
  *
  * Return: DP_TRAINING_SUCCESS or error code
  */
-enum dp_training_status dp_link_training_channel_eq(struct dp_link_config *config)
+enum dp_training_status dp_link_training_channel_eq(struct iegd_device *iegd_dev, struct dp_link_config *config)
 {
 	u8 link_status[6];
 	int tries = 0;
@@ -888,14 +972,9 @@ enum dp_training_status dp_link_training_channel_eq(struct dp_link_config *confi
 	for (tries = 0; tries < 5; tries++) {
 		int ret = 0;
 
-		ret = dp_set_training_pattern(config->port, 2 | DPCD_SCRAMBLING_DISABLE); /* TPS2 */
+		ret = dp_set_training_pattern_and_lane_set(iegd_dev, config, 2 | DPCD_SCRAMBLING_DISABLE);
 		if (ret) {
-			ERR("iegd: DDI-%c TPS2 sink write failed: %d\n", 'A' + config->port, ret);
-			return DP_TRAINING_FAILED_AUX;
-		}
-		ret = dp_configure_link(config);
-		if (ret) {
-			ERR("iegd: DDI-%c configure link failed: %d\n", 'A' + config->port, ret);
+			ERR("iegd: DDI-%c TPS2/link settings write failed: %d\n", 'A' + config->port, ret);
 			return DP_TRAINING_FAILED_AUX;
 		}
 
@@ -905,8 +984,8 @@ enum dp_training_status dp_link_training_channel_eq(struct dp_link_config *confi
 		 * CR uses the PHY default level; EQ is where fine-tuning matters.
 		 */
 		if (config->voltage_swing != phy_vs || config->pre_emphasis != phy_pe) {
-			int sig_ret = phy_dp_set_signal_levels(config->platform, config->port, config->voltage_swing,
-												   config->pre_emphasis, config->link_rate);
+			int sig_ret = phy_dp_set_signal_levels(iegd_dev, config->port, config->voltage_swing, config->pre_emphasis,
+												   config->lane_count, config->link_rate);
 			if (sig_ret) {
 				ERR("iegd: DDI-%c PHY signal levels failed: %d\n", 'A' + config->port, sig_ret);
 				return DP_TRAINING_FAILED_EQ;
@@ -917,7 +996,7 @@ enum dp_training_status dp_link_training_channel_eq(struct dp_link_config *confi
 
 		oal_udelay(4000); /* DP spec: ≥400µs; be generous for slow monitors */
 
-		ret = dp_get_link_status(config->port, link_status);
+		ret = dp_get_link_status(iegd_dev, config->port, link_status);
 		if (ret) {
 			ERR("iegd: DDI-%c link status read failed: %d\n", 'A' + config->port, ret);
 			return DP_TRAINING_FAILED_AUX;
@@ -932,7 +1011,8 @@ enum dp_training_status dp_link_training_channel_eq(struct dp_link_config *confi
 		dp_adjust_link_config(config, link_status);
 	}
 
-	ERR("iegd: Channel equalization failed\n");
+	IEGD_WARN("iegd: DDI-%c channel equalization failed at %u kHz x%u (VS=%u PE=%u)\n", 'A' + config->port,
+			  config->link_rate, config->lane_count, config->voltage_swing, config->pre_emphasis);
 	return DP_TRAINING_FAILED_EQ;
 }
 
@@ -946,12 +1026,12 @@ enum dp_training_status dp_link_training_channel_eq(struct dp_link_config *confi
  * -EIO if the sink does not ACK within the retry budget.  Callers that
  * treat this as best-effort may ignore the return value.
  */
-static int dp_sink_set_power(u8 port, u8 mode)
+static int dp_sink_set_power(struct iegd_device *iegd_dev, u8 port, u8 mode)
 {
 	int i = 0;
 
 	for (i = 0; i < 3; i++) {
-		if (dp_aux_write(port, DPCD_SET_POWER, &mode, 1) == 1) {
+		if (dp_aux_write(iegd_dev, port, DPCD_SET_POWER, &mode, 1) == 1) {
 			return 0;
 		}
 		oal_udelay(1000);
@@ -961,11 +1041,12 @@ static int dp_sink_set_power(u8 port, u8 mode)
 
 /**
  * dp_link_training - Perform full DP link training
+ * @iegd_dev: Device context owning the PHY.
  * @config: Link configuration (updated with actual trained values)
  *
  * Return: DP_TRAINING_SUCCESS or error code
  */
-enum dp_training_status dp_link_training(struct dp_link_config *config)
+enum dp_training_status dp_link_training(struct iegd_device *iegd_dev, struct dp_link_config *config)
 {
 	enum dp_training_status ret = DP_TRAINING_FAILED_AUX;
 	u8 dpcd[16];
@@ -973,7 +1054,7 @@ enum dp_training_status dp_link_training(struct dp_link_config *config)
 	INFO("iegd: Starting DP link training on DDI-%c\n", 'A' + config->port);
 
 	/* Initialize AUX channel */
-	if (dp_aux_init(config->port) < 0) {
+	if (dp_aux_init(iegd_dev, config->port) < 0) {
 		ERR("iegd: Failed to initialize AUX channel\n");
 		return DP_TRAINING_FAILED_AUX;
 	}
@@ -1013,7 +1094,7 @@ enum dp_training_status dp_link_training(struct dp_link_config *config)
 	 */
 	{
 		/* Step 1: put sink into standby (D3) — best-effort */
-		if (dp_sink_set_power(config->port, DPCD_SET_POWER_D3) != 0) {
+		if (dp_sink_set_power(iegd_dev, config->port, DPCD_SET_POWER_D3) != 0) {
 			DBG("iegd: DDI-%c SET_POWER D3 did not ack — sink may already be asleep; continuing\n", 'A' + config->port);
 		} else {
 			DBG("iegd: DDI-%c sink SET_POWER D3 sent, waiting %u ms\n", 'A' + config->port, DP_D3_HOLD_MS);
@@ -1021,7 +1102,7 @@ enum dp_training_status dp_link_training(struct dp_link_config *config)
 		oal_msleep(DP_D3_HOLD_MS); /* clean wait — no AUX during CDR reset */
 
 		/* Step 2: wake sink to normal operation (D0) — best-effort */
-		if (dp_sink_set_power(config->port, DPCD_SET_POWER_D0) != 0) {
+		if (dp_sink_set_power(iegd_dev, config->port, DPCD_SET_POWER_D0) != 0) {
 			DBG("iegd: DDI-%c SET_POWER D0 did not ack — proceeding to DPCD probe anyway\n", 'A' + config->port);
 		}
 		/*
@@ -1037,7 +1118,7 @@ enum dp_training_status dp_link_training(struct dp_link_config *config)
 			u8 rev = 0;
 
 			for (j = 0; j < DP_SINK_AUX_RETRIES; j++) {
-				if (dp_aux_read(config->port, DPCD_REV, &rev, 1) == 1 && rev != 0) {
+				if (dp_aux_read(iegd_dev, config->port, DPCD_REV, &rev, 1) == 1 && rev != 0) {
 					break;
 				}
 				oal_msleep(DP_D0_WAKE_SLEEP_MS);
@@ -1081,7 +1162,7 @@ enum dp_training_status dp_link_training(struct dp_link_config *config)
 		u8 dpcd2[16];
 
 		for (i = 0; i < DP_SINK_AUX_RETRIES; i++) {
-			if (dp_read_dpcd(config->port, dpcd) >= 0) {
+			if (dp_read_dpcd(iegd_dev, config->port, dpcd) >= 0) {
 				dpcd_ok = 1;
 				break;
 			}
@@ -1095,7 +1176,7 @@ enum dp_training_status dp_link_training(struct dp_link_config *config)
 
 		/* Confirming re-read: always take the higher-capability values */
 		oal_msleep(DP_LINK_READY_SLEEP_MS);
-		if (dp_read_dpcd(config->port, dpcd2) >= 0) {
+		if (dp_read_dpcd(iegd_dev, config->port, dpcd2) >= 0) {
 			if (dpcd2[0] > dpcd[0] || dpcd2[1] > dpcd[1] || (dpcd2[2] & 0x1f) > (dpcd[2] & 0x1f)) {
 				DBG("iegd: DDI-%c DPCD post-wake upgrade: "
 					"rev 0x%02x->0x%02x max_rate 0x%02x->0x%02x lanes 0x%02x->0x%02x\n",
@@ -1120,7 +1201,7 @@ enum dp_training_status dp_link_training(struct dp_link_config *config)
 
 	/* C20 ports (Type-C) only support HBR on this platform; clamp down
 	 * from any HBR2 capability the sink advertises. */
-	if (iegd_port_is_c20(config->platform, config->port) && config->link_rate > DP_LINK_RATE_2700) {
+	if (iegd_port_is_c20(iegd_dev, config->port) && config->link_rate > DP_LINK_RATE_2700) {
 		config->link_rate = DP_LINK_RATE_2700;
 		DBG("iegd: DDI-%c C20 port — clamping link rate to HBR (%u kHz)\n", 'A' + config->port, DP_LINK_RATE_2700);
 	}
@@ -1128,13 +1209,14 @@ enum dp_training_status dp_link_training(struct dp_link_config *config)
 	INFO("iegd: Link capabilities: %u kHz, %u lanes\n", config->link_rate, config->lane_count);
 
 	/* Validate that the negotiated rate is one the PHY can handle.
-	 * C10 supports HBR (270000 kHz) and HBR2 (540000 kHz); C20 on this
-	 * platform is HBR-only (clamped above).  Rates outside this set
-	 * (RBR, HBR3, …) are not yet supported — fail early with a clear
-	 * message rather than propagating a confusing PHY error.
+	 * dp_get_max_link_rate_cached() only yields RBR, HBR or HBR2, and the
+	 * C20 clamp above handles HBR2, so the only rate the PHY cannot drive
+	 * at this point is RBR on a C20 port (Type-C on PTL-family), which has
+	 * no RBR PLL table.  Fail early with a clear message rather than
+	 * propagating a confusing PHY error.
 	 */
-	if (config->link_rate != DP_LINK_RATE_2700 && config->link_rate != DP_LINK_RATE_5400) {
-		ERR("iegd: DDI-%c unsupported link rate %u kHz (supported: HBR/270000, HBR2/540000)\n", 'A' + config->port,
+	if (config->link_rate == DP_LINK_RATE_1620 && iegd_port_is_c20(iegd_dev, config->port)) {
+		ERR("iegd: DDI-%c C20 port cannot drive RBR (%u kHz); sink offers no HBR\n", 'A' + config->port,
 			config->link_rate);
 		return DP_TRAINING_FAILED_CR;
 	}
@@ -1189,7 +1271,7 @@ skip_dpcd_init:
 		lane_bw[0] = bw_code;
 		/* LANE_COUNT_SET: bits[4:0]=lanes, bit7=ENHANCED_FRAME_EN (only if sink cap set) */
 		lane_bw[1] = (u8)(config->lane_count & 0x1F) | (config->enhanced_frame ? 0x80u : 0u);
-		aux_ret = dp_aux_write(config->port, DPCD_LINK_BW_SET, lane_bw, 2);
+		aux_ret = dp_aux_write(iegd_dev, config->port, DPCD_LINK_BW_SET, lane_bw, 2);
 		if (aux_ret != 2) {
 			ERR("iegd: DDI-%c LINK_BW_SET/LANE_COUNT_SET write failed: %d\n", 'A' + config->port, aux_ret);
 			return DP_TRAINING_FAILED_AUX;
@@ -1207,26 +1289,24 @@ skip_dpcd_init:
 	 * a NORMAL hand-over into an out-of-sync link); only dropping the
 	 * source's differential signal via DDI_BUF_CTL recovers it.
 	 */
-	ret = dp_link_training_clock_recovery(config);
+	ret = dp_link_training_clock_recovery(iegd_dev, config);
 	if (ret != DP_TRAINING_SUCCESS) {
-		ERR("iegd: DDI-%c clock recovery failed\n", 'A' + config->port);
-		dp_set_training_pattern(config->port, 0);
+		dp_set_training_pattern(iegd_dev, config->port, 0);
 		/* Normalise DP_TP_CTL back to TPS1 so the source is in a
 		 * consistent state regardless of which phase failed. */
 		dp_set_tp_ctl(config, DP_TP_CTL_TPS1 | DP_TP_CTL_SCRAMBLE_DISABLE);
 		return ret;
 	}
-	ret = dp_link_training_channel_eq(config);
+	ret = dp_link_training_channel_eq(iegd_dev, config);
 	if (ret != DP_TRAINING_SUCCESS) {
-		ERR("iegd: DDI-%c channel equalization failed\n", 'A' + config->port);
-		dp_set_training_pattern(config->port, 0);
+		dp_set_training_pattern(iegd_dev, config->port, 0);
 		/* EQ failure leaves DP_TP_CTL in TPS2; revert to TPS1. */
 		dp_set_tp_ctl(config, DP_TP_CTL_TPS1 | DP_TP_CTL_SCRAMBLE_DISABLE);
 		return ret;
 	}
 
 	/* Spec step 6o-p: clear DPCD 0x102, IDLE until min_idles_sent, NORMAL */
-	dp_set_training_pattern(config->port, 0);
+	dp_set_training_pattern(iegd_dev, config->port, 0);
 	dp_set_tp_ctl(config, DP_TP_CTL_IDLE);
 	{
 		u32 _val = 0;
@@ -1238,47 +1318,45 @@ skip_dpcd_init:
 
 	INFO("iegd: DP link training complete: %u kHz, %u lanes, VS=%u, PE=%u\n", config->link_rate, config->lane_count,
 		 config->voltage_swing, config->pre_emphasis);
-	dp_log_sink_diag(config->port, "post-train");
+	dp_log_sink_diag(iegd_dev, config->port, "post-train");
 
 	return DP_TRAINING_SUCCESS;
 }
 
 /**
- * dp_disable - Disable DP link and signal the sink to stand by
+ * dp_link_down - Disable DP link and signal the sink to stand by
  * @port: DDI port number
  * @pipe: Transcoder/pipe number (for DP_TP_CTL and DP_TP_STATUS)
+ * @release_aux: Also release the AUX channel power request
  *
- * Performs the source-side DP link teardown in the correct order:
+ * Performs protocol-side DP teardown after the caller disables the pipe,
+ * transcoder, and DDI buffer:
  *
- *  1. Transition DP_TP_CTL to IDLE and poll DP_TP_STATUS MIN_IDLES_SENT,
- *     ensuring the hardware has sent enough idle symbols before the source
- *     signal disappears.  This lets the monitor's link-training state
- *     machine exit cleanly so it accepts TPS1 on the next load.
- *
- *  2. Clear the sink's TRAINING_PATTERN_SET (DPCD 0x102 = 0x00) so the
+ *  1. Clear the sink's TRAINING_PATTERN_SET (DPCD 0x102 = 0x00) so the
  *     sink exits whatever training state it may be holding.  Callers
  *     should do this before calling dp_link_training() with the
  *     DPCD-clear path, but doing it here as well makes dp_disable()
  *     idempotent with respect to a partially-trained session.
  *
- *  3. Write SET_POWER D3 (DPCD 0x600 = 0x02) to put the sink in standby.
+ *  2. Write SET_POWER D3 (DPCD 0x600 = 0x02) to put the sink in standby.
  *     The next insmod will D3→D0 cycle the sink before training
  *     (dp_link_training always does this), giving the sink's CDR/EQ
  *     logic a clean reset regardless of how the previous session ended.
  *
- *  4. Clear DP_TP_CTL ENABLE so the next init gets a genuine 0→1 edge.
+ *  3. Clear DP_TP_CTL ENABLE without first selecting IDLE so the next init
+ *     gets a genuine 0→1 edge.
  *     i915 (intel_ddi_post_disable, DISPLAY_VER >= 14) and GOP
  *     (PtlDisableTranscoder) both do this.  Without it, the 0→1 edge
  *     that re-arms the DP transport state machine for TPS1 never fires.
  *
- *  5. Zero TRANS_MSA_MISC and the M/N/TU registers so a subsequent HDMI
+ *  4. Zero TRANS_MSA_MISC and the M/N/TU registers so a subsequent HDMI
  *     init on the same pipe does not inherit DP-only values.
  *
  * The caller is responsible for the hardware teardown that follows:
- * disable_pipe_and_transcoder(), disable_transcoder_clock(),
- * disable_ddi_buf(), phy_disable(), and power well disable.
+ * disable_pipe_and_transcoder(), disable_ddi_buf(),
+ * disable_transcoder_clock(), DDI IO power disable, and PHY/PLL disable.
  */
-void dp_disable(u8 port, u8 pipe)
+static void dp_link_down(struct iegd_device *iegd_dev, u8 port, u8 pipe, bool release_aux)
 {
 	u32 tp_val = 0;
 	u8 pat = 0;
@@ -1286,53 +1364,29 @@ void dp_disable(u8 port, u8 pipe)
 	INFO("iegd: Disabling DP on DDI-%c (pipe %u)\n", 'A' + port, pipe);
 
 	/*
-	 * Step 1: Transition source to IDLE and wait for MIN_IDLES_SENT.
-	 *
-	 * Only act if DP_TP_CTL is actually enabled; if a previous cleanup
-	 * already cleared it, skip straight to the DPCD/power steps so we
-	 * don't accidentally re-enable the DP transport layer.
-	 */
-	hal_read_reg(TRANS_OFFSET(pipe) + DP_TP_CTL, &tp_val);
-	if (tp_val & DP_TP_CTL_ENABLE) {
-		tp_val &= ~(DP_TP_CTL_LINK_TRAIN_MASK | DP_TP_CTL_SCRAMBLE_DISABLE);
-		tp_val |= DP_TP_CTL_IDLE;
-		hal_write_reg(TRANS_OFFSET(pipe) + DP_TP_CTL, tp_val);
-
-		/* Poll for MIN_IDLES_SENT (DP spec: ≥5 idle patterns required).
-		 * 1 ms is generous — hardware typically asserts the bit within a
-		 * few symbol periods (~µs). */
-		{
-			u32 status = 0;
-
-			hal_wait_us(TRANS_OFFSET(pipe) + DP_TP_STATUS, DP_TP_STATUS_MIN_IDLES_SENT, DP_TP_STATUS_MIN_IDLES_SENT,
-						1000, &status);
-		}
-	}
-
-	/*
-	 * Step 2: Clear TRAINING_PATTERN_SET in the sink (DPCD 0x102 = 0x00).
+	 * Step 1: Clear TRAINING_PATTERN_SET in the sink (DPCD 0x102 = 0x00).
 	 *
 	 * This tells the sink's link layer to exit any active training state.
 	 * Best-effort — the AUX channel may already be down if the pixel clock
 	 * or PLL has been disabled, so ignore errors here.
 	 */
-	dp_set_training_pattern(port, pat);
+	dp_set_training_pattern(iegd_dev, port, pat);
 
 	/* Diagnostic: snapshot sink readiness right before we send D3.  In a
 	 * working session the panel is active here; in a failed session the
 	 * panel never woke.  Compare SINK_STATUS/SINK_COUNT between the two. */
-	dp_log_sink_diag(port, "pre-D3");
+	dp_log_sink_diag(iegd_dev, port, "pre-D3");
 
 	/*
-	 * Step 3: Put sink in standby (D3).  This resets the sink's CDR and
+	 * Step 2: Put sink in standby (D3).  This resets the sink's CDR and
 	 * equaliser state so the next D3→D0 cycle in dp_link_training() starts
 	 * from a known good initial condition.
 	 */
-	dp_sink_set_power(port, DPCD_SET_POWER_D3); /* best-effort */
+	dp_sink_set_power(iegd_dev, port, DPCD_SET_POWER_D3); /* best-effort */
 	INFO("iegd: DDI-%c sink SET_POWER D3 (standby)\n", 'A' + port);
 
 	/*
-	 * Step 4: Clear DP_TP_CTL ENABLE.  This gives the next init a genuine
+	 * Step 3: Clear DP_TP_CTL ENABLE.  This gives the next init a genuine
 	 * 0→1 edge to re-arm the DP transport state machine for TPS1.
 	 */
 	hal_read_reg(TRANS_OFFSET(pipe) + DP_TP_CTL, &tp_val);
@@ -1340,7 +1394,7 @@ void dp_disable(u8 port, u8 pipe)
 	hal_write_reg(TRANS_OFFSET(pipe) + DP_TP_CTL, tp_val);
 
 	/*
-	 * Step 5: Zero DP-specific transcoder registers.
+	 * Step 4: Zero DP-specific transcoder registers.
 	 *
 	 * TRANS_MSA_MISC and the M/N/TU registers share the transcoder address
 	 * space with HDMI equivalents (e.g. TRANS_MSA_MISC at 0x410 overlaps
@@ -1352,8 +1406,24 @@ void dp_disable(u8 port, u8 pipe)
 	hal_write_reg(TRANS_OFFSET(pipe) + PIPE_DATA_N1, 0);
 	hal_write_reg(TRANS_OFFSET(pipe) + PIPE_LINK_M1, 0);
 	hal_write_reg(TRANS_OFFSET(pipe) + PIPE_LINK_N1, 0);
+	if (release_aux) {
+		dp_aux_fini(iegd_dev, port);
+	}
 
 	INFO("iegd: DDI-%c DP link disabled\n", 'A' + port);
+}
+
+/* dp_disable - Full DP link teardown, including AUX power release */
+void dp_disable(struct iegd_device *iegd_dev, u8 port, u8 pipe) { dp_link_down(iegd_dev, port, pipe, true); }
+
+/*
+ * Link-down for in-place retrain: keep the AUX power well requested.  On TGL
+ * the AUX well only powers up while DDI IO is still off, so once DDI IO is
+ * enabled a released AUX well cannot be re-acquired for the retrain.
+ */
+static void dp_link_teardown_keep_aux(struct iegd_device *iegd_dev, u8 port, u8 pipe)
+{
+	dp_link_down(iegd_dev, port, pipe, false);
 }
 
 /**
@@ -1435,8 +1505,8 @@ static int dp_program_mntu(u8 pipe, u32 link_rate_khz, u8 lane_count, u32 pxl_cl
  * @pxl_clk_khz: Pixel clock in kHz
  *
  * Sets baseline DP PHY values and checks if HBR2 pre-selection is needed for high-bandwidth modes.
- * For pixel clocks exceeding HBR 4-lane payload capacity (~288 MHz at 8 bpc), upgrades link rate
- * to HBR2 (5.4 Gbps) on C10 ports; C20 ports are clamped to HBR (2.7 Gbps).
+ * For pixel clocks exceeding HBR 4-lane payload capacity (~360 MHz at 8 bpc), upgrades link rate
+ * to HBR2 (5.4 Gbps) on C10 ports; other ports start at HBR (2.7 Gbps).
  */
 static void dp_prepare_phy(struct iegd_device *iegd_dev, struct phy_config *phy_cfg, u32 pxl_clk_khz)
 {
@@ -1447,7 +1517,7 @@ static void dp_prepare_phy(struct iegd_device *iegd_dev, struct phy_config *phy_
 
 	/*
 	 * Pre-select HBR2 (5.4 Gbps) when the pixel clock exceeds the
-	 * effective HBR 4-lane payload capacity (~288 MHz at 8 bpc, conserv-
+	 * effective HBR 4-lane payload capacity (~360 MHz at 8 bpc, conserv-
 	 * atively keyed off the HBR link rate itself at 270 MHz).  This means
 	 * the PHY/PLL is programmed at the correct symbol rate from the first
 	 * enable, avoiding a mandatory bounce for high-bandwidth modes such as
@@ -1457,7 +1527,7 @@ static void dp_prepare_phy(struct iegd_device *iegd_dev, struct phy_config *phy_
 	 * C20 ports (Type-C) only support HBR on this platform; restrict
 	 * pre-selection to C10 ports.
 	 */
-	if (pxl_clk_khz > DP_LINK_RATE_2700 && iegd_port_is_c10(iegd_dev->platform, phy_cfg->port)) {
+	if (pxl_clk_khz > DP_LINK_RATE_2700 && iegd_port_is_c10(iegd_dev, phy_cfg->port)) {
 		phy_cfg->link_rate = DP_LINK_RATE_5400;
 		DBG("iegd: DDI-%c pixel clock %u kHz > HBR threshold — pre-selecting HBR2 (%u kHz) for PHY init\n",
 			'A' + phy_cfg->port, pxl_clk_khz, DP_LINK_RATE_5400);
@@ -1468,64 +1538,40 @@ static void dp_prepare_phy(struct iegd_device *iegd_dev, struct phy_config *phy_
 
 /**
  * dp_teardown_session - Tear down active DP session on a pipe
- * @iegd_dev: IEGD device context (unused)
+ * @iegd_dev: IEGD device context
  * @port: Target output port for upcoming configuration
  * @pipe: Pipe index to tear down
  *
  * Disables active transport/training state, resets DP transport registers,
  * and ensures stale DDI buffer state is cleared before reconfiguration.
  */
-static void dp_teardown_session(UNUSED struct iegd_device *iegd_dev, u8 port, u8 pipe)
+static void dp_teardown_session(struct iegd_device *iegd_dev, u8 port, u8 pipe)
 {
 	u32 trans_conf = 0;
 	u32 trans_ddi = 0;
 	u32 active_ddi_sel = 0;
-	u32 target_ddi_sel = TRANS_DDI_SELECT_FROM_PORT(port);
 
 	hal_read_reg(TRANS_OFFSET(pipe) + TRANS_CONF, &trans_conf);
 	hal_read_reg(TRANS_OFFSET(pipe) + TRANS_DDI_FUNC_CTL, &trans_ddi);
 	active_ddi_sel = trans_ddi & TRANS_DDI_SELECT_MASK;
 
 	if ((trans_conf & TRANSCONF_ENABLE) || (trans_ddi & TRANS_DDI_FUNC_ENABLE)) {
+		int active_port_i =
+			(active_ddi_sel != TRANS_DDI_SELECT_NONE) ? trans_ddi_port_from_select(active_ddi_sel) : (int)port;
+		u8 active_port = (active_port_i >= 0) ? (u8)active_port_i : port;
+		u32 tp_ctl = 0;
+
 		DBG("iegd: pipe %u transcoder active (DDI 0x%x) — tearing down before init\n", pipe,
 			active_ddi_sel >> TRANS_DDI_SELECT_SHIFT);
 
-		{
-			u32 tp_ctl = 0;
-
-			hal_read_reg(TRANS_OFFSET(pipe) + DP_TP_CTL, &tp_ctl);
-			if (tp_ctl & DP_TP_CTL_ENABLE) {
-				int active_port_i =
-					(active_ddi_sel != TRANS_DDI_SELECT_NONE) ? trans_ddi_port_from_select(active_ddi_sel) : (int)port;
-				u8 dp_port = (active_port_i >= 0) ? (u8)active_port_i : port;
-
-				DBG("iegd: pipe %u: active DP link detected — sending link-down before teardown\n", pipe);
-				dp_disable(dp_port, pipe);
-			}
-		}
-
+		hal_read_reg(TRANS_OFFSET(pipe) + DP_TP_CTL, &tp_ctl);
 		disable_pipe_and_transcoder(pipe);
-		hal_write_reg(TRANS_CLK_SEL(pipe), TGL_TRANS_CLK_SEL_DISABLED);
-
-		if (active_ddi_sel != TRANS_DDI_SELECT_NONE && active_ddi_sel != target_ddi_sel) {
-			u32 old_buf = 0;
-			int active_port_i = trans_ddi_port_from_select(active_ddi_sel);
-
-			if (active_port_i < 0) {
-				ERR("iegd: pipe %u has unrecognised DDI select 0x%x — skipping old-buffer disable\n", pipe,
-					active_ddi_sel);
-			} else {
-				u8 active_port = (u8)active_port_i;
-
-				hal_read_reg(DDI_BUF_CTL(active_port), &old_buf);
-				if (old_buf & DDI_BUF_ENABLE) {
-					DBG("iegd: DDI-%c buffer still enabled after teardown — disabling\n", 'A' + active_port);
-					/* Don't call disable_transcoder_clock here; caller handles clock sequencing. */
-					hal_write_reg(DDI_BUF_CTL(active_port),
-								  old_buf & ~(DDI_BUF_ENABLE | XE2LPD_DDI_BUF_D2D_LINK_ENABLE));
-				}
-			}
+		disable_ddi_buf(iegd_dev, active_port);
+		if (tp_ctl & DP_TP_CTL_ENABLE) {
+			DBG("iegd: pipe %u: active DP link detected — sending link-down after port disable\n", pipe);
+			dp_disable(iegd_dev, active_port, pipe);
 		}
+		disable_transcoder_clock(pipe);
 	}
 
 	hal_write_reg(TRANS_OFFSET(pipe) + DP_TP_CTL, 0);
@@ -1541,16 +1587,17 @@ static void dp_teardown_session(UNUSED struct iegd_device *iegd_dev, u8 port, u8
  * @iegd_dev: IEGD device context
  * @port: DP output port index
  * @pipe: Pipe index
+ * @lane_count: Number of active DP lanes
  * @link_rate_khz: Active link rate programmed in PHY init
  *
  * Enables DP transport pattern 1 and applies baseline PHY signal levels.
  *
  * Return: 0 on success, or a negative error code from PHY programming.
  */
-static int dp_prepare_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u32 link_rate_khz)
+static int dp_prepare_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u8 lane_count, u32 link_rate_khz)
 {
 	hal_write_reg(TRANS_OFFSET(pipe) + DP_TP_CTL, DP_TP_CTL_ENABLE | DP_TP_CTL_TPS1 | DP_TP_CTL_SCRAMBLE_DISABLE);
-	return phy_dp_set_signal_levels(iegd_dev->platform, port, 0, 0, link_rate_khz);
+	return phy_dp_set_signal_levels(iegd_dev, port, 0, 0, lane_count, link_rate_khz);
 }
 
 /**
@@ -1559,19 +1606,26 @@ static int dp_prepare_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u32 l
  * @port: DP output port index
  * @pipe: Pipe index
  * @pxl_clk_khz: Pixel clock in kHz
+ * @lane_count: In: lane count the PHY and DDI buffer were programmed with.
+ *	Out: lane count currently programmed into the PHY/DDI buffer; updated
+ *	whenever the link is reprogrammed, so it is valid on failure too.
  *
  * Runs link training, programs transport M/N/TU state, and switches transport
  * to normal operation for active scanout.
  *
  * Return: 0 on success, or a negative error code.
  */
-static int dp_finish_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u32 pxl_clk_khz)
+static int dp_finish_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u32 pxl_clk_khz, u8 *lane_count)
 {
 	struct dp_link_config dp_config = {0};
 	enum dp_training_status dp_status = DP_TRAINING_FAILED_AUX;
 	const struct display_proto_ops *proto_ops = display_dp_get_ops();
 	struct phy_config phy_cfg = {0};
 	int ret = 0;
+
+	if (!lane_count) {
+		return -EINVAL;
+	}
 
 	dp_config.platform = iegd_dev->platform;
 	dp_config.port = port;
@@ -1590,19 +1644,20 @@ static int dp_finish_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u32 px
 	 * the pre-selection logic in dp_prepare_phy exactly.
 	 */
 	dp_config.link_rate = DP_LINK_RATE_2700;
-	if (pxl_clk_khz > DP_LINK_RATE_2700 && iegd_port_is_c10(iegd_dev->platform, port)) {
+	if (pxl_clk_khz > DP_LINK_RATE_2700 && iegd_port_is_c10(iegd_dev, port)) {
 		dp_config.link_rate = DP_LINK_RATE_5400;
 	}
 	dp_config.phy_link_rate = dp_config.link_rate;
 
 	/*
 	 * Mirror the phy_config that display_init built for the first phy_init()
-	 * so the in-place PHY-bounce retrain / HBR1 fallback below can reprogram
+	 * so the in-place PHY-bounce retrain / rate fallback below can reprogram
 	 * the PHY/PLL to the DPCD-negotiated rate with the DDI buffer disabled.
 	 */
 	phy_cfg.platform = iegd_dev->platform;
+	phy_cfg.device = iegd_dev;
 	phy_cfg.port = port;
-	phy_cfg.lane_count = dp_config.lane_count;
+	phy_cfg.lane_count = *lane_count;
 	phy_cfg.pxl_clk_khz = pxl_clk_khz;
 	phy_cfg.link_rate = dp_config.phy_link_rate;
 	phy_cfg.is_dp = true;
@@ -1611,7 +1666,7 @@ static int dp_finish_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u32 px
 
 	oal_msleep(DP_LINK_SETTLE_MS);
 	DBG("iegd: Starting DP link training (AUX now active)\n");
-	dp_status = dp_link_training(&dp_config);
+	dp_status = dp_link_training(iegd_dev, &dp_config);
 
 	/*
 	 * Mirror i915/Xe's retrain model: on any training failure (CR, EQ, AUX,
@@ -1626,7 +1681,7 @@ static int dp_finish_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u32 px
 		int bret = 0;
 
 		IEGD_WARN("iegd: Link training failed (%d) — bouncing DDI-%c PHY and retraining once\n", dp_status, 'A' + port);
-		disable_ddi_buf(port);
+		disable_ddi_buf(iegd_dev, port);
 		oal_msleep(DP_LINK_SETTLE_MS); /* let sink observe signal-gone */
 
 		/*
@@ -1637,8 +1692,8 @@ static int dp_finish_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u32 px
 		 * CR fails permanently.
 		 */
 		if (dp_config.link_rate != phy_cfg.link_rate) {
-			DBG("iegd: DDI-%c rate mismatch: PHY at %u kHz, sink needs %u kHz — reprogramming PHY\n", 'A' + port,
-				phy_cfg.link_rate, dp_config.link_rate);
+			DBG("iegd: DDI-%c PHY at %u kHz/%u lanes, sink needs %u kHz/%u lanes — reprogramming PHY\n", 'A' + port,
+				phy_cfg.link_rate, phy_cfg.lane_count, dp_config.link_rate, dp_config.lane_count);
 			phy_cfg.link_rate = dp_config.link_rate;
 			phy_cfg.lane_count = dp_config.lane_count;
 			bret = phy_init(&phy_cfg);
@@ -1652,19 +1707,20 @@ static int dp_finish_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u32 px
 		if (bret == 0) {
 			hal_write_reg(TRANS_OFFSET(pipe) + DP_TP_CTL,
 						  DP_TP_CTL_ENABLE | DP_TP_CTL_TPS1 | DP_TP_CTL_SCRAMBLE_DISABLE);
-			bret = phy_dp_set_signal_levels(iegd_dev->platform, port, 0, 0, dp_config.link_rate);
+			bret = phy_dp_set_signal_levels(iegd_dev, port, 0, 0, dp_config.lane_count, dp_config.link_rate);
 		}
 		if (bret == 0) {
-			bret = enable_ddi_buf(port, dp_config.lane_count, proto_ops);
+			bret = enable_ddi_buf(iegd_dev, port, dp_config.lane_count, proto_ops);
 		}
 		if (bret == 0) {
+			*lane_count = dp_config.lane_count;
 			oal_msleep(DP_LINK_SETTLE_MS);
 			/* Restart from VS=0/PE=0 and mark the PHY as now at the
 			 * negotiated rate so NEEDS_PHY_REPROGRAM does not fire again. */
 			dp_config.phy_link_rate = dp_config.link_rate;
 			dp_config.voltage_swing = 0;
 			dp_config.pre_emphasis = 0;
-			dp_status = dp_link_training(&dp_config);
+			dp_status = dp_link_training(iegd_dev, &dp_config);
 		} else {
 			IEGD_WARN("iegd: DDI-%c PHY bounce failed (%d) — cannot retrain\n", 'A' + port, bret);
 			return bret;
@@ -1672,51 +1728,65 @@ static int dp_finish_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u32 px
 	}
 
 	/*
-	 * Rate fallback: if the bounce retrain at HBR2 (540000 kHz) still fails,
-	 * try once more at HBR1 (270000 kHz) provided the mode can be carried at
-	 * that rate.  Required link rate per lane (kHz, 24 bpp, 8b/10b) =
-	 * ceil(pxl_clk * 24 / (8 * lane_count)).
+	 * Rate fallback: if the bounce retrain still fails, step down through
+	 * HBR1 (270000 kHz) and RBR (162000 kHz), skipping any rate that is not
+	 * below the current one or cannot carry the mode (see
+	 * dp_min_link_rate_khz()).  C20 PHYs have no RBR PLL table, so RBR is
+	 * skipped there.
 	 */
 	if (dp_status != DP_TRAINING_SUCCESS) {
-		if (dp_config.link_rate > DP_LINK_RATE_2700 && dp_config.lane_count > 0) {
-			u32 min_rate = DIV_ROUND_UP(pxl_clk_khz * 24u, 8u * dp_config.lane_count);
+		static const u32 fallback_rates[] = {DP_LINK_RATE_2700, DP_LINK_RATE_1620};
+		const u32 min_rate = dp_min_link_rate_khz(pxl_clk_khz, dp_config.lane_count);
+		int idx = 0;
 
-			if (DP_LINK_RATE_2700 >= min_rate) {
-				int bret2 = 0;
+		for (idx = 0; idx < ARRAY_SIZE(fallback_rates) && dp_status != DP_TRAINING_SUCCESS; idx++) {
+			u32 rate = fallback_rates[idx];
+			int bret2 = 0;
 
-				IEGD_WARN("iegd: DDI-%c HBR2 training failed — falling back to HBR1 (270000 kHz)\n", 'A' + port);
-				disable_ddi_buf(port);
+			if (rate >= dp_config.link_rate) {
+				continue;
+			}
+			if (rate == DP_LINK_RATE_1620 && iegd_port_is_c20(iegd_dev, port)) {
+				continue;
+			}
+
+			if (rate < min_rate) {
+				IEGD_WARN("iegd: DDI-%c %u kHz insufficient for %u kHz pixel clock (need %u kHz/lane) — "
+						  "no lower rate can carry the mode\n",
+						  'A' + port, rate, pxl_clk_khz, min_rate);
+				break;
+			}
+
+			IEGD_WARN("iegd: DDI-%c training failed at %u kHz — falling back to %u kHz\n", 'A' + port,
+					  dp_config.link_rate, rate);
+			disable_ddi_buf(iegd_dev, port);
+			oal_msleep(DP_LINK_SETTLE_MS);
+
+			phy_cfg.link_rate = rate;
+			phy_cfg.lane_count = dp_config.lane_count;
+			bret2 = phy_init(&phy_cfg);
+			if (bret2 == 0) {
+				hal_write_reg(TRANS_OFFSET(pipe) + DP_TP_CTL,
+							  DP_TP_CTL_ENABLE | DP_TP_CTL_TPS1 | DP_TP_CTL_SCRAMBLE_DISABLE);
+				bret2 = phy_dp_set_signal_levels(iegd_dev, port, 0, 0, dp_config.lane_count, rate);
+			}
+			if (bret2 == 0) {
+				bret2 = enable_ddi_buf(iegd_dev, port, dp_config.lane_count, proto_ops);
+			}
+			if (bret2 == 0) {
+				*lane_count = dp_config.lane_count;
 				oal_msleep(DP_LINK_SETTLE_MS);
-
-				phy_cfg.link_rate = DP_LINK_RATE_2700;
-				phy_cfg.lane_count = dp_config.lane_count;
-				bret2 = phy_init(&phy_cfg);
-				if (bret2 == 0) {
-					hal_write_reg(TRANS_OFFSET(pipe) + DP_TP_CTL,
-								  DP_TP_CTL_ENABLE | DP_TP_CTL_TPS1 | DP_TP_CTL_SCRAMBLE_DISABLE);
-					bret2 = phy_dp_set_signal_levels(iegd_dev->platform, port, 0, 0, DP_LINK_RATE_2700);
-				}
-				if (bret2 == 0) {
-					bret2 = enable_ddi_buf(port, dp_config.lane_count, proto_ops);
-				}
-				if (bret2 == 0) {
-					oal_msleep(DP_LINK_SETTLE_MS);
-					/* dpcd_done=true: keep link_rate=270000 and skip the
-					 * D3->D0 re-read; the buffer bounce already reset the
-					 * sink CDR. */
-					dp_config.link_rate = DP_LINK_RATE_2700;
-					dp_config.phy_link_rate = DP_LINK_RATE_2700;
-					dp_config.dpcd_done = true;
-					dp_config.voltage_swing = 0;
-					dp_config.pre_emphasis = 0;
-					dp_status = dp_link_training(&dp_config);
-				} else {
-					IEGD_WARN("iegd: DDI-%c HBR1 fallback PHY init failed (%d)\n", 'A' + port, bret2);
-				}
+				/* dpcd_done=true: keep the fallback link_rate and skip the
+				 * D3->D0 re-read; the buffer bounce already reset the
+				 * sink CDR. */
+				dp_config.link_rate = rate;
+				dp_config.phy_link_rate = rate;
+				dp_config.dpcd_done = true;
+				dp_config.voltage_swing = 0;
+				dp_config.pre_emphasis = 0;
+				dp_status = dp_link_training(iegd_dev, &dp_config);
 			} else {
-				IEGD_WARN("iegd: DDI-%c HBR2 failed and HBR1 (270000 kHz) insufficient for %u kHz pixel clock "
-						  "(need %u kHz/lane) — aborting\n",
-						  'A' + port, pxl_clk_khz, min_rate);
+				IEGD_WARN("iegd: DDI-%c %u kHz fallback PHY init failed (%d)\n", 'A' + port, rate, bret2);
 			}
 		}
 
@@ -1728,21 +1798,38 @@ static int dp_finish_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u32 px
 	DBG("iegd: DP link trained: %u kHz, %u lanes\n", dp_config.link_rate, dp_config.lane_count);
 
 	/*
+	 * The fallback ladder never steps down to a rate that cannot carry the
+	 * mode, so this only fires when the sink's own maximum (e.g. an RBR- or
+	 * HBR-only monitor) is too low for the requested pixel clock.  No retry
+	 * can help; reject the mode rather than enable an over-capacity stream
+	 * that would scan out blank or corrupted.  The caller tears down the DDI
+	 * buffer and PHY; leave the trained link idle rather than in NORMAL.
+	 */
+	if (dp_min_link_rate_khz(pxl_clk_khz, dp_config.lane_count) > dp_config.link_rate) {
+		ERR("iegd: DDI-%c %u kHz x%u cannot carry a %u kHz pixel clock (need %u kHz/lane) — rejecting mode\n",
+			'A' + port, dp_config.link_rate, dp_config.lane_count, pxl_clk_khz,
+			dp_min_link_rate_khz(pxl_clk_khz, dp_config.lane_count));
+		dp_set_tp_ctl(&dp_config, DP_TP_CTL_IDLE);
+		return -ENOSPC;
+	}
+
+	/*
 	 * Training succeeded but DPCD negotiation may have settled on fewer lanes
 	 * than the DDI buffer was opened with (e.g. a 2-lane sink with a 4-lane
 	 * default open).  Bounce the DDI buffer to realign PORT_BUF_CTL1/DDI_BUF_CTL
 	 * with the negotiated lane count before enabling transport.
 	 */
-	if (dp_config.lane_count != phy_cfg.lane_count) {
-		DBG("iegd: DDI-%c lane count adjusted %u->%u after training — rebouncing DDI buffer\n", 'A' + port,
-			phy_cfg.lane_count, dp_config.lane_count);
-		disable_ddi_buf(port);
+	if (dp_config.lane_count != *lane_count) {
+		DBG("iegd: DDI-%c lane count adjusted %u->%u after training — rebouncing DDI buffer\n", 'A' + port, *lane_count,
+			dp_config.lane_count);
+		disable_ddi_buf(iegd_dev, port);
 		oal_msleep(DP_LINK_SETTLE_MS);
-		ret = enable_ddi_buf(port, dp_config.lane_count, proto_ops);
+		ret = enable_ddi_buf(iegd_dev, port, dp_config.lane_count, proto_ops);
 		if (ret) {
 			ERR("iegd: DDI-%c DDI buffer re-enable for lane adjustment failed: %d\n", 'A' + port, ret);
 			return ret;
 		}
+		*lane_count = dp_config.lane_count;
 	}
 
 	ret = dp_program_mntu(pipe, dp_config.link_rate, dp_config.lane_count, pxl_clk_khz, /* bpp */ 24);
@@ -1767,13 +1854,15 @@ static int dp_finish_link(struct iegd_device *iegd_dev, u8 port, u8 pipe, u32 px
  *
  * Sends link disable sequence only when DP transport is currently enabled.
  */
-static void dp_cleanup_port(u8 port, u8 pipe)
+static void dp_cleanup_port(struct iegd_device *iegd_dev, u8 port, u8 pipe)
 {
 	u32 tp_val = 0;
 
 	hal_read_reg(TRANS_OFFSET(pipe) + DP_TP_CTL, &tp_val);
 	if (tp_val & DP_TP_CTL_ENABLE) {
-		dp_disable(port, pipe);
+		dp_disable(iegd_dev, port, pipe);
+	} else {
+		dp_aux_fini(iegd_dev, port);
 	}
 }
 
@@ -1864,9 +1953,27 @@ static int dp_port_buf_ctl1_width(u8 lane_count, u32 *width_bits)
  *
  * Return: see dp_aux_xfer() (I2C protocol semantics).
  */
-static int dp_aux_i2c_xfer(u8 port, const u8 *send, int send_bytes, u8 *recv, int recv_size)
+static int dp_aux_i2c_xfer(struct iegd_device *iegd_dev, u8 port, const u8 *send, int send_bytes, u8 *recv,
+						   int recv_size)
 {
-	return dp_aux_xfer(port, DP_AUX_PROTOCOL_I2C, send, send_bytes, recv, recv_size);
+	return dp_aux_xfer(iegd_dev, port, DP_AUX_PROTOCOL_I2C, send, send_bytes, recv, recv_size);
+}
+
+/*
+ * dp_prepare_aux - Request AUX power ahead of the EDID probe where the platform
+ * needs it before DDI IO is enabled; dp_link_training() later reuses the request.
+ */
+static int dp_prepare_aux(struct iegd_device *iegd_dev, u8 port)
+{
+	return iegd_dev->platform_desc->display_dp_ops->aux_before_ddi_io ? dp_aux_init(iegd_dev, port) : 0;
+}
+
+/* dp_release_aux - Drop an AUX request taken by dp_prepare_aux() on bring-up failure */
+static void dp_release_aux(struct iegd_device *iegd_dev, u8 port)
+{
+	if (iegd_dev->platform_desc->display_dp_ops->aux_before_ddi_io) {
+		dp_aux_fini(iegd_dev, port);
+	}
 }
 
 static const struct display_proto_ops dp_ops = {
@@ -1881,8 +1988,10 @@ static const struct display_proto_ops dp_ops = {
 	.finish_link = dp_finish_link,
 	.cleanup_port = dp_cleanup_port,
 	.wait_sink_sync = dp_wait_sink_port0_in_sync,
-	.link_teardown = dp_disable,
+	.link_teardown = dp_link_teardown_keep_aux,
 	.aux_i2c_xfer = dp_aux_i2c_xfer,
+	.prepare_aux = dp_prepare_aux,
+	.release_aux = dp_release_aux,
 };
 
 /**

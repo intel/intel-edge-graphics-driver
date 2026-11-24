@@ -45,6 +45,9 @@ struct bmp_info_header
 };
 #pragma pack(pop)
 
+/* Upper bound for each BMP allocation; 16384x16384 at 32bpp is 1 GiB */
+#define MAX_BMP_ALLOC_SIZE ((size_t)1 << 30)
+
 /* Load BMP file and convert to XRGB8888 format */
 int load_bmp(const char *filename, uint32_t **pixels, uint32_t *width, uint32_t *height)
 {
@@ -54,7 +57,9 @@ int load_bmp(const char *filename, uint32_t **pixels, uint32_t *width, uint32_t 
 	uint8_t *bmp_data = NULL;
 	uint32_t *output = NULL;
 	int32_t x = 0, y = 0;
-	uint32_t row_size = 0;
+	size_t row_size = 0;
+	size_t bmp_size = 0;
+	size_t out_size = 0;
 
 	fp = fopen(filename, "rb");
 	if (!fp) {
@@ -108,10 +113,18 @@ int load_bmp(const char *filename, uint32_t **pixels, uint32_t *width, uint32_t 
 	printf("BMP Info: %dx%d, %d-bit\n", *width, *height, info.bits);
 
 	/* Calculate row size with padding (rows are aligned to 4 bytes) */
-	row_size = ((info.bits * info.width + 31) / 32) * 4;
+	row_size = (((size_t)info.bits * (size_t)info.width + 31) / 32) * 4;
+	bmp_size = row_size * (size_t)(*height);
+	out_size = (size_t)(*width) * (size_t)(*height) * sizeof(uint32_t);
+
+	if (bmp_size == 0 || bmp_size > MAX_BMP_ALLOC_SIZE || out_size == 0 || out_size > MAX_BMP_ALLOC_SIZE) {
+		fprintf(stderr, "BMP image size out of range\n");
+		fclose(fp);
+		return -1;
+	}
 
 	/* Allocate buffer for BMP data */
-	bmp_data = malloc(row_size * (*height));
+	bmp_data = malloc(bmp_size);
 	if (!bmp_data) {
 		perror("malloc");
 		fclose(fp);
@@ -127,7 +140,7 @@ int load_bmp(const char *filename, uint32_t **pixels, uint32_t *width, uint32_t 
 	}
 
 	/* Read pixel data */
-	if (fread(bmp_data, row_size * (*height), 1, fp) != 1) {
+	if (fread(bmp_data, bmp_size, 1, fp) != 1) {
 		fprintf(stderr, "Failed to read BMP pixel data\n");
 		free(bmp_data);
 		fclose(fp);
@@ -137,7 +150,7 @@ int load_bmp(const char *filename, uint32_t **pixels, uint32_t *width, uint32_t 
 	fclose(fp);
 
 	/* Allocate output buffer */
-	output = malloc((*width) * (*height) * sizeof(uint32_t));
+	output = malloc(out_size);
 	if (!output) {
 		perror("malloc");
 		free(bmp_data);
@@ -149,7 +162,7 @@ int load_bmp(const char *filename, uint32_t **pixels, uint32_t *width, uint32_t 
 	int bottom_up = (info.height > 0);
 
 	for (y = 0; y < (int32_t)(*height); y++) {
-		uint32_t src_y = bottom_up ? (*height - 1 - y) : y;
+		size_t src_y = bottom_up ? (*height - 1 - (uint32_t)y) : (uint32_t)y;
 		uint8_t *row = bmp_data + (src_y * row_size);
 
 		for (x = 0; x < (int32_t)(*width); x++) {
@@ -168,7 +181,8 @@ int load_bmp(const char *filename, uint32_t **pixels, uint32_t *width, uint32_t 
 			}
 
 			/* XRGB8888 format */
-			output[y * (*width) + x] = ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+			output[((size_t)y * (*width)) + (size_t)x] =
+				((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 		}
 	}
 
@@ -177,59 +191,72 @@ int load_bmp(const char *filename, uint32_t **pixels, uint32_t *width, uint32_t 
 	return 0;
 }
 
-static void free_bo_handle(int fd, u32 handle)
+static void free_gpuvm_handle(int fd, u32 handle)
 {
-	struct iegd_bo_handle args = {.handle = handle, .reserved = 0};
+	struct iegd_close_gpuvm args = {.handle = handle, .reserved = 0};
 
-	if (ioctl(fd, IEGD_IOCTL_FREE_BO, &args) < 0) {
-		perror("IEGD_IOCTL_FREE_BO");
+	if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &args) < 0) {
+		perror("IEGD_IOCTL_CLOSE_GPUVM");
 	}
 }
+
+static int discover_all_displays(int fd, struct iegd_display_info *displays, int max_displays)
+{
+	struct iegd_display_list list = {0};
+	int count = 0;
+
+	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_LIST, &list) < 0) {
+		return -1;
+	}
+	count = (int)list.count;
+	if (count > max_displays) {
+		count = max_displays;
+	}
+	memcpy(displays, list.displays, (size_t)count * sizeof(*displays));
+	return count;
+}
+
+#define MAX_BMP_OUTPUT_DISPLAYS 4
+
+struct bmp_output_display
+{
+	struct iegd_display_info info;
+	struct iegd_alloc_gpuvm alloc_gpuvm;
+	uint32_t *fb_buffer;
+};
 
 int main(int argc, char **argv)
 {
 	int fd = 0, ret = 0;
-	struct iegd_display_info display_info;
-	struct iegd_alloc_bo alloc_bo = {0};
-	struct iegd_page_flip flip = {0};
-	uint32_t pipe = 0;
 	uint32_t *image_data = NULL;
-	uint32_t *fb_buffer = NULL;
 	uint32_t img_width = 0, img_height = 0;
 	uint32_t x = 0, y = 0;
-	struct iegd_page_flip_wait wb;
-	size_t fb_size = 0;
+	char *selector = NULL;
+	struct bmp_output_display displays[MAX_BMP_OUTPUT_DISPLAYS] = {{{0}}};
+	int display_count = 0;
+	int display_denied = 0;
 
 	if (argc < 2) {
-		fprintf(stderr, "Usage: %s [-p pipe] <image.bmp>\n", argv[0]);
+		fprintf(stderr, "Usage: %s [-d display] <image.bmp>\n", argv[0]);
 		return 1;
 	}
 
 	{
 		int opt = 0;
 
-		while ((opt = getopt(argc, argv, "p:")) != -1) { // NOLINT(concurrency-mt-unsafe)
-			if (opt == 'p') {
-				char *end = NULL;
-				unsigned long val = strtoul(optarg, &end, 10);
-
-				if (*end != '\0' || val > IEGD_MAX_PIPE) {
-					fprintf(stderr, "Invalid pipe '%s' (must be 0-%u)\n", optarg, IEGD_MAX_PIPE);
-					return 1;
-				}
-				pipe = (uint32_t)val;
+		while ((opt = getopt(argc, argv, "d:")) != -1) { // NOLINT(concurrency-mt-unsafe)
+			if (opt == 'd') {
+				selector = optarg;
 			} else {
-				fprintf(stderr, "Usage: %s [-p pipe] <image.bmp>\n", argv[0]);
+				fprintf(stderr, "Usage: %s [-d display] <image.bmp>\n", argv[0]);
 				return 1;
 			}
 		}
 		if (optind >= argc) {
-			fprintf(stderr, "Usage: %s [-p pipe] <image.bmp>\n", argv[0]);
+			fprintf(stderr, "Usage: %s [-d display] <image.bmp>\n", argv[0]);
 			return 1;
 		}
 	}
-
-	wb = (struct iegd_page_flip_wait){.pipe = pipe, .flags = IEGD_PAGE_FLIP_QUERY, .sequence = 0};
 
 	/* Load BMP file */
 	printf("Loading BMP file: %s\n", argv[optind]);
@@ -246,144 +273,174 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* Query active display geometry for scanout BO allocation */
-	ret = ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &display_info);
-	if (ret < 0) {
-		perror("IEGD_IOCTL_GET_DISPLAY_INFO");
-		close(fd);
-		free(image_data);
-		return 1;
-	}
+	if (selector && selector[0] != '\0') {
+		struct iegd_display_info found[MAX_BMP_OUTPUT_DISPLAYS] = {{0}};
 
-	if (display_info.stride % sizeof(uint32_t) != 0) {
-		fprintf(stderr, "Invalid scanout stride (not 4-byte aligned): %u\n", display_info.stride);
-		close(fd);
-		free(image_data);
-		return 1;
-	}
-	if (display_info.stride < display_info.width * sizeof(uint32_t)) {
-		fprintf(stderr, "Invalid scanout stride (too small for width): stride=%u width=%u\n", display_info.stride,
-				display_info.width);
-		close(fd);
-		free(image_data);
-		return 1;
-	}
-	if (display_info.height != 0 && (size_t)display_info.stride > SIZE_MAX / display_info.height) {
-		fprintf(stderr, "Scanout size overflow: stride=%u height=%u\n", display_info.stride, display_info.height);
-		close(fd);
-		free(image_data);
-		return 1;
-	}
-	fb_size = (size_t)display_info.stride * display_info.height;
-	if (!fb_size) {
-		fprintf(stderr, "Invalid scanout size derived from display info\n");
-		close(fd);
-		free(image_data);
-		return 1;
-	}
-
-	alloc_bo.size = 0; /* ignored for IEGD_ALLOC_SCANOUT */
-	alloc_bo.vma_alignment = 1;
-	alloc_bo.flags = IEGD_ALLOC_SCANOUT;
-	alloc_bo.pad = 0;
-	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc_bo);
-	if (ret < 0) {
-		int saved_errno = errno;
-		if (saved_errno == EACCES) {
-			fprintf(stderr, "IEGD_IOCTL_ALLOC_BO(SCANOUT): not the display owner "
-							"(another process holds scanout/page-flip permission)\n");
-		} else {
-			perror("IEGD_IOCTL_ALLOC_BO(SCANOUT)");
+		display_count = discover_all_displays(fd, found, MAX_BMP_OUTPUT_DISPLAYS);
+		if (display_count < 0) {
+			perror("IEGD_IOCTL_GET_DISPLAY_LIST");
+			close(fd);
+			free(image_data);
+			return 1;
 		}
-		close(fd);
-		free(image_data);
-		return (saved_errno == EACCES) ? 0 : 1;
-	}
-
-	printf("Display: %ux%u stride=%u tiling=%u, scanout BO handle=0x%x size=%u bytes\n", display_info.width,
-		   display_info.height, display_info.stride, display_info.tiling, alloc_bo.handle, alloc_bo.size);
-
-	if (alloc_bo.size < fb_size) {
-		fprintf(stderr, "Allocated scanout BO too small: alloc=%u required=%zu\n", alloc_bo.size, fb_size);
-		free_bo_handle(fd, alloc_bo.handle);
-		close(fd);
-		free(image_data);
-		return 1;
-	}
-
-	fb_buffer = mmap(NULL, alloc_bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)alloc_bo.handle);
-	if (fb_buffer == MAP_FAILED) {
-		perror("mmap");
-		free_bo_handle(fd, alloc_bo.handle);
-		close(fd);
-		free(image_data);
-		return 1;
-	}
-
-	/* Clear framebuffer buffer to black */
-	memset(fb_buffer, 0, alloc_bo.size);
-
-	/* Center the image on the screen */
-	uint32_t offset_x = (display_info.width > img_width) ? (display_info.width - img_width) / 2 : 0;
-	uint32_t offset_y = (display_info.height > img_height) ? (display_info.height - img_height) / 2 : 0;
-
-	/* Copy image to framebuffer buffer (centered or cropped) */
-	for (y = 0; y < img_height && (y + offset_y) < display_info.height; y++) {
-		for (x = 0; x < img_width && (x + offset_x) < display_info.width; x++) {
-			uint32_t img_idx = y * img_width + x;
-			put_pixel(fb_buffer, x + offset_x, y + offset_y, display_info.stride, display_info.tiling,
-					  image_data[img_idx]);
+		for (int i = 0; i < display_count; i++) {
+			if (strcmp(found[i].display_name, selector) == 0) {
+				displays[0].info = found[i];
+				display_count = 1;
+				break;
+			}
+		}
+		if (display_count != 1 || strcmp(displays[0].info.display_name, selector) != 0) {
+			fprintf(stderr, "Display %s not found\n", selector);
+			close(fd);
+			free(image_data);
+			return 1;
+		}
+	} else {
+		struct iegd_display_info found[MAX_BMP_OUTPUT_DISPLAYS] = {{0}};
+		display_count = discover_all_displays(fd, found, MAX_BMP_OUTPUT_DISPLAYS);
+		if (display_count < 0) {
+			perror("IEGD_IOCTL_GET_DISPLAY_LIST");
+			close(fd);
+			free(image_data);
+			return 1;
+		}
+		for (int i = 0; i < display_count; i++) {
+			displays[i].info = found[i];
 		}
 	}
 
-	/*
-	 * Rendering is complete in fb_buffer (back buffer). Now present it:
-	 * query completed_seq, flip to front, then wait for vblank confirmation.
-	 */
-	printf("Displaying image (%ux%u) centered at (%u, %u)...\n", img_width, img_height, offset_x, offset_y);
-	do {
-		ret = ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb);
-	} while (ret < 0 && errno == EINTR);
-	if (ret < 0) {
-		perror("IEGD_IOCTL_WAIT_PAGE_FLIP(query)");
-		munmap(fb_buffer, alloc_bo.size);
-		free_bo_handle(fd, alloc_bo.handle);
-		free(image_data);
+	if (display_count == 0) {
+		fprintf(stderr, "No active displays found\n");
 		close(fd);
-		return 1;
-	}
-	wb.flags = 0;
-
-	flip.handle = alloc_bo.handle;
-	flip.pad = 0;
-	ret = ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip);
-	if (ret < 0) {
-		perror("IEGD_IOCTL_PAGE_FLIP");
-		munmap(fb_buffer, alloc_bo.size);
-		free_bo_handle(fd, alloc_bo.handle);
 		free(image_data);
-		close(fd);
 		return 1;
 	}
 
-	do {
-		ret = ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb);
-	} while (ret < 0 && errno == EINTR);
-	if (ret < 0) {
-		perror("IEGD_IOCTL_WAIT_PAGE_FLIP");
-		munmap(fb_buffer, alloc_bo.size);
-		free_bo_handle(fd, alloc_bo.handle);
-		free(image_data);
-		close(fd);
-		return 1;
+	for (int d = 0; d < display_count; d++) {
+		struct bmp_output_display *disp = &displays[d];
+		char target_name[IEGD_DISPLAY_NAME_LEN] = {0};
+		size_t fb_size = 0;
+
+		snprintf(target_name, sizeof(target_name), "%s", disp->info.display_name);
+
+		printf("Output display: %s (index %u)%s\n", disp->info.display_name, disp->info.display_index,
+			   selector ? "" : " [default/all enabled]");
+
+		if (disp->info.stride % sizeof(uint32_t) != 0 || disp->info.stride < disp->info.width * sizeof(uint32_t) ||
+			(disp->info.height != 0 && (size_t)disp->info.stride > SIZE_MAX / disp->info.height)) {
+			fprintf(stderr, "Invalid scanout geometry for %s\n", disp->info.display_name);
+			ret = -1;
+			goto cleanup;
+		}
+		fb_size = (size_t)disp->info.stride * disp->info.height;
+		if (!fb_size) {
+			fprintf(stderr, "Invalid scanout size derived from display info for %s\n", disp->info.display_name);
+			ret = -1;
+			goto cleanup;
+		}
+
+		disp->alloc_gpuvm.size = 0; /* ignored for IEGD_ALLOC_SCANOUT */
+		disp->alloc_gpuvm.vma_alignment = 1;
+		disp->alloc_gpuvm.flags = IEGD_ALLOC_SCANOUT;
+		snprintf(disp->alloc_gpuvm.display_name, sizeof(disp->alloc_gpuvm.display_name), "%s", target_name);
+		disp->alloc_gpuvm.pad = 0;
+
+		ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &disp->alloc_gpuvm);
+		if (ret < 0) {
+			if (errno == EACCES) {
+				fprintf(stderr, "IEGD_IOCTL_ALLOC_GPUVM(SCANOUT): not the display owner "
+								"(another process holds scanout/page-flip permission)\n");
+				display_denied = 1;
+			} else {
+				perror("IEGD_IOCTL_ALLOC_GPUVM(SCANOUT)");
+			}
+			goto cleanup;
+		}
+
+		printf("Display: %ux%u stride=%u tiling=%u, scanout GPUVM handle=0x%x size=%u bytes\n", disp->info.width,
+			   disp->info.height, disp->info.stride, disp->info.tiling, disp->alloc_gpuvm.handle,
+			   disp->alloc_gpuvm.size);
+
+		if (disp->alloc_gpuvm.size < fb_size) {
+			fprintf(stderr, "Allocated scanout GPUVM too small for %s\n", disp->info.display_name);
+			ret = -1;
+			goto cleanup;
+		}
+
+		disp->fb_buffer =
+			mmap(NULL, disp->alloc_gpuvm.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)disp->alloc_gpuvm.handle);
+		if (disp->fb_buffer == MAP_FAILED) {
+			disp->fb_buffer = NULL;
+			perror("mmap");
+			ret = -1;
+			goto cleanup;
+		}
+
+		memset(disp->fb_buffer, 0, disp->alloc_gpuvm.size);
+
+		uint32_t offset_x = (disp->info.width > img_width) ? (disp->info.width - img_width) / 2 : 0;
+		uint32_t offset_y = (disp->info.height > img_height) ? (disp->info.height - img_height) / 2 : 0;
+
+		for (y = 0; y < img_height && (y + offset_y) < disp->info.height; y++) {
+			for (x = 0; x < img_width && (x + offset_x) < disp->info.width; x++) {
+				uint32_t img_idx = (y * img_width) + x;
+				put_pixel(disp->fb_buffer, x + offset_x, y + offset_y, disp->info.stride, disp->info.tiling,
+						  image_data[img_idx]);
+			}
+		}
+
+		struct iegd_page_flip_wait wb = {.flags = IEGD_PAGE_FLIP_QUERY, .sequence = 0};
+		struct iegd_page_flip flip = {.handle = disp->alloc_gpuvm.handle, .flags = 0};
+		snprintf(wb.display_name, sizeof(wb.display_name), "%s", target_name);
+		snprintf(flip.display_name, sizeof(flip.display_name), "%s", target_name);
+
+		printf("Displaying image (%ux%u) centered at (%u, %u) on %s...\n", img_width, img_height, offset_x, offset_y,
+			   disp->info.display_name);
+		do {
+			ret = ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb);
+		} while (ret < 0 && errno == EINTR);
+		if (ret < 0) {
+			perror("IEGD_IOCTL_WAIT_PAGE_FLIP(query)");
+			goto cleanup;
+		}
+		wb.flags = 0;
+
+		ret = ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip);
+		if (ret < 0) {
+			perror("IEGD_IOCTL_PAGE_FLIP");
+			goto cleanup;
+		}
+
+		do {
+			ret = ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb);
+		} while (ret < 0 && errno == EINTR);
+		if (ret < 0) {
+			perror("IEGD_IOCTL_WAIT_PAGE_FLIP");
+			goto cleanup;
+		}
 	}
 
 	printf("Image displayed successfully. Press Enter to exit...\n");
 	getchar();
 
-	munmap(fb_buffer, alloc_bo.size);
-	free_bo_handle(fd, alloc_bo.handle);
-	free(image_data);
-	close(fd);
-	return 0;
+cleanup:
+	for (int d = 0; d < display_count; d++) {
+		if (displays[d].fb_buffer && displays[d].fb_buffer != MAP_FAILED) {
+			munmap(displays[d].fb_buffer, displays[d].alloc_gpuvm.size);
+		}
+		if (displays[d].alloc_gpuvm.handle) {
+			free_gpuvm_handle(fd, displays[d].alloc_gpuvm.handle);
+		}
+	}
+	if (image_data) {
+		free(image_data);
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+	if (display_denied) {
+		return 0;
+	}
+	return ret < 0 ? 1 : 0;
 }

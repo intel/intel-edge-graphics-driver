@@ -6,7 +6,7 @@
 #ifndef _XE_GPU_COMMANDS_H_
 #define _XE_GPU_COMMANDS_H_
 
-#include "regs/xe_reg_defs.h"
+#include "regs/cmn_reg_defs.h"
 
 #define XY_CTRL_SURF_COPY_BLT ((2 << 29) | (0x48 << 22) | 3)
 #define SRC_ACCESS_TYPE_SHIFT 21

@@ -7,10 +7,11 @@
 
 #include "iegd_ioctl.h"
 
-struct iegd_buffer;
 struct iegd_buffer_object;
+struct iegd_gpuvm;
 struct iegd_device;
 struct iegd_file_private;
+struct iegd_display_config;
 
 /**
  * enum display_tiling - Framebuffer tiling mode
@@ -84,7 +85,7 @@ struct display_scanout_conf
 /**
  * display_bind_fb_to_dpt - Allocate a DPT and bind framebuffer pages through it
  * @iegd_dev: IEGD device structure
- * @buffer: Framebuffer buffer to bind via DPT
+ * @bo: Framebuffer buffer to bind via DPT
  * @stride: Framebuffer stride in bytes
  * @tiling: Framebuffer tiling mode
  *
@@ -95,31 +96,37 @@ struct display_scanout_conf
  * Sets buffer->is_tiled = true and buffer->dpt to the DPT buffer.
  * PLANE_SURF should point to the DPT's GGTT address (via BUFFER_GGTT_ADDR).
  *
- * Returns: true on success, false on failure
+ * Returns: 0 on success, negative errno on failure (-EINVAL for linear or
+ * unsupported tiling, -ENOMEM for allocation, GGTT bind or mapping failure, or
+ * the error from the GGTT TLB flush, e.g. -ETIMEDOUT).
  */
-bool display_bind_fb_to_dpt(struct iegd_device *iegd_dev, struct iegd_buffer *buffer, u32 stride,
-							enum display_tiling tiling);
+int display_bind_fb_to_dpt(struct iegd_device *iegd_dev, struct iegd_buffer_object *bo, u32 stride,
+						   enum display_tiling tiling);
 
 /**
- * display_page_flip - Queue a vblank-synchronized flip to a userspace buffer
+ * display_page_flip_check - Validate a requested page flip without side effects
  * @iegd_dev: IEGD device structure
- * @buffer: scanout buffer to flip to; caller must pass an owned reference
+ * @target_port: Display port to flip; caller-resolved
+ * @bo: scanout buffer to validate
  *
- * Programs PLANE_SURF to BUFFER_GGTT_ADDR(buffer) and queues a vblank-
- * synchronized flip. On the first call, enables the plane via
- * display_plane_enable_for_frame().
- *
- * Ownership: on success, takes ownership of the caller's @buffer reference
- * and stores it as the pipe's scanout_fb. The previous scanout_fb
- * (currently being scanned out) is moved to prev_fb and released by
- * flip_put_work_fn() after the next vblank latches @buffer. On failure,
- * the caller retains the reference and is responsible for releasing it.
- *
+ * Checks the target, pipe, and compression state without programming display hardware.
  * Caller must hold iegd_dev->display_lock.
  *
- * Returns: 0 on success, negative error code on failure
+ * Returns: 0 when the flip can be submitted, negative error code otherwise
  */
-int display_page_flip(struct iegd_device *iegd_dev, struct iegd_buffer *buffer);
+int display_page_flip_check(struct iegd_device *iegd_dev, struct iegd_display_config *target_port,
+							struct iegd_buffer_object *bo);
+struct iegd_buffer_object *display_page_flip_locked(struct iegd_device *iegd_dev, struct iegd_buffer_object *bo,
+													u8 pipe, u64 ggtt_addr);
+
+/**
+ * display_page_flip - Program and queue a validated page flip
+ * @iegd_dev: IEGD device structure
+ * @target_port: Display port to flip; caller-resolved, must be initialized
+ * @bo: Scanout buffer with an owned reference
+ */
+void display_page_flip(struct iegd_device *iegd_dev, struct iegd_display_config *target_port,
+					   struct iegd_buffer_object *bo);
 
 /**
  * display_vblank_flip_complete - Complete a queued page flip at vblank time
@@ -140,7 +147,7 @@ void display_vblank_flip_complete(struct iegd_device *iegd_dev, u8 pipe);
  * @info: Output structure to populate with width/height/stride/format
  *
  * Pure geometry query - does not allocate framebuffers or create handles.
- * Use this to size a scanout BO before IEGD_IOCTL_ALLOC_BO + IEGD_ALLOC_SCANOUT.
+ * Use this to size a scanout gpuvm before IEGD_IOCTL_ALLOC_GPUVM + IEGD_ALLOC_SCANOUT.
  *
  * Caller must hold iegd_dev->display_lock.
  *

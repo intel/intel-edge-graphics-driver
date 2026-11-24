@@ -5,10 +5,10 @@
 
 #include "oal.h"
 #include "iegd.h"
+#include "iegd_render.h"
 #include "idr.h"
 #include "vam.h"
 #include "ggtt.h"
-#include "ppgtt.h"
 #include "file_priv.h"
 #include "buffer.h"
 
@@ -16,7 +16,7 @@
 #define MAX_ORDER MAX_PAGE_ORDER
 #endif
 
-static int prepare_buffer_for_bind(oal_device_t *dev, struct iegd_buffer *buffer);
+static int prepare_buffer_for_bind(oal_device_t *dev, struct iegd_buffer_object *bo);
 
 static int validate_buffer_size(size_t size)
 {
@@ -38,28 +38,28 @@ static int validate_buffer_size(size_t size)
 	return 0;
 }
 
-static int buffer_get_npages(const struct iegd_buffer *buffer, unsigned int *npages_out)
+static int buffer_get_npages(const struct iegd_buffer_object *bo, unsigned int *npages_out)
 {
-	int ret = validate_buffer_size(buffer->size);
+	int ret = validate_buffer_size(bo->size);
 
 	if (ret) {
-		ERR("iegd: buffer size %zu is invalid or exceeds supported page-count range (%d)\n", buffer->size, ret);
+		ERR("iegd: buffer size %zu is invalid or exceeds supported page-count range (%d)\n", bo->size, ret);
 		return ret;
 	}
 
-	*npages_out = (unsigned int)((buffer->size + PAGE_SIZE - 1) >> PAGE_SHIFT);
+	*npages_out = (unsigned int)((bo->size + PAGE_SIZE - 1) >> PAGE_SHIFT);
 	return 0;
 }
 
 /**
- * @brief Allocate a new GPU buffer object
+ * @brief Allocate a new GPUVM
  * @param dev Owning device (stored on the buffer; used at release time for GGTT/pdev access)
  * @param size Size of the buffer in bytes (must be > 0)
  * @param alignment Alignment requirement in bytes (0 defaults to 1)
  * @param is_wc true for write-combined CPU caching, false for write-back
  * @return Pointer to allocated buffer on success, ERR_PTR on failure
  *
- * Allocates and initializes a new iegd_buffer structure. The buffer is initially
+ * Allocates and initializes a new iegd_buffer_object structure. The buffer is initially
  * unbound from any address space (GGTT/PPGTT) and has no backing pages allocated.
  * Page allocation occurs lazily during vmap_buffer or bind operations.
  *
@@ -73,7 +73,7 @@ static int buffer_get_npages(const struct iegd_buffer *buffer, unsigned int *npa
  * - -E2BIG: size exceeds the supported page-count range
  * - -ENOMEM: allocation failed
  */
-struct iegd_buffer *alloc_buffer(struct iegd_device *dev, size_t size, size_t alignment, bool is_wc)
+struct iegd_buffer_object *alloc_buffer(struct iegd_device *dev, size_t size, size_t alignment, bool is_wc)
 {
 	int ret = 0;
 
@@ -88,86 +88,90 @@ struct iegd_buffer *alloc_buffer(struct iegd_device *dev, size_t size, size_t al
 		return oal_err_ptr(ret);
 	}
 
-	struct iegd_buffer *buffer = oal_zalloc(sizeof(struct iegd_buffer));
-	if (!buffer) {
+	struct iegd_buffer_object *bo = oal_zalloc(sizeof(struct iegd_buffer_object));
+	if (!bo) {
 		return oal_err_ptr(-ENOMEM);
 	}
 
-	buffer->dev = dev;
-	buffer->size = size;
-	buffer->alignment = alignment ? alignment : 1;
-	buffer->is_wc = is_wc;
-	oal_mutex_init(&buffer->lock);
-	oal_kref_init(&buffer->refcount);
+	bo->dev = dev;
+	bo->size = size;
+	bo->alignment = alignment ? alignment : 1;
+	bo->is_wc = is_wc;
+	oal_mutex_init(&bo->lock);
+	oal_kref_init(&bo->refcount);
 
-	return buffer;
+	return bo;
 }
 
 /**
  * @brief Free all physical pages allocated for a buffer
- * @param buffer Pointer to the buffer whose pages should be freed
+ * @param bo Pointer to the buffer whose pages should be freed
  *
  * For WC buffers, restores page cache attributes from WC back to WB
- * before freeing. Frees all physical pages in the buffer->pages array
- * and deallocates the array itself. Sets buffer->pages to NULL after
+ * before freeing. Frees all physical pages in the bo->pages array
+ * and deallocates the array itself. Sets bo->pages to NULL after
  * freeing. Safe to call on buffers with no allocated pages (no-op).
  */
-static void buffer_free_pages(struct iegd_buffer *buffer)
+static void buffer_free_pages(struct iegd_buffer_object *bo)
 {
 	unsigned int npages = 0;
 	int i = 0;
 
-	if (!buffer->pages) {
+	if (!bo->pages) {
 		return;
 	}
 
-	if (OAL_WARN_ON(buffer_get_npages(buffer, &npages))) {
-		oal_kvfree((void *)buffer->pages);
-		buffer->pages = NULL;
+	if (OAL_WARN_ON(buffer_get_npages(bo, &npages))) {
+		oal_kvfree((void *)bo->pages);
+		bo->pages = NULL;
 		return;
 	}
 
-	if (buffer->is_wc) {
-		if (oal_set_pages_array_wb(buffer->pages, (int)npages)) {
+	if (bo->is_wc) {
+		if (oal_set_pages_array_wb(bo->pages, (int)npages)) {
 			ERR("iegd: Failed to set pages back to write-back before freeing\n");
 		}
 	}
 
 	for (i = 0; i < npages; i++) {
-		oal_free_page(buffer->pages[i]);
+		oal_free_page(bo->pages[i]);
 	}
 
-	oal_kvfree((void *)buffer->pages);
-	buffer->pages = NULL;
+	oal_kvfree((void *)bo->pages);
+	bo->pages = NULL;
 }
 
 /**
  * @brief Allocate physical pages for a buffer
- * @param buffer Pointer to the buffer to allocate pages for
+ * @param bo Pointer to the buffer to allocate pages for
  * @return 0 on success, -ENOMEM on allocation failure
  *
  * Allocates physical pages to back the buffer using a buddy allocator strategy.
  * Attempts to allocate the largest possible contiguous chunks (up to MAX_ORDER)
  * and falls back to smaller orders if large allocations fail. Pages are split
- * and stored in buffer->pages array. For WC buffers, sets page cache attributes
+ * and stored in the bo->pages array. For WC buffers, sets page cache attributes
  * to write-combining via set_pages_array_wc().
  *
  * Idempotent - returns 0 if pages are already allocated.
  */
-static int buffer_alloc_pages(struct iegd_buffer *buffer)
+static int buffer_alloc_pages(struct iegd_buffer_object *bo)
 {
-	unsigned long max_order = min(MAX_ORDER, oal_get_order(buffer->size));
+	unsigned long max_order = oal_get_order(bo->size);
 	unsigned int pg = 0;
 	unsigned int npages = 0;
 	unsigned int total_npages = 0;
 	oal_page_t **page_array = NULL;
 	int ret = 0;
 
-	if (buffer->pages) {
+	if (max_order > MAX_ORDER) {
+		max_order = MAX_ORDER;
+	}
+
+	if (bo->pages) {
 		return 0;
 	}
 
-	ret = buffer_get_npages(buffer, &npages);
+	ret = buffer_get_npages(bo, &npages);
 	if (ret) {
 		return ret;
 	}
@@ -202,7 +206,7 @@ static int buffer_alloc_pages(struct iegd_buffer *buffer)
 		npages -= 1U << order;
 	}
 
-	if (buffer->is_wc) {
+	if (bo->is_wc) {
 		if (oal_set_pages_array_wc(page_array, (int)total_npages)) {
 			oal_set_pages_array_wb(page_array, (int)total_npages);
 			pg = total_npages;
@@ -210,7 +214,7 @@ static int buffer_alloc_pages(struct iegd_buffer *buffer)
 		}
 	}
 
-	buffer->pages = page_array;
+	bo->pages = page_array;
 	return 0;
 
 err_alloc:
@@ -223,55 +227,55 @@ err_alloc:
 
 /**
  * @brief Unmap and free the buffer's DMA segment table
- * @param buffer Pointer to the buffer to unmap
+ * @param bo Pointer to the buffer to unmap
  *
  * Frees the DMA scatter-gather table; OAL unmaps it first when necessary.
  */
-static void buffer_unmap_sg(struct iegd_buffer *buffer) { oal_sg_table_free(&buffer->sg_table); }
+static void buffer_unmap_sg(struct iegd_buffer_object *bo) { oal_sg_table_free(&bo->sg_table); }
 
 /**
  * buffer_get_sg_ref - Increment DMA scatter-gather reference count
  * @dev: Device used for DMA mapping
- * @buffer: Buffer whose sg_refcount to increment
+ * @bo: Buffer whose sg_refcount to increment
  *
  * Prepares the buffer's DMA scatter-gather mapping (if not already mapped)
  * and increments sg_refcount. Must be paired with buffer_put_sg_ref().
- * Caller must hold buffer->lock.
+ * Caller must hold bo->lock.
  *
  * Returns: 0 on success, negative errno on failure.
  */
-int buffer_get_sg_ref(oal_device_t *dev, struct iegd_buffer *buffer)
+int buffer_get_sg_ref(oal_device_t *dev, struct iegd_buffer_object *bo)
 {
-	int ret = prepare_buffer_for_bind(dev, buffer);
+	int ret = prepare_buffer_for_bind(dev, bo);
 	if (ret)
 		return ret;
-	buffer->sg_refcount++;
+	bo->sg_refcount++;
 	return 0;
 }
 
 /**
  * buffer_put_sg_ref - Decrement DMA scatter-gather reference count
- * @buffer: Buffer whose sg_refcount to decrement
+ * @bo: Buffer whose sg_refcount to decrement
  *
  * Decrements sg_refcount and frees the OAL DMA segment table when it reaches
  * zero. Must be paired with a prior buffer_get_sg_ref().
- * Caller must hold buffer->lock.
+ * Caller must hold bo->lock.
  */
-void buffer_put_sg_ref(struct iegd_buffer *buffer)
+void buffer_put_sg_ref(struct iegd_buffer_object *bo)
 {
-	if (OAL_WARN_ON(!buffer->sg_table || buffer->sg_refcount == 0)) {
+	if (OAL_WARN_ON(!bo->sg_table || bo->sg_refcount == 0)) {
 		return;
 	}
 
-	if (--buffer->sg_refcount == 0) {
-		buffer_unmap_sg(buffer);
+	if (--bo->sg_refcount == 0) {
+		buffer_unmap_sg(bo);
 	}
 }
 
 /**
  * @brief Create and map a DMA segment table for a buffer
  * @param dev Pointer to the device for DMA mapping
- * @param buffer Pointer to the buffer to map
+ * @param bo Pointer to the buffer to map
  * @return 0 on success, negative errno on allocation or mapping failure
  *
  * Creates an OAL DMA segment table from the buffer's pages and maps it for DMA.
@@ -280,38 +284,38 @@ void buffer_put_sg_ref(struct iegd_buffer *buffer)
  * Idempotent - returns 0 if the existing table is mapped for this device and
  * direction.
  */
-static int buffer_map_sg(oal_device_t *dev, struct iegd_buffer *buffer)
+static int buffer_map_sg(oal_device_t *dev, struct iegd_buffer_object *bo)
 {
 	int ret = 0;
 	unsigned int npages = 0;
 
-	if (buffer->sg_table) {
-		return oal_sg_table_map(dev, buffer->sg_table, OAL_DMA_BIDIRECTIONAL);
+	if (bo->sg_table) {
+		return oal_sg_table_map(dev, bo->sg_table, OAL_DMA_BIDIRECTIONAL);
 	}
 
-	ret = buffer_get_npages(buffer, &npages);
+	ret = buffer_get_npages(bo, &npages);
 	if (ret) {
 		return ret;
 	}
 
-	ret = oal_sg_table_alloc_from_pages(&buffer->sg_table, buffer->pages, npages, (unsigned long)npages << PAGE_SHIFT);
+	ret = oal_sg_table_alloc_from_pages(&bo->sg_table, bo->pages, npages, (unsigned long)npages << PAGE_SHIFT);
 	if (ret) {
 		return ret;
 	}
 
-	ret = oal_sg_table_map(dev, buffer->sg_table, OAL_DMA_BIDIRECTIONAL);
+	ret = oal_sg_table_map(dev, bo->sg_table, OAL_DMA_BIDIRECTIONAL);
 	if (ret) {
-		oal_sg_table_free(&buffer->sg_table);
+		oal_sg_table_free(&bo->sg_table);
 		return ret;
 	}
-	buffer->sg_refcount = 0;
+	bo->sg_refcount = 0;
 	return 0;
 }
 
 /**
  * @brief Prepare buffer pages for GPU binding by allocating and DMA mapping
  * @param dev Pointer to the device for DMA mapping
- * @param buffer Pointer to the buffer to prepare
+ * @param bo Pointer to the buffer to prepare
  * @return 0 on success, -ENOMEM on allocation or mapping failure
  *
  * Ensures the buffer has physical pages allocated and creates a DMA-mapped
@@ -325,16 +329,16 @@ static int buffer_map_sg(oal_device_t *dev, struct iegd_buffer *buffer)
  *
  * Idempotent - returns 0 if buffer is already prepared.
  */
-static int prepare_buffer_for_bind(oal_device_t *dev, struct iegd_buffer *buffer)
+static int prepare_buffer_for_bind(oal_device_t *dev, struct iegd_buffer_object *bo)
 {
 	int ret = 0;
 
-	ret = buffer_alloc_pages(buffer);
+	ret = buffer_alloc_pages(bo);
 	if (ret) {
 		return ret;
 	}
 
-	return buffer_map_sg(dev, buffer);
+	return buffer_map_sg(dev, bo);
 }
 
 /**
@@ -349,56 +353,56 @@ static int prepare_buffer_for_bind(oal_device_t *dev, struct iegd_buffer *buffer
  * - Frees physical pages via buffer_free_pages()
  * - Frees buffer structure
  *
- * The GGTT/DPT teardown here (rather than at BO handle release) means the
+ * The GGTT/DPT teardown here (rather than at GPUVM handle release) means the
  * mapping stays valid as long as any owner - including in-flight scanout via
  * flip[].scanout_fb / prev_fb - still holds a buffer reference, even after
- * the userspace fd that allocated the BO has closed.
+ * the userspace fd that allocated the GPUVM has closed.
  *
  * This function should never be called directly - always use free_buffer() or
  * let kref_put() invoke it automatically.
  */
 static void buffer_release(oal_kref_t *ref)
 {
-	struct iegd_buffer *buffer = oal_container_of(ref, struct iegd_buffer, refcount);
+	struct iegd_buffer_object *bo = oal_container_of(ref, struct iegd_buffer_object, refcount);
 
-	if (buffer->is_tiled && buffer->dpt) {
-		struct iegd_buffer *dpt = buffer->dpt;
+	if (bo->is_tiled && bo->dpt) {
+		struct iegd_buffer_object *dpt = bo->dpt;
 
-		buffer->dpt = NULL;
+		bo->dpt = NULL;
 		/* DPT setup takes a persistent sg_ref on the scanout FB; drop it now that
 		 * the FB is being released. */
-		oal_mutex_lock(&buffer->lock);
-		if (buffer->sg_table && buffer->sg_refcount > 0) {
-			buffer_put_sg_ref(buffer);
+		oal_mutex_lock(&bo->lock);
+		if (bo->sg_table && bo->sg_refcount > 0) {
+			buffer_put_sg_ref(bo);
 		}
-		oal_mutex_unlock(&buffer->lock);
+		oal_mutex_unlock(&bo->lock);
 		/* Recurses into dpt's buffer_release() which does the DPT's own GGTT unbind. */
 		free_buffer(dpt);
-	} else if (buffer->ggtt_vam_node) {
-		unbind_buffer_from_ggtt(&buffer->dev->ggtt, buffer);
+	} else if (bo->ggtt_vam_node) {
+		unbind_buffer_from_ggtt(&bo->dev->ggtt, bo);
 	}
 
-	if (buffer->global_buf) {
-		iegd_idr_free(buffer->global_buf->global_idr, buffer->global_buf->global_handle);
-		oal_free(buffer->global_buf);
-		buffer->global_buf = NULL;
+	if (bo->global_buf) {
+		iegd_idr_free(bo->global_buf->global_idr, bo->global_buf->global_handle);
+		oal_free(bo->global_buf);
+		bo->global_buf = NULL;
 	}
 
-	if (buffer->virt_addr) {
-		oal_vunmap(buffer->virt_addr);
-		buffer->virt_addr = NULL;
+	if (bo->virt_addr) {
+		oal_vunmap(bo->virt_addr);
+		bo->virt_addr = NULL;
 	}
 
-	if (buffer->pages) {
-		buffer_free_pages(buffer);
+	if (bo->pages) {
+		buffer_free_pages(bo);
 	}
 
-	oal_free(buffer);
+	oal_free(bo);
 }
 
 /**
- * @brief Release a reference to a buffer object
- * @param buffer Pointer to the buffer to release (NULL-safe)
+ * @brief Release a reference to a GPUVM
+ * @param bo Pointer to the buffer to release (NULL-safe)
  *
  * Decrements the buffer's reference count. When the count reaches zero,
  * buffer_release() runs and performs the full teardown, including any
@@ -408,25 +412,25 @@ static void buffer_release(oal_kref_t *ref)
  *
  * Reference counting:
  * - alloc_buffer() creates buffer with refcount = 1
- * - Callers that need to keep the buffer alive (BO handle, importers,
+ * - Callers that need to keep the buffer alive (GPUVM handle, importers,
  *   flip[].scanout_fb / prev_fb slots) take additional references
  * - This function releases one reference
  * - Buffer is freed when refcount reaches 0
  *
  * NULL-safe: Does nothing if buffer is NULL.
  */
-void free_buffer(struct iegd_buffer *buffer)
+void free_buffer(struct iegd_buffer_object *bo)
 {
-	if (!buffer) {
+	if (!bo) {
 		return;
 	}
-	oal_kref_put(&buffer->refcount, buffer_release);
+	oal_kref_put(&bo->refcount, buffer_release);
 }
 
 /**
  * @brief Bind a buffer to the Global Graphics Translation Table (GGTT)
  * @param ggtt Pointer to the GGTT instance
- * @param buffer Pointer to the buffer to bind
+ * @param bo Pointer to the buffer to bind
  * @return true on success, false on failure
  *
  * Binds the buffer into the kernel's global address space (GGTT). Allocates
@@ -446,41 +450,41 @@ void free_buffer(struct iegd_buffer *buffer)
  * - buffer_get_sg_ref() failure
  * - VAM allocation failure (address space exhausted)
  */
-bool bind_buffer_to_ggtt(struct iegd_ggtt *ggtt, struct iegd_buffer *buffer)
+bool bind_buffer_to_ggtt(struct iegd_ggtt *ggtt, struct iegd_buffer_object *bo)
 {
-	oal_mutex_lock(&buffer->lock);
-	if (!buffer->ggtt_vam_node) {
-		if (buffer_get_sg_ref(&GGTT_TO_DEV(ggtt), buffer)) {
+	oal_mutex_lock(&bo->lock);
+	if (!bo->ggtt_vam_node) {
+		if (buffer_get_sg_ref(&GGTT_TO_DEV(ggtt), bo)) {
 			ERR("iegd bind_buffer_to_ggtt: Failed to prepare pages for bind\n");
 			goto error_exit;
 		}
 
-		buffer->ggtt_vam_node = vam_alloc(&ggtt->vam, buffer->size, buffer->alignment);
-		if (!buffer->ggtt_vam_node) {
+		bo->ggtt_vam_node = vam_alloc(&ggtt->vam, bo->size, bo->alignment);
+		if (!bo->ggtt_vam_node) {
 			ERR("iegd bind_buffer_to_ggtt: Failed to allocate VAM node\n");
 			goto error_exit_put_sg;
 		}
-		if (!ggtt_bind(ggtt, buffer)) {
+		if (!ggtt_bind(ggtt, bo)) {
 			ERR("iegd bind_buffer_to_ggtt: Failed to program GGTT entries\n");
-			vam_free(&ggtt->vam, buffer->ggtt_vam_node);
-			buffer->ggtt_vam_node = NULL;
+			vam_free(&ggtt->vam, bo->ggtt_vam_node);
+			bo->ggtt_vam_node = NULL;
 			goto error_exit_put_sg;
 		}
 	}
-	oal_mutex_unlock(&buffer->lock);
+	oal_mutex_unlock(&bo->lock);
 	return true;
 
 error_exit_put_sg:
-	buffer_put_sg_ref(buffer);
+	buffer_put_sg_ref(bo);
 error_exit:
-	oal_mutex_unlock(&buffer->lock);
+	oal_mutex_unlock(&bo->lock);
 	return false;
 }
 
 /**
  * @brief Unbind a buffer from the Global Graphics Translation Table (GGTT)
  * @param ggtt Pointer to the GGTT instance
- * @param buffer Pointer to the buffer to unbind
+ * @param bo Pointer to the buffer to unbind
  *
  * Removes the buffer from the GGTT address space. Clears GPU page table entries,
  * frees the VAM node, and sets ggtt_vam_node to NULL.
@@ -497,143 +501,23 @@ error_exit:
  * @warning The caller must ensure no GPU operations are in-flight that
  *          reference this buffer's GGTT address before unbinding.
  */
-void unbind_buffer_from_ggtt(struct iegd_ggtt *ggtt, struct iegd_buffer *buffer)
+void unbind_buffer_from_ggtt(struct iegd_ggtt *ggtt, struct iegd_buffer_object *bo)
 {
-	oal_mutex_lock(&buffer->lock);
-	if (buffer->ggtt_vam_node) {
-		ggtt_unbind(ggtt, buffer);
+	oal_mutex_lock(&bo->lock);
+	if (bo->ggtt_vam_node) {
+		ggtt_unbind(ggtt, bo);
 
-		vam_free(&ggtt->vam, buffer->ggtt_vam_node);
-		buffer->ggtt_vam_node = NULL;
+		vam_free(&ggtt->vam, bo->ggtt_vam_node);
+		bo->ggtt_vam_node = NULL;
 
-		buffer_put_sg_ref(buffer);
+		buffer_put_sg_ref(bo);
 	}
-	oal_mutex_unlock(&buffer->lock);
-}
-
-/**
- * @brief Bind a buffer to a Per-Process Graphics Translation Table (PPGTT)
- * @param ppgtt Pointer to the PPGTT instance
- * @param buffer Pointer to the buffer to bind
- * @param ppgtt_vam_node VAM node containing GPU virtual address for this binding
- * @return true on success, false on failure
- *
- * Low-level static helper that binds a buffer into a PPGTT address space.
- * Prepares the buffer's DMA scatter-gather mapping and programs GPU page
- * table entries. Increments buffer->sg_refcount on success.
- *
- * Does not manipulate buffer->refcount — callers are responsible for
- * holding a buffer reference. Called only via bind_bo_to_ppgtt().
- */
-static bool bind_buffer_to_ppgtt(struct iegd_ppgtt *ppgtt, struct iegd_buffer *buffer, struct vam_node *ppgtt_vam_node)
-{
-	oal_mutex_lock(&buffer->lock);
-	if (buffer_get_sg_ref(PPGTT_TO_DEV(ppgtt), buffer)) {
-		ERR("iegd bind_buffer_to_ppgtt: Failed to prepare buffer for binding (size=%zu)\n", buffer->size);
-		goto error_exit;
-	}
-
-	if (!ppgtt_bind(ppgtt, buffer, ppgtt_vam_node)) {
-		ERR("iegd bind_buffer_to_ppgtt: Failed to bind to PPGTT\n");
-		goto error_exit_put_sg;
-	}
-	oal_mutex_unlock(&buffer->lock);
-	oal_wmb();
-	return true;
-
-error_exit_put_sg:
-	buffer_put_sg_ref(buffer);
-error_exit:
-	oal_mutex_unlock(&buffer->lock);
-	return false;
-}
-
-/**
- * @brief Unbind a buffer from PPGTT
- * @param ppgtt Pointer to the PPGTT instance
- * @param buffer Pointer to the buffer to unbind
- * @param ppgtt_vam_node VAM node that was used for binding (caller manages VAM lifetime)
- *
- * Low-level static helper that unbinds a buffer from a PPGTT address space.
- * Clears GPU page table entries and decrements buffer->sg_refcount,
- * tearing down the DMA scatter-gather mapping when it reaches zero.
- *
- * Does not manipulate buffer->refcount — callers are responsible for
- * managing buffer lifetime. Called only via unbind_bo_from_ppgtt() or
- * buffer_object_release().
- */
-static void unbind_buffer_from_ppgtt(struct iegd_ppgtt *ppgtt, struct iegd_buffer *buffer,
-									 struct vam_node *ppgtt_vam_node)
-{
-	oal_mutex_lock(&buffer->lock);
-	ppgtt_unbind(ppgtt, buffer, ppgtt_vam_node);
-
-	buffer_put_sg_ref(buffer);
-	oal_mutex_unlock(&buffer->lock);
-	oal_wmb();
-}
-
-/**
- * @brief Bind a buffer object to PPGTT with reference counting
- * @param ppgtt Pointer to the PPGTT instance
- * @param bo Pointer to the buffer object to bind
- * @return true on success, false on failure
- *
- * Increments bo->bind_refcount under bo->bind_lock. On the first bind
- * (0 -> 1), performs the actual GPU page table programming via
- * bind_buffer_to_ppgtt(). Subsequent calls only bump the refcount.
- *
- * The mutex serializes the refcount transition with the physical bind so
- * that concurrent callers (job submission + workqueue cleanup) cannot
- * interleave a 0->1 bind with a 1->0 unbind.
- */
-bool bind_bo_to_ppgtt(struct iegd_ppgtt *ppgtt, struct iegd_buffer_object *bo)
-{
-	bool ret = true;
-
-	oal_mutex_lock(&bo->bind_lock);
-	if (bo->bind_refcount++ > 0) {
-		goto out;
-	}
-
-	if (!bind_buffer_to_ppgtt(ppgtt, bo->buffer, bo->ppgtt_vam_node)) {
-		bo->bind_refcount--;
-		ret = false;
-	}
-out:
-	oal_mutex_unlock(&bo->bind_lock);
-	return ret;
-}
-
-/**
- * @brief Unbind a buffer object from PPGTT with reference counting
- * @param ppgtt Pointer to the PPGTT instance
- * @param bo Pointer to the buffer object to unbind
- *
- * Decrements bo->bind_refcount under bo->bind_lock. Only when the count
- * reaches zero (last unbind) are the GPU page table entries actually torn
- * down via unbind_buffer_from_ppgtt(). Warns if called when bind_refcount
- * is already zero.
- */
-void unbind_bo_from_ppgtt(struct iegd_ppgtt *ppgtt, struct iegd_buffer_object *bo)
-{
-	oal_mutex_lock(&bo->bind_lock);
-	if (OAL_WARN_ON(bo->bind_refcount <= 0)) {
-		goto out;
-	}
-
-	if (--bo->bind_refcount > 0) {
-		goto out;
-	}
-
-	unbind_buffer_from_ppgtt(ppgtt, bo->buffer, bo->ppgtt_vam_node);
-out:
-	oal_mutex_unlock(&bo->bind_lock);
+	oal_mutex_unlock(&bo->lock);
 }
 
 /**
  * @brief Map buffer pages into kernel virtual address space
- * @param buffer Pointer to the buffer to map
+ * @param bo Pointer to the buffer to map
  * @return true on success, false on failure
  *
  * Creates a kernel virtual mapping of the buffer's physical pages, allowing
@@ -643,36 +527,36 @@ out:
  * true immediately without re-mapping.
  *
  * Operation:
- * - Returns true immediately if buffer->virt_addr is already set
+ * - Returns true immediately if bo->virt_addr is already set
  * - Allocates physical pages if not already allocated
  * - Creates kernel virtual mapping via oal_vmap
- * - Stores virtual address in buffer->virt_addr
+ * - Stores virtual address in bo->virt_addr
  */
-bool vmap_buffer(struct iegd_buffer *buffer)
+bool vmap_buffer(struct iegd_buffer_object *bo)
 {
-	pgprot_t pgprot = buffer->is_wc ? pgprot_writecombine(PAGE_KERNEL) : PAGE_KERNEL;
+	pgprot_t pgprot = bo->is_wc ? pgprot_writecombine(PAGE_KERNEL) : PAGE_KERNEL;
 	unsigned int npages = 0;
 
-	oal_mutex_lock(&buffer->lock);
-	if (buffer->virt_addr) {
-		oal_mutex_unlock(&buffer->lock);
+	oal_mutex_lock(&bo->lock);
+	if (bo->virt_addr) {
+		oal_mutex_unlock(&bo->lock);
 		return true;
 	}
 
-	if (buffer_alloc_pages(buffer)) {
-		oal_mutex_unlock(&buffer->lock);
+	if (buffer_alloc_pages(bo)) {
+		oal_mutex_unlock(&bo->lock);
 		return false;
 	}
 
-	if (OAL_WARN_ON(buffer_get_npages(buffer, &npages))) {
-		oal_mutex_unlock(&buffer->lock);
+	if (OAL_WARN_ON(buffer_get_npages(bo, &npages))) {
+		oal_mutex_unlock(&bo->lock);
 		return false;
 	}
 
-	buffer->virt_addr = oal_vmap(buffer->pages, npages, VM_MAP, pgprot);
-	oal_mutex_unlock(&buffer->lock);
+	bo->virt_addr = oal_vmap(bo->pages, npages, VM_MAP, pgprot);
+	oal_mutex_unlock(&bo->lock);
 
-	return buffer->virt_addr != NULL;
+	return bo->virt_addr != NULL;
 }
 
 /**
@@ -685,8 +569,8 @@ bool vmap_buffer(struct iegd_buffer *buffer)
  */
 static void iegd_vm_open(oal_vm_area_t *vma)
 {
-	struct iegd_buffer *buffer = vma->vm_private_data;
-	oal_kref_get(&buffer->refcount); // Increment refcount for new VMA
+	struct iegd_buffer_object *bo = vma->vm_private_data;
+	oal_kref_get(&bo->refcount); // Increment refcount for new VMA
 }
 
 /**
@@ -698,8 +582,8 @@ static void iegd_vm_open(oal_vm_area_t *vma)
  */
 static void iegd_vm_close(oal_vm_area_t *vma)
 {
-	struct iegd_buffer *buffer = vma->vm_private_data;
-	oal_kref_put(&buffer->refcount, buffer_release); // Decrement refcount
+	struct iegd_buffer_object *bo = vma->vm_private_data;
+	oal_kref_put(&bo->refcount, buffer_release); // Decrement refcount
 	vma->vm_private_data = NULL;
 }
 
@@ -711,7 +595,7 @@ static const struct vm_operations_struct iegd_vm_ops = {
 /**
  * @brief Map buffer pages to user space virtual address
  * @param vma Pointer to the VMA structure from mmap
- * @param buffer Pointer to the buffer to map
+ * @param bo Pointer to the buffer to map
  * @return 0 on success, negative error code on failure
  *
  * Maps all buffer pages into the user VMA starting at vma->vm_start.
@@ -726,16 +610,24 @@ static const struct vm_operations_struct iegd_vm_ops = {
  *
  * Error codes:
  * - -EINVAL: VMA page count does not match buffer size, or buffer is being released
+ * - -EACCES: A write mapping was requested for an mmap-read-only buffer
  * - -ENOMEM: Page allocation failed
  * - Other negative values from vm_insert_pages(): Mapping failed
  */
-int mmap_buffer(oal_vm_area_t *vma, struct iegd_buffer *buffer)
+int mmap_buffer(oal_vm_area_t *vma, struct iegd_buffer_object *bo)
 {
 	unsigned int buffer_npages = 0;
 	unsigned long npages = 0;
 	int ret = 0;
 
-	ret = buffer_get_npages(buffer, &buffer_npages);
+	if (bo->mmap_read_only) {
+		if (vma->vm_flags & VM_WRITE) {
+			return -EACCES;
+		}
+		vm_flags_clear(vma, VM_MAYWRITE);
+	}
+
+	ret = buffer_get_npages(bo, &buffer_npages);
 	if (ret) {
 		return ret;
 	}
@@ -747,14 +639,14 @@ int mmap_buffer(oal_vm_area_t *vma, struct iegd_buffer *buffer)
 		return -EINVAL;
 	}
 
-	if (oal_kref_get_unless_zero(&buffer->refcount) == 0) {
+	if (oal_kref_get_unless_zero(&bo->refcount) == 0) {
 		return -EINVAL;
 	}
 
-	oal_mutex_lock(&buffer->lock);
+	oal_mutex_lock(&bo->lock);
 
 	/* Ensure pages are allocated */
-	ret = buffer_alloc_pages(buffer);
+	ret = buffer_alloc_pages(bo);
 	if (ret) {
 		ERR("iegd: Failed to allocate pages for buffer mapping\n");
 		goto exit_with_ret;
@@ -763,139 +655,133 @@ int mmap_buffer(oal_vm_area_t *vma, struct iegd_buffer *buffer)
 	/* Set VM flags for proper caching and access */
 	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 
-	if (buffer->is_wc) {
+	if (bo->is_wc) {
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 	}
 
 	/* Map all pages to user space at once */
-	ret = vm_insert_pages(vma, vma->vm_start, buffer->pages, &npages);
+	ret = vm_insert_pages(vma, vma->vm_start, bo->pages, &npages);
 	if (ret) {
 		ERR("iegd: vm_insert_pages failed: %d\n", ret);
 		goto exit_with_ret;
 	}
-	vma->vm_private_data = buffer; // Store buffer pointer for VMA callbacks
+	vma->vm_private_data = bo; // Store buffer pointer for VMA callbacks
 	vma->vm_ops = &iegd_vm_ops;
-	oal_mutex_unlock(&buffer->lock);
+	oal_mutex_unlock(&bo->lock);
 	return 0;
 exit_with_ret:
-	oal_mutex_unlock(&buffer->lock);
-	oal_kref_put(&buffer->refcount, buffer_release);
+	oal_mutex_unlock(&bo->lock);
+	oal_kref_put(&bo->refcount, buffer_release);
 	return ret;
 }
 
 /**
- * @brief Release a buffer object when its reference count reaches zero
- * @param ref Pointer to the kref embedded in iegd_buffer_object
+ * @brief Release a GPUVM when its reference count reaches zero
+ * @param ref Pointer to the kref embedded in iegd_gpuvm
  *
- * If the buffer object still has an outstanding PPGTT bind (bind_refcount > 0),
+ * If the GPUVM still has an outstanding PPGTT bind (bind_refcount > 0),
  * unbinds from the PPGTT first to prevent leaking GPU page table entries and
  * DMA mappings. Then destroys the per-handle VAM node, releases the underlying
- * shared buffer allocation, and frees the buffer object container.
+ * shared buffer allocation, and frees the GPUVM container.
  *
  * Note: any GGTT/DPT scanout binding on the underlying buffer is intentionally
  * NOT torn down here - it may still be in use by the display via
  * flip[].scanout_fb / prev_fb after this handle is dropped.  buffer_release()
  * does that teardown when the last buffer reference is finally released.
  */
-static void buffer_object_release(oal_kref_t *ref)
+static void gpuvm_release(oal_kref_t *ref)
 {
-	struct iegd_buffer_object *bo = oal_container_of(ref, struct iegd_buffer_object, refcount);
-	struct iegd_buffer *buffer = bo->buffer;
-	struct iegd_ppgtt *ppgtt = oal_container_of(bo->ppgtt_vam, struct iegd_ppgtt, vam);
+	struct iegd_gpuvm *gpuvm = oal_container_of(ref, struct iegd_gpuvm, refcount);
+	struct iegd_buffer_object *bo = gpuvm->bo;
 
 	/*
 	 * Release the committed-bytes accounting here, at the single point where
-	 * the buffer object is destroyed, so both the explicit FREE_BO path
-	 * (iegd_destroy_handle) and the fd-close reap path (ppgtt_fini) balance
-	 * the reservation taken in iegd_create_handle().  bo->committed records
+	 * the GPUVM is destroyed, so both the explicit CLOSE_GPUVM path
+	 * (iegd_destroy_handle) and the fd-close reap path (iegd_file_priv_fini) balance
+	 * the reservation taken in iegd_create_handle().  gpuvm->committed records
 	 * whether the size was counted; the per-context and device-wide totals
 	 * are reached through the owning PPGTT.
 	 */
-	if (bo->committed) {
-		struct iegd_file_private *iegd_priv = oal_container_of(ppgtt, struct iegd_file_private, ppgtt);
-		s64 sz = (s64)ALIGN(buffer->size, PAGE_SIZE);
+	if (gpuvm->committed) {
+		s64 sz = (s64)ALIGN(bo->size, PAGE_SIZE);
 
-		atomic64_sub(sz, &iegd_priv->bo_committed_bytes);
-		atomic64_sub(sz, &ppgtt->dev->mem_committed_bytes);
+		atomic64_sub(sz, &gpuvm->owner->gpuvm_committed_bytes);
+		atomic64_sub(sz, &gpuvm->owner->dev->mem_committed_bytes);
 	}
 
-	if (bo->bind_refcount > 0) {
-		unbind_buffer_from_ppgtt(ppgtt, buffer, bo->ppgtt_vam_node);
-		bo->bind_refcount = 0;
-	}
-
-	vam_free(bo->ppgtt_vam, bo->ppgtt_vam_node);
-	free_buffer(buffer);
-	oal_free(bo);
+	IEGD_RENDER_GPUVM_FINI(gpuvm);
+	free_buffer(bo);
+	oal_free(gpuvm);
 }
 
 /**
- * @brief Drop a reference to a buffer object
- * @param bo Pointer to the buffer object
+ * @brief Drop a reference to a GPUVM
+ * @param gpuvm Pointer to the GPUVM
  *
- * Decrements the buffer object reference count and, when it reaches zero,
+ * Decrements the GPUVM reference count and, when it reaches zero,
  * releases the PPGTT VAM mapping, the underlying buffer, and the container.
  */
-void iegd_buffer_object_put(struct iegd_buffer_object *bo) { oal_kref_put(&bo->refcount, buffer_object_release); }
+void iegd_gpuvm_put(struct iegd_gpuvm *gpuvm) { oal_kref_put(&gpuvm->refcount, gpuvm_release); }
 
 /**
- * @brief Create a buffer object handle for a per-file buffer binding
- * @param iegd_priv Per-file private data containing PPGTT and IDR
- * @param buffer Pointer to the shared buffer to create a handle for
+ * @brief Create a GPUVM handle for a per-file buffer binding
+ * @param iegd_priv Per-file private data containing the GPUVM IDR and, when
+ *                  render is enabled, the PPGTT
+ * @param bo Pointer to the shared buffer to create a handle for
  * @param handle Pointer to output handle value (set to INVALID_HANDLE on error)
- * @param pin    If true, bind the BO to the context's PPGTT immediately and
- *               keep it bound until iegd_destroy_handle() (IEGD_ALLOC_BIND
- *               semantics).  This avoids per-submit page-table programming
- *               overhead for long-lived buffers such as textures.
- * @param count_committed If true, account the buffer size against the
- *               per-context committed-bytes budget.  Pass true whenever
- *               this call causes real per-context resource consumption:
- *               ALLOC_BO (fresh alloc pinned in this PPGTT) and IMPORT_BO
- *               (imported BO pinned in this PPGTT — the mapping consumes
- *               a VAM node and page-table entries just like an owned
- *               alloc, and must count so a caller cannot exhaust
- *               page-table / VAM resources by importing unbounded shared
- *               memory).
- * @return Pointer to allocated buffer object on success, ERR_PTR on failure
+ * @param bind   If true, request an immediate PPGTT binding. On render-enabled
+ *               devices, callers must also request @alloc_va for the binding
+ *               to be created; without render (display-only builds, or Tiger
+ *               Lake), this request fails with -EOPNOTSUPP.
+ * @param alloc_va If true, allocate a PPGTT VAM node on render-enabled devices.
+ *               Ignored without render, which creates no PPGTT state.
+ * @param count_committed If true, account the backing buffer size against the
+ *               per-context committed-bytes budget. This charge applies to
+ *               allocations and imports whether or not render is enabled; it
+ *               is independent of PPGTT mappings.
+ * @return Pointer to allocated GPUVM on success, ERR_PTR on failure
  *
- * Creates a per-file handle for a buffer, allocating a PPGTT VAM node in
- * the file's virtual address space and registering it in the file's IDR
- * (ID to pointer mapper). Multiple open files can reference the same buffer
- * with different handles and different virtual address mappings.
+ * Creates a per-file handle for a buffer and registers it in the file's IDR.
+ * On render-enabled devices, the handle may also own a PPGTT VAM node and
+ * mapping, as requested by @alloc_va and @bind. Without render, the handle
+ * retains the buffer without allocating PPGTT state. Multiple open
+ * files can reference the same buffer with separate handles.
  *
  * On successful creation:
- * - Allocates VAM node from the file's PPGTT address space
- * - Creates buffer object container
- * - If @pin is set, programs PPGTT page tables (bind_refcount starts at 1)
- * - Allocates unique handle via IDR as the last step, once bo is fully
- *   initialized, so a concurrent FREE_BO can never see a partially-built bo
+ * - Creates the GPUVM container
+ * - On render-enabled devices, optionally allocates a PPGTT VAM node and binds
+ *   it when requested
+ * - Without render, creates no PPGTT VAM node or mapping; @bind must be false
+ * - Allocates unique handle via IDR as the last step, once gpuvm is fully
+ *   initialized, so a concurrent CLOSE_GPUVM can never see a partially-built gpuvm
  * - Stores handle in *handle parameter
  *
- * The returned bo holds two references: one owned by the handle (dropped by
+ * The returned gpuvm holds two references: one owned by the handle (dropped by
  * iegd_destroy_handle()) and one extra "setup" reference for the caller,
- * covering any post-creation work the caller still needs to do with bo/buffer
+ * covering any post-creation work the caller still needs to do with gpuvm/buffer
  * (e.g. scanout binding, global registration) after the handle is already
  * visible to other threads sharing this fd. The caller must drop the setup
- * reference with iegd_buffer_object_put() once that work is done.
+ * reference with iegd_gpuvm_put() once that work is done.
  *
  * Failure cases:
- * - Memory allocation failure (ENOMEM)
- * - VAM allocation failure (address space exhausted)
- * - IDR allocation failure (ran out of handles)
- * - PPGTT bind failure (when pin=true)
+ * - Memory, IDR, PPGTT VAM, or PPGTT bind allocation failure (-ENOMEM)
+ * - Committed-byte budget exceeded (-EMFILE)
+ * - @bind requested without render (-EOPNOTSUPP)
  *
  * Caller must call iegd_destroy_handle() to release the handle and associated
- * resources when done with the buffer object.
+ * resources when done with the GPUVM.
  *
  * Error codes:
- * - -ENOMEM: Memory, VAM/IDR allocation, or PPGTT bind failed
+ * - -ENOMEM: Memory, IDR, VAM, or PPGTT bind allocation failed
+ * - -EMFILE: Per-context committed-byte budget exceeded
+ * - -EOPNOTSUPP: Binding requested without render
  */
-struct iegd_buffer_object *iegd_create_handle(struct iegd_file_private *iegd_priv, struct iegd_buffer *buffer,
-											  u32 *handle, bool bind, bool count_committed)
+struct iegd_gpuvm *iegd_create_handle(struct iegd_file_private *iegd_priv, struct iegd_buffer_object *bo, u32 *handle,
+									  bool bind, bool alloc_va, bool count_committed)
 {
-	struct iegd_buffer_object *bo = NULL;
+	struct iegd_gpuvm *gpuvm = NULL;
 	int ret = 0;
-	u64 aligned_size = ALIGN(buffer->size, PAGE_SIZE);
+	u64 aligned_size = ALIGN(bo->size, PAGE_SIZE);
 
 	*handle = INVALID_HANDLE;
 
@@ -905,105 +791,123 @@ struct iegd_buffer_object *iegd_create_handle(struct iegd_file_private *iegd_pri
 		 * budget before any allocation.  oal_atomic64_try_cmpxchg retries
 		 * on contention without overshooting the cap.
 		 */
-		s64 old_bytes = oal_atomic64_read(&iegd_priv->bo_committed_bytes);
+		s64 old_bytes = oal_atomic64_read(&iegd_priv->gpuvm_committed_bytes);
 		s64 new_bytes = 0;
 
 		do {
 			new_bytes = old_bytes + (s64)aligned_size;
-			if ((u64)new_bytes > IEGD_MAX_BO_BYTES_PER_CONTEXT) {
-				ERR("iegd: per-context BO memory limit (%llu bytes) reached\n",
-					(unsigned long long)IEGD_MAX_BO_BYTES_PER_CONTEXT);
+			if ((u64)new_bytes > IEGD_MAX_GPUVM_BYTES_PER_CONTEXT) {
+				ERR("iegd: per-context GPUVM memory limit (%llu bytes) reached\n",
+					(unsigned long long)IEGD_MAX_GPUVM_BYTES_PER_CONTEXT);
 				return oal_err_ptr(-EMFILE);
 			}
-		} while (!oal_atomic64_try_cmpxchg(&iegd_priv->bo_committed_bytes, &old_bytes, new_bytes));
+		} while (!oal_atomic64_try_cmpxchg(&iegd_priv->gpuvm_committed_bytes, &old_bytes, new_bytes));
 
 		/* Mirror into the device-wide total for telemetry. */
-		atomic64_add((s64)aligned_size, &iegd_priv->ppgtt.dev->mem_committed_bytes);
+		atomic64_add((s64)aligned_size, &iegd_priv->dev->mem_committed_bytes);
 	}
 
-	bo = oal_zalloc(sizeof(struct iegd_buffer_object));
-	if (!bo) {
+	gpuvm = oal_zalloc(sizeof(struct iegd_gpuvm));
+	if (!gpuvm) {
 		if (count_committed) {
-			oal_atomic64_sub((s64)aligned_size, &iegd_priv->bo_committed_bytes);
-			atomic64_sub((s64)aligned_size, &iegd_priv->ppgtt.dev->mem_committed_bytes);
+			oal_atomic64_sub((s64)aligned_size, &iegd_priv->gpuvm_committed_bytes);
+			atomic64_sub((s64)aligned_size, &iegd_priv->dev->mem_committed_bytes);
 		}
 		return oal_err_ptr(-ENOMEM);
 	}
 
-	// Allocate PPGTT VAM node
-	bo->ppgtt_vam_node = vam_alloc(&iegd_priv->ppgtt.vam, buffer->size, buffer->alignment);
-	if (!bo->ppgtt_vam_node) {
-		ret = -ENOMEM;
-		goto err_vam_alloc;
-	}
-
 	/*
-	 * Finish initializing bo - including a setup reference on top of the
+	 * Finish initializing gpuvm - including a setup reference on top of the
 	 * handle's own - before publishing it via the IDR below, so a
-	 * concurrent FREE_BO can never observe or free a partially-built bo.
-	 * Caller must drop the setup reference with iegd_buffer_object_put()
+	 * concurrent CLOSE_GPUVM can never observe or free a partially-built gpuvm.
+	 * Caller must drop the setup reference with iegd_gpuvm_put()
 	 * once done with any post-creation setup (binding, registration, etc).
 	 */
-	oal_kref_init(&bo->refcount);
-	oal_kref_get(&bo->refcount);
-	oal_mutex_init(&bo->bind_lock);
-	bo->buffer = buffer;
-	bo->ppgtt_vam = &iegd_priv->ppgtt.vam;
-	bo->committed = count_committed;
+	oal_kref_init(&gpuvm->refcount);
+	oal_kref_get(&gpuvm->refcount);
+	gpuvm->bo = bo;
+	gpuvm->owner = iegd_priv;
+	gpuvm->committed = count_committed;
+	gpuvm->gpu_pat_index = -1;
 
-	if (bind) {
-		if (!bind_bo_to_ppgtt(&iegd_priv->ppgtt, bo)) {
-			ret = -ENOMEM;
-			goto err_bind;
-		}
-		bo->pinned = true;
+	ret = IEGD_RENDER_GPUVM_INIT(iegd_priv, gpuvm, bo, bind, alloc_va);
+	if (ret) {
+		goto err_render_init;
 	}
 
-	*handle = iegd_idr_alloc(&iegd_priv->ppgtt.idr, bo);
+	*handle = iegd_idr_alloc(&iegd_priv->gpuvm_idr, gpuvm);
 	if (*handle == INVALID_HANDLE) {
 		ret = -ENOMEM;
 		goto err_idr_alloc;
 	}
 
-	return bo;
+	return gpuvm;
 
 err_idr_alloc:
-	if (bo->pinned) {
-		unbind_bo_from_ppgtt(&iegd_priv->ppgtt, bo);
-		bo->pinned = false;
-	}
-err_bind:
-	vam_free(&iegd_priv->ppgtt.vam, bo->ppgtt_vam_node);
-err_vam_alloc:
-	oal_free(bo);
+	IEGD_RENDER_GPUVM_FINI(gpuvm);
+err_render_init:
+	oal_free(gpuvm);
 	if (count_committed) {
-		oal_atomic64_sub((s64)aligned_size, &iegd_priv->bo_committed_bytes);
-		atomic64_sub((s64)aligned_size, &iegd_priv->ppgtt.dev->mem_committed_bytes);
+		oal_atomic64_sub((s64)aligned_size, &iegd_priv->gpuvm_committed_bytes);
+		atomic64_sub((s64)aligned_size, &iegd_priv->dev->mem_committed_bytes);
 	}
 	return oal_err_ptr(ret);
 }
 
 /**
- * @brief Free a previously allocated buffer object handle
+ * @brief Free a previously allocated GPUVM handle
  * @param iegd_priv Per-file private data containing the IDR table
  * @param handle Handle value returned by iegd_create_handle
  * @return 0 on success, -EINVAL if the handle is invalid
  *
  * Removes the handle from the file's IDR and drops its reference to the
- * buffer object.  If the BO was pinned (IEGD_ALLOC_BIND), unbinds it from
+ * GPUVM.  If the GPUVM was pinned (IEGD_ALLOC_BIND), unbinds it from
  * the PPGTT before releasing.  Final cleanup is performed via kref when
  * the last reference is released.
  */
 int iegd_destroy_handle(struct iegd_file_private *iegd_priv, u32 handle)
 {
-	struct iegd_buffer_object *bo = iegd_idr_free(&iegd_priv->ppgtt.idr, handle);
-	if (!bo) {
+	struct iegd_gpuvm *gpuvm = iegd_idr_free(&iegd_priv->gpuvm_idr, handle);
+	if (!gpuvm) {
 		return -EINVAL;
 	}
-	if (bo->pinned) {
-		unbind_bo_from_ppgtt(&iegd_priv->ppgtt, bo);
-		bo->pinned = false;
-	}
-	iegd_buffer_object_put(bo);
+	IEGD_RENDER_GPUVM_UNPIN(iegd_priv, gpuvm);
+	iegd_gpuvm_put(gpuvm);
 	return 0;
+}
+
+/**
+ * @brief (Re)bind or unbind an already-allocated GPUVM at a new PPGTT GPU VA
+ * @param iegd_priv Per-file private data owning the PPGTT and IDR
+ * @param handle    GPUVM handle from IEGD_IOCTL_ALLOC_GPUVM
+ * @param gpu_addr  Target PPGTT VA to bind at (via vam_alloc_at); ignored when
+ *                  @unbind is true
+ * @param unbind    When true, unbind and delete the VAM node but keep the GPUVM
+ *                  (and its pages) allocated so it can be bound again later
+ * @return 0 on success, negative errno on failure; -EBUSY if a GuC job still
+ *         holds this GPUVM bound
+ *
+ * Any existing binding is torn down first (drop the pinned PPGTT mapping and
+ * free the old VAM node) without freeing the GPUVM's pages.  When @unbind is
+ * false, a fresh VAM node is allocated at @gpu_addr and the GPUVM is bound there.
+ * This lets a cached GPUVM be reused at a new GPU virtual address without a
+ * CLOSE_GPUVM / ALLOC_GPUVM round-trip.
+ *
+ * gpuvm->bind_refcount is also bumped by in-flight GuC jobs via
+ * bind_gpuvms_to_ppgtt()/cleanup_job(), independently of gpuvm->pinned. The whole
+ * check-then-act sequence runs under gpuvm->bind_lock (calling the low-level
+ * bind_buffer_to_ppgtt()/unbind_buffer_from_ppgtt() directly rather than the
+ * refcounted bind_gpuvm_to_ppgtt()/unbind_gpuvm_from_ppgtt(), which would self-
+ * deadlock on this same mutex) so a concurrent job bind can't race with the
+ * busy check. If any holder other than our own pin is present, the ioctl is
+ * rejected instead of freeing gpuvm->ppgtt_vam_node out from under that job.
+ */
+
+/* __weak fallback for iegd_gpuvm_rebind(): used when
+ * IEGD_ENABLE_OPENGL_FEATURES=0, mirroring the display_dp_get_ops()/
+ * display_hdmi_get_ops() and iegd_sysfs_init()/fini() pattern. The strong
+ * definition lives in buffer_bind.c. */
+int __weak iegd_gpuvm_rebind(struct iegd_file_private *iegd_priv, u32 handle, u64 gpu_addr, u32 pat_index, bool unbind)
+{
+	return -EOPNOTSUPP;
 }

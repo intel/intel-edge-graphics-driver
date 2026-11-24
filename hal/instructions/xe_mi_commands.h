@@ -37,12 +37,12 @@
 #define MI_SDI_GGTT REG_BIT(22)
 #define MI_SDI_LEN_DW GENMASK(9, 0)
 #define MI_SDI_NUM_DW(x) REG_FIELD_PREP(MI_SDI_LEN_DW, (x) + 3 - 2)
-#define MI_SDI_NUM_QW(x) (REG_FIELD_PREP(MI_SDI_LEN_DW, 2 * (x) + 3 - 2) | REG_BIT(21))
+#define MI_SDI_NUM_QW(x) (REG_FIELD_PREP(MI_SDI_LEN_DW, (2 * (x)) + 3 - 2) | REG_BIT(21))
 
 #define MI_LOAD_REGISTER_IMM __MI_INSTR(0x22)
 #define MI_LRI_LRM_CS_MMIO REG_BIT(19)
 #define MI_LRI_MMIO_REMAP_EN REG_BIT(17)
-#define MI_LRI_NUM_REGS(x) XE_INSTR_NUM_DW(2 * (x) + 1)
+#define MI_LRI_NUM_REGS(x) XE_INSTR_NUM_DW((2 * (x)) + 1)
 #define MI_LRI_FORCE_POSTED REG_BIT(12)
 #define MI_LRI_LEN(x) (((x) & 0xff) + 1)
 

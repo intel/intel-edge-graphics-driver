@@ -300,38 +300,38 @@ static struct
 	enum load_engine engine;
 } load_ctx;
 
-struct load_bo
+struct load_gpuvm
 {
 	uint32_t handle;
 	uint32_t size;
 	uint64_t gpu_addr;
 };
 
-static int load_new_bo(int fd, uint32_t size, uint32_t flags, struct load_bo *bo)
+static int load_new_gpuvm(int fd, uint32_t size, uint32_t flags, struct load_gpuvm *gpuvm)
 {
-	struct iegd_alloc_bo alloc = {.size = size, .vma_alignment = 4096, .flags = flags};
+	struct iegd_alloc_gpuvm alloc = {.size = size, .vma_alignment = 4096, .flags = flags};
 
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc) < 0) {
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc) < 0) {
 		return -1;
 	}
 
-	bo->handle = alloc.handle;
-	bo->gpu_addr = alloc.gpu_addr;
-	bo->size = size;
+	gpuvm->handle = alloc.handle;
+	gpuvm->gpu_addr = alloc.gpu_addr;
+	gpuvm->size = size;
 	return 0;
 }
 
-static void load_free_bo(int fd, struct load_bo *bo)
+static void load_free_gpuvm(int fd, struct load_gpuvm *gpuvm)
 {
-	struct iegd_bo_handle destroy = {.handle = bo->handle};
+	struct iegd_close_gpuvm destroy = {.handle = gpuvm->handle};
 
-	ioctl(fd, IEGD_IOCTL_FREE_BO, &destroy);
+	ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &destroy);
 }
 
 /*
  * load_emit_blit - Write an XY_FAST_COPY_BLT batch into the batch buffer.
  */
-static int load_emit_blit(int fd, struct load_bo *bb, struct load_bo *src, struct load_bo *dst)
+static int load_emit_blit(int fd, struct load_gpuvm *bb, struct load_gpuvm *src, struct load_gpuvm *dst)
 {
 	uint32_t *ptr = mmap(NULL, bb->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)bb->handle);
 	uint32_t *p = NULL;
@@ -362,7 +362,7 @@ static int load_emit_blit(int fd, struct load_bo *bb, struct load_bo *src, struc
 /*
  * load_emit_render - Build a 3D render copy batch (linear surfaces) into bb.
  */
-static int load_emit_render(int fd, struct load_bo *bb, struct load_bo *src, struct load_bo *dst)
+static int load_emit_render(int fd, struct load_gpuvm *bb, struct load_gpuvm *src, struct load_gpuvm *dst)
 {
 	struct render_surface src_surf = {.width = LOAD_WIDTH,
 									  .height = LOAD_HEIGHT,
@@ -397,7 +397,7 @@ static void *gpu_load_thread(void *arg)
 {
 	int fd = load_ctx.fd;
 	enum load_engine engine = load_ctx.engine;
-	struct load_bo src, dst, bb;
+	struct load_gpuvm src, dst, bb;
 	bool have_src = false, have_dst = false, have_bb = false;
 	uint32_t handles[3];
 	uint32_t eq_id = 0;
@@ -422,15 +422,15 @@ static void *gpu_load_thread(void *arg)
 	 * path below frees exactly what was created if a later step fails and
 	 * always destroys the exec queue.
 	 */
-	if (load_new_bo(fd, LOAD_SIZE, surf_flags, &src) < 0) {
+	if (load_new_gpuvm(fd, LOAD_SIZE, surf_flags, &src) < 0) {
 		goto out;
 	}
 	have_src = true;
-	if (load_new_bo(fd, LOAD_SIZE, surf_flags, &dst) < 0) {
+	if (load_new_gpuvm(fd, LOAD_SIZE, surf_flags, &dst) < 0) {
 		goto out;
 	}
 	have_dst = true;
-	if (load_new_bo(fd, bb_size, 0, &bb) < 0) {
+	if (load_new_gpuvm(fd, bb_size, 0, &bb) < 0) {
 		goto out;
 	}
 	have_bb = true;
@@ -449,8 +449,8 @@ static void *gpu_load_thread(void *arg)
 			.batch_handles = (uintptr_t)&bb.handle,
 			.num_batchbuffers = 1,
 			.exec_queue_id = eq_id,
-			.bo_handles = (uintptr_t)handles,
-			.bo_handle_count = 3,
+			.gpuvm_handles = (uintptr_t)handles,
+			.gpuvm_handle_count = 3,
 		};
 		struct iegd_wait_seqno wait = {0};
 
@@ -468,13 +468,13 @@ static void *gpu_load_thread(void *arg)
 
 out:
 	if (have_src) {
-		load_free_bo(fd, &src);
+		load_free_gpuvm(fd, &src);
 	}
 	if (have_dst) {
-		load_free_bo(fd, &dst);
+		load_free_gpuvm(fd, &dst);
 	}
 	if (have_bb) {
-		load_free_bo(fd, &bb);
+		load_free_gpuvm(fd, &bb);
 	}
 
 	destroy.exec_queue_id = eq_id;
@@ -998,7 +998,7 @@ static void test_guc_firmware(void)
  * Test 12: GPU Memory (device-wide committed vs. total)
  *
  * mem_total_bytes is the GGTT-addressable size; mem_used_bytes is the sum of
- * committed BO memory across all contexts.  The load generator allocates its
+ * committed GPUVM memory across all contexts.  The load generator allocates its
  * source/destination/batch buffers, so committed memory should rise while a
  * workload is active and fall back once it stops.
  */
@@ -1020,7 +1020,7 @@ static void test_gpu_memory(void)
 		return;
 	}
 
-	/* Load sample: the generator's BOs add to device-wide committed memory. */
+	/* Load sample: the generator's GPUVMs add to device-wide committed memory. */
 	memset(&load, 0, sizeof(load));
 	if (gpu_load_start(device_fd, LOAD_ENGINE_BLITTER) == 0) {
 		sleep_ms(300); /* let the load thread finish its allocations */

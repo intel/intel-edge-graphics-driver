@@ -123,6 +123,16 @@ struct iegd_hw_fence
 	 * 0/-ETIME.
 	 */
 	int error;
+	/**
+	 * @user_seqno_va: optional kernel VA of a u32 slot in the per-queue
+	 * seqno page.  When non-NULL, fence_signal_locked() writes fence->seqno
+	 * here (under irq->lock) so userspace can poll the page without a
+	 * syscall (zero-syscall busy check equivalent to Xe user fence).
+	 *
+	 * Set by guc_submit before arming the fence; NULL for wait-only fences
+	 * created by iegd_hw_fence_init_for_wait().
+	 */
+	u32 *user_seqno_va;
 	/** @name: copy of parent context name for debugging */
 	char name[IEGD_MAX_FENCE_NAME_LEN];
 };

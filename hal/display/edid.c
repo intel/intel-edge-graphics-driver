@@ -12,8 +12,9 @@
 #include "hal.h"
 #include "display/edid.h"
 #include "display/ops.h"
-#include "regs/xe_gmbus_regs.h"
-#include "regs/xe_aux_regs.h"
+#include "display/gmbus_map.h"
+#include "regs/cmn_gmbus_regs.h"
+#include "regs/cmn_aux_regs.h"
 
 /* Slave address for EDID reads */
 #define IEGD_EDID_SLAVE_ADDR (0x50)
@@ -30,14 +31,14 @@ enum edid_byte_offset
 	OFF_PRODUCT_CODE = 10U,
 	OFF_SERIAL_NUM = 12U,
 	OFF_MFG_WEEK = 16U,
-	OFF_MFG_YEAR,
-	OFF_VERSION,
-	OFF_REVISION,
-	OFF_VID_INPUT,
-	OFF_H_SCREEN,
-	OFF_V_SCREEN,
-	OFF_GAMMA,
-	OFF_FEATURES,
+	OFF_MFG_YEAR = 17U,
+	OFF_VERSION = 18U,
+	OFF_REVISION = 19U,
+	OFF_VID_INPUT = 20U,
+	OFF_H_SCREEN = 21U,
+	OFF_V_SCREEN = 22U,
+	OFF_GAMMA = 23U,
+	OFF_FEATURES = 24U,
 	OFF_STD_TIMING = 38U,  /* 8 × 2-byte entries	*/
 	OFF_DESCRIPTORS = 54U, /* 4 × 18-byte blocks	*/
 	OFF_EXT_COUNT = 126U,
@@ -688,6 +689,8 @@ static void iegd_gmbus_reset_bus(struct iegd_device *dev)
  */
 static int iegd_gmbus_init(struct iegd_device *dev, u8 port)
 {
+	const struct iegd_gmbus_map_ops *gmbus_ops = NULL;
+	const u32 *pin_map = NULL;
 	u32 gmbus0 = 0;
 
 	if (!dev) {
@@ -695,47 +698,18 @@ static int iegd_gmbus_init(struct iegd_device *dev, u8 port)
 		return -EINVAL;
 	}
 
-	/* Configure DDC pin mappings */
-	if (IEGD_PLATFORM_PTL == dev->platform) {
-		switch (port) {
-		case 0:
-			gmbus0 = GMBUS_PIN_DDIA;
-			break;
-		case 1:
-			gmbus0 = GMBUS_PIN_DDIB;
-			break;
-		case 2:
-			gmbus0 = GMBUS_PIN_DDI_3;
-			break;
-		case 3:
-			gmbus0 = GMBUS_PIN_DDI_4;
-			break;
-		default:
-			ERR("iegd: Invalid port number %d\n", port);
-			return -EINVAL;
-		}
-	} else if (IEGD_PLATFORM_WCL == dev->platform) {
-		switch (port) {
-		case 0:
-			gmbus0 = GMBUS_PIN_DDI_1;
-			break;
-		case 1:
-			gmbus0 = GMBUS_PIN_DDI_2;
-			break;
-		case 2:
-			gmbus0 = GMBUS_PIN_DDI_3;
-			break;
-		case 3:
-			gmbus0 = GMBUS_PIN_DDI_4;
-			break;
-		default:
-			ERR("iegd: Invalid port number %d\n", port);
-			return -EINVAL;
-		}
-	} else {
-		ERR("iegd: Invalid platform %d, Currently not supported\n", dev->platform);
+	gmbus_ops = dev->platform_desc->gmbus_map_ops;
+	pin_map = gmbus_ops && gmbus_ops->pin_map ? gmbus_ops->pin_map() : NULL;
+	if (!pin_map) {
+		ERR("iegd: GMBUS not supported on platform %s\n", dev->platform_desc->name);
 		return -EINVAL;
 	}
+	if (port >= MAX_DDI_PORTS || !pin_map[port]) {
+		ERR("iegd: Invalid port number %d on platform %d\n", port, dev->platform);
+		return -EINVAL;
+	}
+	gmbus0 = pin_map[port];
+
 	iegd_gmbus_reset_bus(dev);
 
 	/* Set DDC clock frequency */
@@ -807,6 +781,13 @@ static int iegd_gmbus_i2c_transfer(struct iegd_device *dev, struct iegd_gmbus_i2
 				iegd_gmbus_reset_bus(dev);
 				return res;
 			}
+			/* Wait for the write cycle to finish before programming next transaction */
+			res = hal_wait_for_clear_reg(GMBUS2, GMBUS_ACTIVE, GMBUS_TXN_TIMEOUT);
+			if (res) {
+				ERR("iegd: GMBUS offset-write: bus did not go idle after write cycle programming");
+				iegd_gmbus_reset_bus(dev);
+				return res;
+			}
 
 			/* Write remaining bytes */
 			while (len) {
@@ -836,6 +817,16 @@ static int iegd_gmbus_i2c_transfer(struct iegd_device *dev, struct iegd_gmbus_i2
 			val = ((msgs[i].slave_addr << GMBUS_SLAVE_ADDR_SHIFT) | (msgs[i].len << GMBUS_BYTE_COUNT_SHIFT) |
 				   (GMBUS_CYCLE_NO_INDEX_STOP) | GMBUS_SLAVE_READ | GMBUS_SW_RDY);
 			hal_write_reg(GMBUS1, val);
+
+			/* Wait for the transaction to actually start before polling HW_RDY,
+			 * otherwise HW_RDY can be observed as already set (from command accept)
+			 * and GMBUS3 may return 0 for the first word. */
+			res = hal_wait_for_set_reg(GMBUS2, GMBUS_ACTIVE, GMBUS_TXN_TIMEOUT);
+			if (res) {
+				ERR("iegd: GMBUS read: bus did not enter active state after read cycle programming\n");
+				iegd_gmbus_reset_bus(dev);
+				return res;
+			}
 
 			while (len) {
 				/* Wait for HW Ready or NAK */
@@ -889,8 +880,8 @@ static int iegd_gmbus_i2c_transfer(struct iegd_device *dev, struct iegd_gmbus_i2
  * Performs AUX transfer with automatic retry on DEFER response.
  * Returns 0 on ACK, negative error code on NACK/timeout/error.
  */
-static int aux_i2c_xfer_with_retry(const struct display_proto_ops *proto_ops, u8 port, const u8 *txbuf, int tx_size,
-								   u8 *rxbuf, int rx_size, int *rx_bytes)
+static int aux_i2c_xfer_with_retry(struct iegd_device *dev, const struct display_proto_ops *proto_ops, u8 port,
+								   const u8 *txbuf, int tx_size, u8 *rxbuf, int rx_size, int *rx_bytes)
 {
 	u8 reply_code = 0;
 	int retry = 0;
@@ -903,7 +894,7 @@ static int aux_i2c_xfer_with_retry(const struct display_proto_ops *proto_ops, u8
 	/* Retry loop for DEFER responses */
 	for (retry = 0; retry < DP_AUX_I2C_DEFER_MAX_RETRIES; retry++) {
 		/* Issue the I2C-over-AUX transaction through the protocol ops */
-		res = proto_ops->aux_i2c_xfer(port, txbuf, tx_size, rxbuf, rx_size);
+		res = proto_ops->aux_i2c_xfer(dev, port, txbuf, tx_size, rxbuf, rx_size);
 		if (res < 0) {
 			DBG("iegd: AUX transport error %d, retrying attempt %d\n", res, retry + 1);
 			oal_msleep(AUXBUS_TXN_TIMEOUT);
@@ -945,8 +936,8 @@ static int aux_i2c_xfer_with_retry(const struct display_proto_ops *proto_ops, u8
  *
  * Returns 0 on success, negative error code on failure.
  */
-static int aux_i2c_transfer(const struct display_proto_ops *proto_ops, u8 port, struct iegd_gmbus_i2c_msg *msgs,
-							int num)
+static int aux_i2c_transfer(struct iegd_device *dev, const struct display_proto_ops *proto_ops, u8 port,
+							struct iegd_gmbus_i2c_msg *msgs, int num)
 {
 	u8 txbuf[AUX_MAX_PAYLOAD_BYTES] = {0};
 	u8 rxbuf[AUX_MAX_PAYLOAD_BYTES] = {0};
@@ -990,7 +981,7 @@ static int aux_i2c_transfer(const struct display_proto_ops *proto_ops, u8 port, 
 				}
 				tx_size = DP_AUX_HEADER_SIZE + chunk_size;
 
-				res = aux_i2c_xfer_with_retry(proto_ops, port, txbuf, tx_size, rxbuf, sizeof(rxbuf), &recv_bytes);
+				res = aux_i2c_xfer_with_retry(dev, proto_ops, port, txbuf, tx_size, rxbuf, sizeof(rxbuf), &recv_bytes);
 				if (res < 0) {
 					return res;
 				}
@@ -1000,7 +991,7 @@ static int aux_i2c_transfer(const struct display_proto_ops *proto_ops, u8 port, 
 				txbuf[0] = (u8)(use_mot ? DP_AUX_I2C_READ_MOT : DP_AUX_I2C_READ) << 4;
 				tx_size = DP_AUX_HEADER_SIZE;
 
-				res = aux_i2c_xfer_with_retry(proto_ops, port, txbuf, tx_size, rxbuf, sizeof(rxbuf), &recv_bytes);
+				res = aux_i2c_xfer_with_retry(dev, proto_ops, port, txbuf, tx_size, rxbuf, sizeof(rxbuf), &recv_bytes);
 				if (res < 0) {
 					return res;
 				}
@@ -1154,7 +1145,7 @@ int iegd_get_edid(struct iegd_device *dev, u8 port, const struct display_proto_o
 		msg[1].len = EDID_LENGTH;
 		msg[1].buf = data;
 
-		res = aux_i2c_transfer(proto_ops, port, &msg[0], 2);
+		res = aux_i2c_transfer(dev, proto_ops, port, &msg[0], 2);
 		if (res < 0) {
 			ERR("iegd: AUX I2C transfer failed: %d\n", res);
 			goto out_dp;
@@ -1171,7 +1162,7 @@ int iegd_get_edid(struct iegd_device *dev, u8 port, const struct display_proto_o
 			msg[0].buf = &write_buf;
 			msg[1].buf = &data[EDID_LENGTH];
 
-			res = aux_i2c_transfer(proto_ops, port, &msg[0], 2);
+			res = aux_i2c_transfer(dev, proto_ops, port, &msg[0], 2);
 			if (res < 0) {
 				ERR("iegd: AUX I2C transfer failed for second EDID block %d\n", res);
 				goto out_dp;

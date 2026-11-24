@@ -28,6 +28,7 @@
 #include <linux/wait.h>
 #include <linux/jiffies.h>
 #include <linux/delay.h>
+#include <linux/ctype.h>
 #include <linux/ktime.h>
 #include <linux/sizes.h>
 #include <linux/string.h>
@@ -38,9 +39,11 @@
 #include <linux/workqueue.h>
 #include <linux/iopoll.h>
 #include <linux/idr.h>
+#include <linux/poll.h>
+#include <linux/uaccess.h>
 #include <asm/set_memory.h>
 #include "iegd_types.h"
-#include "xe_gt_regs.h"
+#include "cmn_reg_defs.h"
 #include "debug.h"
 
 /* OAL-owned type aliases used by HAL to avoid direct Linux type exposure. */
@@ -80,6 +83,7 @@ typedef ktime_t oal_ktime_t;
 typedef wait_queue_head_t oal_waitqueue_head_t;
 typedef spinlock_t oal_spinlock_t;
 typedef unsigned long oal_timeout_deadline_t;
+typedef __poll_t oal_poll_t;
 
 #define UNUSED __maybe_unused
 #define UNUSED_VAR(x) (void)(x)
@@ -157,6 +161,9 @@ static inline bool oal_dma_mapping_error(oal_device_t *dev, oal_dma_addr_t addr)
 #define oal_wait_event_interruptible wait_event_interruptible
 #define oal_wait_event_timeout wait_event_timeout
 #define oal_msecs_to_jiffies msecs_to_jiffies
+
+/* Poll operations */
+#define oal_poll_wait poll_wait
 
 /*
  * Firmware operations.

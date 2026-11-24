@@ -5,10 +5,10 @@
 #ifndef HAL_PPGTT_H
 #define HAL_PPGTT_H
 
-#include "idr.h"
+#include "vam.h"
 
 struct iegd_device;
-struct iegd_buffer;
+struct iegd_buffer_object;
 struct iegd_pd_node;
 
 enum pd_layer
@@ -45,7 +45,6 @@ struct page_table_root
  * struct iegd_ppgtt - Per-file page-table state
  * @vam: Virtual address manager for GPU virtual addresses
  * @size: PPGTT aperture size in bytes
- * @idr: Handle table for bound buffer objects
  * @pt_root: Root page-table allocation state
  * @dev: Owning device
  * @dma_dev: DMA device used for mappings
@@ -56,7 +55,6 @@ struct iegd_ppgtt
 {
 	struct vam_root vam;
 	u64 size;
-	struct iegd_idr_root idr;
 	struct page_table_root pt_root;
 	struct iegd_device *dev;
 	oal_device_t *dma_dev;
@@ -68,8 +66,9 @@ struct iegd_ppgtt
 
 bool ppgtt_init(struct iegd_device *dev, struct iegd_ppgtt *ppgtt);
 void ppgtt_fini(struct iegd_ppgtt *ppgtt);
-bool ppgtt_bind(struct iegd_ppgtt *ppgtt, struct iegd_buffer *buffer, struct vam_node *ppgtt_vam_node);
-void ppgtt_unbind(struct iegd_ppgtt *ppgtt, struct iegd_buffer *buffer, struct vam_node *ppgtt_vam_node);
+bool ppgtt_bind(struct iegd_ppgtt *ppgtt, struct iegd_buffer_object *bo, struct vam_node *ppgtt_vam_node,
+				int pat_index_override);
+void ppgtt_unbind(struct iegd_ppgtt *ppgtt, struct iegd_buffer_object *bo, struct vam_node *ppgtt_vam_node);
 u64 ppgtt_get_descriptor(struct iegd_ppgtt *ppgtt);
 bool ppgtt_need_tlb_invalidation(struct iegd_ppgtt *ppgtt);
 

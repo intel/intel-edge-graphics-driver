@@ -254,7 +254,7 @@ struct fps_digits
  * scaled by FPS_CPU_SCALE.  Dark pixels (R, G, B all below 32) in the sprite
  * sheet are skipped (luminance-based transparency for JPEG assets).
  *
- * @param map       Target buffer (mmap'd framebuffer or shared BO).
+ * @param map       Target buffer (mmap'd framebuffer or shared GPUVM).
  * @param stride    Target buffer stride in bytes.
  * @param buf_w     Target buffer width in pixels.
  * @param buf_h     Target buffer height in pixels.

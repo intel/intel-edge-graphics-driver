@@ -12,6 +12,7 @@
 #include "guc.h"
 #include "ggtt.h"
 #include "idr.h"
+#include "platform.h"
 
 /* Driver definitions */
 #define DRIVER_NAME "iegd"
@@ -40,9 +41,10 @@
 #define MAX_HEIGHT 4320
 
 struct hal_ggtt_node;
-struct iegd_buffer;
+struct iegd_buffer_object;
 struct iegd_hw_engine;
 struct iegd_file_private;
+struct iegd_pending_event;
 
 /**
  * struct iegd_wopcm - WOPCM layout, computed once at boot
@@ -62,7 +64,7 @@ struct iegd_wopcm
 
 /**
  * struct iegd_guc_fw - GuC firmware state
- * @bo: GGTT-mapped buffer holding the full firmware image
+ * @buf: GGTT-mapped buffer holding the full firmware image
  * @ucode_size: size of the uCode section in bytes (from CSS header)
  * @rsa_size: size of the RSA key in bytes (from CSS header)
  * @total_size: total firmware file size in bytes
@@ -74,7 +76,7 @@ struct iegd_wopcm
  */
 struct iegd_guc_fw
 {
-	struct iegd_buffer *bo;
+	struct iegd_buffer_object *buf;
 	u32 ucode_size;
 	u32 rsa_size;
 	u32 total_size;
@@ -88,18 +90,18 @@ struct iegd_guc_fw
 /**
  * struct iegd_guc - per-device GuC state
  * @fw: GuC firmware buffer and metadata
- * @ads_bo: GGTT-mapped buffer for ADS (Additional Data Struct)
- * @ads_ggtt_addr: GGTT address of the ADS BO start
- * @slpc_bo: GGTT-mapped buffer for SLPC shared data
+ * @ads_buf: GGTT-mapped buffer for ADS (Additional Data Struct)
+ * @ads_ggtt_addr: GGTT address of the ADS buffer start
+ * @slpc_buf: GGTT-mapped buffer for SLPC shared data
  * @slpc_ggtt_addr: GGTT address of the SLPC shared data
  * @params: SOFT_SCRATCH CTL parameter array (GUC_CTL_MAX_DWORDS)
  */
 struct iegd_guc
 {
 	struct iegd_guc_fw fw;
-	struct iegd_buffer *ads_bo;
+	struct iegd_buffer_object *ads_buf;
 	u32 ads_ggtt_addr;
-	struct iegd_buffer *slpc_bo;
+	struct iegd_buffer_object *slpc_buf;
 	u32 slpc_ggtt_addr;
 	u32 params[GUC_CTL_MAX_DWORDS];
 	/** @power_profile: cached SLPC power profile (0=base, 1=power_saving) */
@@ -181,7 +183,7 @@ struct g2h_fence
 
 /**
  * struct iegd_ct - GuC Command Transport state
- * @bo:                 backing buffer (single GGTT allocation)
+ * @buf:                 backing buffer (single GGTT allocation)
  * @ggtt_addr:          GGTT base address of the buffer
  * @h2g:                Host-to-GuC channel
  * @g2h:                GuC-to-Host channel
@@ -204,7 +206,7 @@ struct g2h_fence
  */
 struct iegd_ct
 {
-	struct iegd_buffer *bo;
+	struct iegd_buffer_object *buf;
 	u32 ggtt_addr;
 	struct iegd_ctb h2g;
 	struct iegd_ctb g2h;
@@ -214,6 +216,13 @@ struct iegd_ct
 	struct oal_idr fence_lookup;
 	bool enabled;
 	atomic_t sched_done_ctx_id;
+	/*
+	 * Serialises the single-slot SCHED_CONTEXT_MODE_DONE claim
+	 * (arm + DISABLE + wait) so concurrent exec-queue teardowns (e.g. the
+	 * render and blitter queues of a context destroyed together, now torn
+	 * down on independent workqueue workers) cannot race on sched_done_ctx_id.
+	 */
+	oal_mutex_t sched_done_lock;
 	oal_waitqueue_head_t g2h_wq;
 	oal_work_t g2h_worker;
 };
@@ -226,6 +235,7 @@ struct iegd_ct
  * @refresh_rate: Refresh rate in Hz
  * @pipe: Active pipe index
  * @fbinfo: Cached scanout framebuffer geometry
+ * @connector_type: Display output protocol
  */
 struct iegd_display_config
 {
@@ -235,17 +245,15 @@ struct iegd_display_config
 	u32 refresh_rate;
 	u32 pipe;
 	struct display_scanout_conf fbinfo;
+	enum iegd_display_proto connector_type;
 };
 
-/**
- * enum iegd_platform - Supported Intel display platform identifiers
- * @IEGD_PLATFORM_PTL: Panther Lake (port A = C10; ports B, TC1, TC2 = C20)
- * @IEGD_PLATFORM_WCL: Wildcat Lake (ports A, B = C10; ports TC1, TC2 = C20)
- */
-enum iegd_platform
+struct iegd_tgl_dpll_state
 {
-	IEGD_PLATFORM_PTL,
-	IEGD_PLATFORM_WCL,
+	u32 cfgcr0;
+	u32 cfgcr1;
+	u8 port_mask;
+	bool driver_owned;
 };
 
 /**
@@ -262,8 +270,8 @@ struct iegd_flip_state
 {
 	oal_spinlock_t lock;			/* ISR-safe; protects pending, scanout_fb, prev_fb, completed_seq */
 	bool pending;					/* a flip is queued (PLANE_SURF programmed, not yet latched) */
-	struct iegd_buffer *scanout_fb; /* latest programmed scanout buffer; latches at next vblank or is being scanned */
-	struct iegd_buffer *prev_fb;	/* buffer displaced by the latest flip; freed after next vblank latch */
+	struct iegd_buffer_object *scanout_fb; /* latest programmed scanout buffer; latches at next vblank or is being scanned */
+	struct iegd_buffer_object *prev_fb;	/* buffer displaced by the latest flip; freed after next vblank latch */
 	u64 completed_seq;				/* incremented each time a flip completes */
 	oal_waitqueue_head_t wq;		/* waiters for flip completion */
 	oal_work_t put_work;			/* process-context worker that releases prev_fb */
@@ -299,6 +307,7 @@ enum iegd_wedged_mode
  * @minor: Allocated minor number
  * @bar: Enabled BAR flags
  * @platform: Detected platform identifier
+ * @platform_desc: Pointer to the platform descriptor for the detected platform
  * @ggtt: Global graphics translation table state
  * @port_configs: Per-port display state
  * @hw_engines: Cached hardware engine objects
@@ -326,14 +335,18 @@ struct iegd_device
 	s32 minor;
 	bool bar[MAX_BARS];
 	enum iegd_platform platform;
+	const struct iegd_platform_desc *platform_desc;
+	bool render_enabled; /**< Render stack is enabled for this platform and build. */
 	/*
-	 * Flat-CCS availability.  Assumed true for Xe2 platforms at probe time
-	 * and downgraded to false in flat_ccs_probe() if BIOS did not carve
-	 * out the metadata region (XE2_FLAT_CCS_BASE_RANGE_LOWER bit 0 clear).
-	 * Compressed-BO allocation should reject when this is false.
+	 * Flat-CCS availability.  False at probe time.  The platform's
+	 * flat_ccs_probe() sets it to true on Xe2 platforms if BIOS carved out
+	 * the metadata region (XE2_FLAT_CCS_BASE_RANGE_LOWER enable bit set); it
+	 * stays false on devices without render (display-only builds, Tiger Lake).
+	 * Compressed-GPUVM allocation should reject when this is false.
 	 */
 	bool has_flat_ccs;
 	struct iegd_ggtt ggtt;
+	struct iegd_tgl_dpll_state tgl_dpll[2];
 	struct iegd_display_config port_configs[MAX_DDI_PORTS];
 	/* Cached HW engine instances, one per engine class */
 	struct iegd_hw_engine *hw_engines[IEGD_ENGINE_CLASS_MAX];
@@ -346,6 +359,11 @@ struct iegd_device
 
 	/* GT reset worker — queued by hangcheck, runs in process context */
 	oal_work_t gt_reset_worker;
+	/* Serializes exec-queue destroy-work scheduling against device removal. */
+	oal_mutex_t exec_queue_destroy_lock;
+	bool exec_queue_destroy_stopping;
+	oal_atomic_t exec_queue_destroy_count;
+	oal_waitqueue_head_t exec_queue_destroy_wq;
 
 	/*
 	 * Wedge recovery worker — queued by iegd_device_declare_wedged().
@@ -387,7 +405,7 @@ struct iegd_device
 	/* Count of GT resets performed since driver load (telemetry). */
 	oal_atomic_t gt_reset_count;
 
-	/* Device-wide committed BO memory in bytes, summed across contexts (telemetry). */
+	/* Device-wide committed GPUVM memory in bytes, summed across contexts (telemetry). */
 	atomic64_t mem_committed_bytes;
 
 	/*
@@ -438,6 +456,32 @@ struct iegd_device
 		struct iegd_flip_state flip[MAX_NUM_PIPES];
 	} irq;
 
+	/*
+	 * Asynchronous page-flip offload.  When IEGD_IOCTL_PAGE_FLIP is called
+	 * with IEGD_PAGE_FLIP_ASYNC, display_get_display_info() + display_page_flip()
+	 * and the vblank completion wait run in @async_flip[pipe].work so the ioctl
+	 * returns immediately; a completion event is then delivered to @file.
+	 * One in-flight slot per pipe lets different displays flip concurrently —
+	 * their vblank waits run in parallel work items and only the brief register
+	 * arm serializes on display_lock.  A second caller targeting a pipe whose
+	 * slot is still busy receives -EBUSY until that flip completes.  Slot state
+	 * and stopping are protected by display_lock.
+	 */
+	struct iegd_async_flip
+	{
+		oal_work_t work;
+		struct iegd_device *dev;
+		struct iegd_buffer_object *buffer;		 /* flip target; ref held until latched */
+		struct iegd_file_private *file;			 /* event recipient; ref held */
+		struct iegd_display_config *target_port; /* display resolved by the ioctl */
+		/* Completion event, allocated up front by display_page_flip_async() so
+		 * the worker can never fail to deliver it under memory pressure. */
+		struct iegd_pending_event *ev;
+		u64 user_data;
+		bool pending;  /* protected by display_lock */
+		bool stopping; /* protected by display_lock */
+	} async_flip[MAX_NUM_PIPES];
+
 	/* serializes page-flip and display-image ioctls */
 	oal_mutex_t display_lock;
 	/* first-opener owner for scanout alloc/page-flip permission */
@@ -449,6 +493,18 @@ struct iegd_device
 };
 
 /* Module parameters */
+#define IEGD_MAX_DISPLAY_PARAMS 4
+
+struct iegd_display_param
+{
+	u32 port;
+	u32 pipe;
+	u32 width;
+	u32 height;
+	u32 refresh;
+	uint proto;
+};
+
 extern u32 iegd_width;
 extern u32 iegd_height;
 extern u32 iegd_port;
@@ -456,12 +512,26 @@ extern u32 iegd_pipe;
 extern uint iegd_proto;
 extern uint iegd_fb_tiling;
 extern u32 iegd_refresh;
+extern char *iegd_display0;
+extern char *iegd_display1;
+extern char *iegd_display2;
+extern char *iegd_display3;
+
+int iegd_parse_display_param(const char *spec, struct iegd_display_param *param);
 
 /* Function prototypes */
 
 s32 iegd_open(oal_inode_t *inode, oal_file_t *file);
 s32 iegd_release(oal_inode_t *inode, oal_file_t *file);
+/* IEGD_PAGE_FLIP_ASYNC completion events (strong definitions in
+ * iegd_page_flip_async.c, __weak fallbacks in iegd.c/iegd_ioctl.c when
+ * IEGD_ENABLE_OPENGL_FEATURES=0). */
 ssize_t iegd_read(oal_file_t *file, char __user *buf, size_t count, oal_loff_t *ppos);
+oal_poll_t iegd_poll(oal_file_t *file, struct poll_table_struct *wait);
+void iegd_async_flip_work_fn(oal_work_t *work);
+void iegd_async_flip_shutdown(struct iegd_device *dev);
+int display_page_flip_async(struct iegd_device *dev, struct iegd_file_private *iegd_priv,
+							struct iegd_display_config *target_port, struct iegd_buffer_object *buffer, u64 user_data);
 s32 iegd_mmap(oal_file_t *filp, oal_vm_area_t *vma);
 long iegd_ioctl(oal_file_t *file, u32 cmd, unsigned long arg);
 

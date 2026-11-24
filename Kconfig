@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright (c) 2026 Intel Corporation
+
+mainmenu "Intel Embedded / Edge Graphics Driver (IEGD) Configuration"
+
+menu "Platform Support"
+
+# PTL is not selectable: it is promptless and always y.
+# IEGD_PLATFORM_PCI_IDS (hal/platform/platform.h) expands to the PTL/WCL IDs,
+# plus the TGL IDs when IEGD_ENABLE_TGL is set.
+config IEGD_ENABLE_PTL
+	bool
+	default y
+	help
+	  Enable support for Intel Panther Lake and Wildcat Lake platforms.
+	  This symbol is not user-selectable; support for these platforms is
+	  always built in.
+
+config IEGD_ENABLE_TGL
+	bool "Intel Tiger Lake (TGL) platform code"
+	default y
+	help
+	  Build Tiger Lake support: the platform descriptor, the Tiger Lake
+	  PCI IDs in IEGD_PLATFORM_PCI_IDS (hal/platform/platform.h), and the
+	  Tiger Lake backends (device initialization, GGTT, interrupts,
+	  display output/PHY/power, and the GMBUS pin mapping).
+
+	  Tiger Lake is display-only: GPU rendering, the GuC and the GT
+	  sysfs controls are not available on it, even when GPU rendering
+	  is enabled.  Without this option the driver does not bind to
+	  Tiger Lake hardware.
+
+endmenu
+
+menu "Display Support"
+
+# At least one display protocol must be built in.  HDMI is the fallback, the
+# same way PTL is for the platforms above.
+config IEGD_ENABLE_HDMI
+	bool "HDMI display output" if IEGD_ENABLE_DP
+	# iegd-prune: hal/display/hdmi.c hal/display/hdmi.h
+	default y
+	help
+	  Enable HDMI display output protocol and bring-up.
+	  At least one display protocol is required, so this is always
+	  enabled when DisplayPort is disabled.
+
+config IEGD_ENABLE_DP
+	bool "DisplayPort / DP Alt-Mode display output"
+	# iegd-prune: hal/display/dp.c hal/display/dp.h
+	default y
+	help
+	  Enable native DisplayPort and DP Alt-Mode display output protocol,
+	  including AUX channel and link training support.
+
+config IEGD_ENABLE_EDID
+	bool "EDID parsing and monitor configuration"
+	# iegd-prune: hal/display/edid.c hal/display/info.c
+	default y
+	depends on IEGD_ENABLE_HDMI || IEGD_ENABLE_DP
+	help
+	  Enable hardware EDID reading via GMBUS/I2C and CEA-861 extension
+	  block parsing from connected displays.
+
+endmenu
+
+menu "Rendering & 3D Acceleration"
+
+config IEGD_ENABLE_RENDER
+	bool "GPU rendering and command submission"
+	# iegd-prune: hal/exec_queue.c hal/guc.c hal/guc_ct.c hal/guc_pc.c hal/guc_submit.c hal/gt_irq.c hal/hangcheck.c hal/hw_engine.c hal/hw_fence.c hal/lrc.c hal/mocs.c hal/ppgtt.c hal/render.c hal/render_buffer.c hal/render_buffer.h hal/ring_ops.c hal/telemetry.c hal/wopcm.c hal/pmu/pmu_engines.c ial/iegd_ioctl_render.c
+	default y
+	help
+	  Enable GPU command submission, GuC firmware, engine scheduling,
+	  telemetry, PMU, and GT controls.
+	  When disabled, produces a lightweight display-only driver.
+
+config IEGD_ENABLE_OPENGL_FEATURES
+	bool "OpenGL and asynchronous page flip features"
+	# iegd-prune: hal/buffer_bind.c hal/exec_queue_seqno.c hal/guc_fence_wait.c
+	default y
+	depends on IEGD_ENABLE_RENDER
+	help
+	  Enable features required for OpenGL user-space integration:
+	  asynchronous page flip events, GuC fence wait, and buffer binding.
+
+endmenu
+
+menu "Driver Infrastructure"
+
+config IEGD_ENABLE_SYSFS
+	bool "Sysfs runtime controls"
+	# iegd-prune: ial/iegd_sysfs.c
+	default y
+	depends on IEGD_ENABLE_RENDER
+	help
+	  Enable runtime sysfs tuning and diagnostic nodes under /sys/class/drm.
+	  The sysfs nodes expose GT/GuC state, so they are only available when
+	  rendering is enabled; display-only builds drop them entirely.
+
+endmenu

@@ -397,9 +397,9 @@ static int parse_file(const char *path, struct prim_list *pl)
 	return 0;
 }
 
-/* ── BO helpers ───────────────────────────────────────────────────── */
+/* ── GPUVM helpers ───────────────────────────────────────────────────── */
 
-struct bo
+struct gpuvm
 {
 	uint32_t handle;
 	uint32_t size;
@@ -407,21 +407,21 @@ struct bo
 };
 
 /**
- * @brief Allocate a GPU buffer object via the IEGD driver
+ * @brief Allocate a GPUVM via the IEGD driver
  *
  * @param fd   File descriptor for the IEGD device
  * @param size Buffer size in bytes
  * @param flags IEGD_ALLOC_* flags (e.g. IEGD_ALLOC_BIND for long-lived buffers)
- * @return Allocated BO, or NULL on failure
+ * @return Allocated GPUVM, or NULL on failure
  */
-static struct bo *alloc_bo(int fd, uint32_t size, uint32_t flags)
+static struct gpuvm *alloc_gpuvm(int fd, uint32_t size, uint32_t flags)
 {
-	struct iegd_alloc_bo a = {.size = size, .vma_alignment = 4096, .flags = flags};
-	struct bo *b = calloc(1, sizeof(*b));
+	struct iegd_alloc_gpuvm a = {.size = size, .vma_alignment = 4096, .flags = flags};
+	struct gpuvm *b = calloc(1, sizeof(*b));
 
 	if (!b)
 		return NULL;
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &a) < 0) {
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &a) < 0) {
 		free(b);
 		return NULL;
 	}
@@ -432,27 +432,27 @@ static struct bo *alloc_bo(int fd, uint32_t size, uint32_t flags)
 }
 
 /**
- * @brief Free a GPU buffer object
+ * @brief Free a GPUVM
  *
  * @param fd File descriptor for the IEGD device
- * @param b  Buffer object to free
+ * @param b  GPUVM to free
  */
-static void free_bo(int fd, struct bo *b)
+static void free_gpuvm(int fd, struct gpuvm *b)
 {
-	struct iegd_bo_handle h = {.handle = b->handle};
+	struct iegd_close_gpuvm h = {.handle = b->handle};
 
-	ioctl(fd, IEGD_IOCTL_FREE_BO, &h);
+	ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &h);
 	free(b);
 }
 
 /**
- * @brief Map a GPU buffer object into userspace
+ * @brief Map a GPUVM into userspace
  *
  * @param fd File descriptor for the IEGD device
- * @param b  Buffer object to map
+ * @param b  GPUVM to map
  * @return CPU pointer to the mapped region, or NULL on failure
  */
-static void *map_bo(int fd, struct bo *b)
+static void *map_gpuvm(int fd, struct gpuvm *b)
 {
 	void *p = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)b->handle);
 	return (p == MAP_FAILED) ? NULL : p;
@@ -528,13 +528,13 @@ static int discover_prim_files(const char *dir_path, char *paths[MAX_PRIM_FILES]
  * @brief Submit a batch buffer for GPU execution
  *
  * @param fd        File descriptor for the IEGD device
- * @param bb        Batch buffer BO
- * @param fb_handle Framebuffer BO handle (declared as a dependency)
+ * @param bb        Batch buffer GPUVM
+ * @param fb_handle Framebuffer GPUVM handle (declared as a dependency)
  * @param eq_id     Execution queue ID
  * @param seqno_out Receives the submission sequence number
  * @return 0 on success, -1 on failure
  */
-static int submit_batch(int fd, struct bo *bb, uint32_t fb_handle, uint32_t eq_id, uint32_t *seqno_out)
+static int submit_batch(int fd, struct gpuvm *bb, uint32_t fb_handle, uint32_t eq_id, uint32_t *seqno_out)
 {
 	uint32_t handles[2] = {fb_handle, bb->handle};
 	uint32_t count = (fb_handle == bb->handle) ? 1 : 2;
@@ -542,8 +542,8 @@ static int submit_batch(int fd, struct bo *bb, uint32_t fb_handle, uint32_t eq_i
 		.batch_handles = (uintptr_t)&bb->handle,
 		.num_batchbuffers = 1,
 		.exec_queue_id = eq_id,
-		.bo_handles = (uintptr_t)handles,
-		.bo_handle_count = count,
+		.gpuvm_handles = (uintptr_t)handles,
+		.gpuvm_handle_count = count,
 	};
 	if (ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &ex) < 0) {
 		(void)dprintf(STDERR_FILENO, "ERROR: EXEC_BATCHBUFFER: %s\n", IEGD_TEST_STRERR(errno));
@@ -554,6 +554,31 @@ static int submit_batch(int fd, struct bo *bb, uint32_t fb_handle, uint32_t eq_i
 }
 
 /* ══════════════════════════════════════════════════════════════════ */
+
+#define MAX_OUTPUT_DISPLAYS 4
+
+static int discover_all_displays(int fd, struct iegd_display_info *displays, int max_displays)
+{
+	struct iegd_display_list list = {0};
+	int count = 0;
+
+	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_LIST, &list) < 0) {
+		return -1;
+	}
+	count = (int)list.count;
+	if (count > max_displays) {
+		count = max_displays;
+	}
+	memcpy(displays, list.displays, (size_t)count * sizeof(*displays));
+	return count;
+}
+
+struct render_display
+{
+	struct iegd_display_info disp;
+	struct local_fb_info fbs[2];
+	int front_fb_index;
+};
 
 /**
  * @brief Entry point for the IEGD 3D primitive auto-discovery renderer
@@ -568,10 +593,8 @@ static int submit_batch(int fd, struct bo *bb, uint32_t fb_handle, uint32_t eq_i
 int main(int argc, char *argv[])
 {
 	struct prim_list prim_sets[MAX_PRIM_FILES];
-	struct local_fb_info fbs[2] = {0};
-	struct iegd_display_info disp = {0};
-	struct iegd_page_flip_wait wb = {.pipe = 0, .flags = 0, .sequence = 0};
-	int front_fb_index = 0;
+	struct render_display displays[MAX_OUTPUT_DISPLAYS] = {0};
+	int display_count = 0;
 	int fd = -1, eq_id = -1, ret = 1;
 	char *prim_files[MAX_PRIM_FILES] = {0};
 	int nfiles = 0;
@@ -589,30 +612,44 @@ int main(int argc, char *argv[])
 		prim_list_init(&prim_sets[i]);
 	}
 
-	/* Parse command line: [x y w h] */
+	char target_display[IEGD_DISPLAY_NAME_LEN] = {0};
+
+	/* Parse command line: [-d display] [x y w h] */
+	int pos_args[4];
+	int npos = 0;
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-			printf("Usage: %s [-h|--help] [x y w h]\n\n", argv[0]);
+		if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+			snprintf(target_display, sizeof(target_display), "%s", argv[++i]);
+		} else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+			printf("Usage: %s [-h|--help] [-d display] [x y w h]\n\n", argv[0]);
 			printf("Render GL 3D primitives from .prim files found in the\n");
 			printf("executable's directory, cycling with a 2-second delay.\n\n");
 			printf("If the Prism compositor is running, renders in a window;\n");
 			printf("otherwise falls back to full-screen display mode.\n\n");
 			printf("Options:\n");
-			printf("  -h, --help  Show this help message and exit\n\n");
+			printf("  -h, --help  Show this help message and exit\n");
+			printf("  -d display  Target display name (e.g. HDMI-0, DP-1)\n\n");
 			printf("Arguments:\n");
 			printf("  x y w h Window position and size (default %d %d %d %d)\n", DEFAULT_WIN_X, DEFAULT_WIN_Y,
 				   DEFAULT_WIN_W, DEFAULT_WIN_H);
 			printf("\nExamples:\n");
 			printf("  %s                        # display mode (or Prism window at defaults)\n", argv[0]);
+			printf("  %s -d HDMI-0              # display mode on HDMI-0\n", argv[0]);
 			printf("  %s 100 100 640 480        # Prism window at (100,100) 640x480\n", argv[0]);
 			return 0;
+		} else if (npos < 4) {
+			char *endptr = NULL;
+			long val = strtol(argv[i], &endptr, 10);
+			if (*endptr == '\0') {
+				pos_args[npos++] = (int)val;
+			}
 		}
 	}
-	if (argc > 4) {
-		win_x = atoi(argv[1]);
-		win_y = atoi(argv[2]);
-		win_w = atoi(argv[3]);
-		win_h = atoi(argv[4]);
+	if (npos >= 4) {
+		win_x = pos_args[0];
+		win_y = pos_args[1];
+		win_w = pos_args[2];
+		win_h = pos_args[3];
 		if (win_x < 0) {
 			win_x = 0;
 		}
@@ -719,7 +756,7 @@ int main(int argc, char *argv[])
 	signal(SIGTERM, quit_handler);
 
 	/* ── Try Prism compositor — if available, use window mode ─── */
-	if (prism_connect(fd, &pc, "prim", win_x, win_y, win_w, win_h, IEGD_TILING_4, 0) == 0) {
+	if (prism_connect(fd, &pc, "prim", win_x, win_y, win_w, win_h, IEGD_TILING_4, 0, target_display) == 0) {
 		use_prism = 1;
 		window = 1;
 		printf("Prism compositor detected, connected (id=%u)\n", pc.id);
@@ -738,60 +775,96 @@ int main(int argc, char *argv[])
 		 * Prism mode: render to shared buffers.
 		 * Set fbs[0] dimensions to window size (for build_primitive_start).
 		 */
-		fbs[0].width = (uint32_t)win_w;
-		fbs[0].height = (uint32_t)win_h;
-		fbs[0].stride = pc.buf_stride;
-		fbs[0].size = pc.buf_size;
-		fbs[0].tiling = pc.buf_tiling;
-		fbs[0].gpu_addr = pc.bufs_alloc[0].gpu_addr;
-		fbs[0].handle = pc.bufs_alloc[0].handle;
-		fbs[1] = fbs[0];
-		front_fb_index = 0;
-		printf("Prism window: %ux%u (rendering to shared buffers)\n", fbs[0].width, fbs[0].height);
+		displays[0].fbs[0].width = (uint32_t)win_w;
+		displays[0].fbs[0].height = (uint32_t)win_h;
+		displays[0].fbs[0].stride = pc.buf_stride;
+		displays[0].fbs[0].size = pc.buf_size;
+		displays[0].fbs[0].tiling = pc.buf_tiling;
+		displays[0].fbs[0].gpu_addr = pc.bufs_alloc[0].gpu_addr;
+		displays[0].fbs[0].handle = pc.bufs_alloc[0].handle;
+		displays[0].fbs[1] = displays[0].fbs[0];
+		displays[0].front_fb_index = 0;
+		display_count = 1;
+		printf("Prism window: %ux%u (rendering to shared buffers)\n", displays[0].fbs[0].width,
+			   displays[0].fbs[0].height);
 	} else {
-		struct iegd_alloc_bo scan_alloc[2] = {0};
+		if (target_display[0] != '\0') {
+			struct iegd_display_info found[MAX_OUTPUT_DISPLAYS] = {{0}};
 
-		if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &disp) < 0) {
-			(void)dprintf(STDERR_FILENO, "ERROR: GET_DISPLAY_INFO: %s\n", IEGD_TEST_STRERR(errno));
+			display_count = discover_all_displays(fd, found, MAX_OUTPUT_DISPLAYS);
+			if (display_count < 0) {
+				(void)dprintf(STDERR_FILENO, "ERROR: GET_DISPLAY_LIST failed: %s\n", IEGD_TEST_STRERR(errno));
+				goto out;
+			}
+			for (int i = 0; i < display_count; i++) {
+				if (strcmp(found[i].display_name, target_display) == 0) {
+					displays[0].disp = found[i];
+					display_count = 1;
+					break;
+				}
+			}
+			if (display_count != 1 || strcmp(displays[0].disp.display_name, target_display) != 0) {
+				(void)dprintf(STDERR_FILENO, "ERROR: Display %s not found\n", target_display);
+				goto out;
+			}
+		} else {
+			struct iegd_display_info found[MAX_OUTPUT_DISPLAYS] = {{0}};
+			display_count = discover_all_displays(fd, found, MAX_OUTPUT_DISPLAYS);
+			if (display_count < 0) {
+				(void)dprintf(STDERR_FILENO, "ERROR: GET_DISPLAY_LIST failed: %s\n", IEGD_TEST_STRERR(errno));
+				goto out;
+			}
+			for (int i = 0; i < display_count; i++) {
+				displays[i].disp = found[i];
+			}
+		}
+
+		if (display_count == 0) {
+			(void)dprintf(STDERR_FILENO, "ERROR: No active displays found\n");
 			goto out;
 		}
 
-		for (int i = 0; i < 2; i++) {
-			scan_alloc[i].size = 0; /* ignored for IEGD_ALLOC_SCANOUT */
-			scan_alloc[i].vma_alignment = 1;
-			scan_alloc[i].flags = IEGD_ALLOC_SCANOUT;
-			scan_alloc[i].pad = 0;
-			if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &scan_alloc[i]) < 0) {
-				int saved_errno = errno;
-				if (saved_errno == EACCES) {
-					(void)dprintf(STDERR_FILENO,
-								  "ERROR: ALLOC_BO(SCANOUT)[%d]: not the display owner "
-								  "(another process holds scanout/page-flip permission)\n",
-								  i);
-					ret = 0;
-				} else {
-					(void)dprintf(STDERR_FILENO, "ERROR: ALLOC_BO(SCANOUT)[%d]: %s\n", i,
-								  IEGD_TEST_STRERR(saved_errno));
+		for (int d = 0; d < display_count; d++) {
+			struct render_display *rdisp = &displays[d];
+			printf("Output display: %s (index %u)%s\n", rdisp->disp.display_name, rdisp->disp.display_index,
+				   target_display[0] != '\0' ? "" : " [default/all enabled]");
+
+			for (int i = 0; i < 2; i++) {
+				struct iegd_alloc_gpuvm scan_alloc = {
+					.size = 0, /* ignored for IEGD_ALLOC_SCANOUT */
+					.vma_alignment = 1,
+					.flags = IEGD_ALLOC_SCANOUT,
+				};
+				snprintf(scan_alloc.display_name, sizeof(scan_alloc.display_name), "%s", rdisp->disp.display_name);
+
+				if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &scan_alloc) < 0) {
+					int saved_errno = errno;
+					if (saved_errno == EACCES) {
+						(void)dprintf(STDERR_FILENO,
+									  "ERROR: ALLOC_GPUVM(SCANOUT)[%d]: not the display owner "
+									  "(another process holds scanout/page-flip permission)\n",
+									  i);
+						ret = 0;
+					} else {
+						(void)dprintf(STDERR_FILENO, "ERROR: ALLOC_GPUVM(SCANOUT)[%d]: %s\n", i,
+									  IEGD_TEST_STRERR(saved_errno));
+					}
+					goto out;
 				}
-				for (int j = 0; j < i; j++) {
-					struct iegd_bo_handle h = {.handle = scan_alloc[j].handle};
-					ioctl(fd, IEGD_IOCTL_FREE_BO, &h);
-				}
-				goto out;
+
+				rdisp->fbs[i].width = rdisp->disp.width;
+				rdisp->fbs[i].height = rdisp->disp.height;
+				rdisp->fbs[i].stride = rdisp->disp.stride;
+				rdisp->fbs[i].size = scan_alloc.size;
+				rdisp->fbs[i].tiling = rdisp->disp.tiling;
+				rdisp->fbs[i].gpu_addr = scan_alloc.gpu_addr;
+				rdisp->fbs[i].handle = scan_alloc.handle;
 			}
 
-			fbs[i].width = disp.width;
-			fbs[i].height = disp.height;
-			fbs[i].stride = disp.stride;
-			fbs[i].size = scan_alloc[i].size;
-			fbs[i].tiling = disp.tiling;
-			fbs[i].gpu_addr = scan_alloc[i].gpu_addr;
-			fbs[i].handle = scan_alloc[i].handle;
+			rdisp->front_fb_index = 0;
+			printf("FB: %ux%u stride=%u tiling=%u (display mode, dynamic scanout)\n", rdisp->fbs[0].width,
+				   rdisp->fbs[0].height, rdisp->fbs[0].stride, rdisp->fbs[0].tiling);
 		}
-
-		front_fb_index = 0;
-		printf("FB: %ux%u stride=%u tiling=%u (display mode, dynamic scanout)\n", fbs[0].width, fbs[0].height,
-			   fbs[0].stride, fbs[0].tiling);
 	} /* end FB setup */
 
 	/* Create render exec queue */
@@ -813,8 +886,6 @@ int main(int argc, char *argv[])
 
 	while (!g_quit && !key_pressed()) {
 		struct prim_list *active = &prim_sets[fi];
-		struct local_fb_info fb;
-		int pi = 0, total_drawn = 0, batch_num = 0;
 		int prism_buf_idx = -1;
 
 		/* 1) Use cached primitives loaded at startup. */
@@ -822,176 +893,168 @@ int main(int argc, char *argv[])
 			goto next_file;
 		}
 
-		/* 2) Render all primitives */
+		/* 2) Render all primitives for each active display target */
+		int loop_displays = use_prism ? 1 : display_count;
+		for (int d = 0; d < loop_displays; d++) {
+			struct local_fb_info fb;
+			int pi = 0, total_drawn = 0, batch_num = 0;
+			uint32_t last_seqno = 0;
 
-		/* 2) Determine render target */
-		if (use_prism) {
-			/* Request next available buffer from Prism */
-			int rc = prism_next_buffer(&pc, &prism_buf_idx);
-			if (rc == 1) {
-				usleep(1000);
-				continue; /* retry same file */
-			}
-
-			fb.width = (uint32_t)win_w;
-			fb.height = (uint32_t)win_h;
-			fb.stride = pc.buf_stride;
-			fb.size = pc.buf_size;
-			fb.gpu_addr = pc.bufs_alloc[prism_buf_idx].gpu_addr;
-			fb.handle = pc.bufs_alloc[prism_buf_idx].handle;
-			fb.tiling = pc.buf_tiling;
-		} else {
-			fb = fbs[1 - front_fb_index];
-		}
-
-		/* 3) Draw into target buffer */
-		uint32_t last_seqno = 0;
-		pi = 0;
-		total_drawn = 0;
-		batch_num = 0;
-
-		while (pi < active->count) {
-			struct bo *bb = NULL;
-			uint32_t *map = NULL;
-			struct primitive_ctx ctx;
-			int rc = 0, drawn = 0;
-
-			bb = alloc_bo(fd, BB_SIZE, 0);
-			if (!bb) {
-				(void)dprintf(STDERR_FILENO, "ERROR: alloc_bo failed\n");
-				goto out;
-			}
-			map = map_bo(fd, bb);
-			if (!map) {
-				(void)dprintf(STDERR_FILENO, "ERROR: mmap failed\n");
-				free_bo(fd, bb);
-				goto out;
-			}
-
-			rc = build_primitive_start(&ctx, map, bb->gpu, BB_SIZE, fb.gpu_addr, fb.width, fb.height, fb.stride,
-									   iegd_tiling_to_tilemode(fb.tiling));
-			if (rc < 0) {
-				(void)dprintf(STDERR_FILENO, "ERROR: build_primitive_start failed\n");
-				munmap(map, bb->size);
-				free_bo(fd, bb);
-				goto out;
-			}
-
-			/* Background clear (only on the first batch of this frame) */
-			if (batch_num == 0) {
-				rc = build_primitive(&ctx, &(struct primitive_draw){
-											   .topology = _3DPRIM_TRISTRIP,
-											   .verts = verts_fullscreen,
-											   .nverts = 4,
-											   .color = {BG_R, BG_G, BG_B, BG_A},
-											   .has_color = 1,
-										   });
-				if (rc < 0) {
-					(void)dprintf(STDERR_FILENO, "ERROR: background clear failed\n");
-					munmap(map, bb->size);
-					free_bo(fd, bb);
-					goto out;
+			if (use_prism) {
+				int rc = prism_next_buffer(&pc, &prism_buf_idx);
+				if (rc == 1) {
+					usleep(1000);
+					continue;
 				}
+
+				fb.width = (uint32_t)win_w;
+				fb.height = (uint32_t)win_h;
+				fb.stride = pc.buf_stride;
+				fb.size = pc.buf_size;
+				fb.gpu_addr = pc.bufs_alloc[prism_buf_idx].gpu_addr;
+				fb.handle = pc.bufs_alloc[prism_buf_idx].handle;
+				fb.tiling = pc.buf_tiling;
+			} else {
+				fb = displays[d].fbs[1 - displays[d].front_fb_index];
 			}
 
-			/* Fill this batch with as many primitives as fit */
 			while (pi < active->count) {
-				struct parsed_prim *pp = &active->items[pi];
+				struct gpuvm *bb = NULL;
+				uint32_t *map = NULL;
+				struct primitive_ctx ctx;
+				int rc = 0, drawn = 0;
 
-				rc = build_primitive(&ctx, &(struct primitive_draw){
-											   .topology = pp->topology,
-											   .verts = pp->verts,
-											   .nverts = (uint32_t)pp->nverts,
-											   .color = {pp->color[0], pp->color[1], pp->color[2], pp->color[3]},
-											   .fill = pp->fill,
-											   .size = pp->size,
-											   .has_color = 1,
-										   });
-				if (rc < 0)
-					break; /* batch full — chain to next */
-				pi++;
-				drawn++;
-			}
-
-			if (drawn == 0) {
-				(void)dprintf(STDERR_FILENO, "ERROR: primitive %d (%u verts) too large for batch buffer\n", pi,
-							  active->items[pi].nverts);
-				munmap(map, bb->size);
-				free_bo(fd, bb);
-				goto out;
-			}
-
-			rc = build_primitive_end(&ctx);
-			if (rc < 0) {
-				(void)dprintf(STDERR_FILENO, "ERROR: build_primitive_end failed\n");
-				munmap(map, bb->size);
-				free_bo(fd, bb);
-				goto out;
-			}
-
-			total_drawn += drawn;
-			munmap(map, bb->size);
-
-			/* Submit */
-			if (submit_batch(fd, bb, fb.handle, (uint32_t)eq_id, &last_seqno) < 0) {
-				free_bo(fd, bb);
-				goto out;
-			}
-			free_bo(fd, bb);
-			batch_num++;
-		}
-
-		/* Wait for the last batch to complete */
-		{
-			struct iegd_wait_seqno wait = {
-				.exec_queue_id = (uint32_t)eq_id,
-				.seqno = last_seqno,
-				.timeout_ns = 5LL * 1000000000LL, /* 5 s watchdog */
-			};
-			if (ioctl(fd, IEGD_IOCTL_WAIT_SEQNO, &wait) < 0) {
-				if (errno == ETIME) {
-					(void)dprintf(STDERR_FILENO, "ERROR: IEGD_IOCTL_WAIT_SEQNO timed out (GPU hang?): %s\n",
-								  IEGD_TEST_STRERR(errno));
-				} else {
-					(void)dprintf(STDERR_FILENO, "ERROR: IEGD_IOCTL_WAIT_SEQNO: %s\n", IEGD_TEST_STRERR(errno));
+				bb = alloc_gpuvm(fd, BB_SIZE, 0);
+				if (!bb) {
+					(void)dprintf(STDERR_FILENO, "ERROR: alloc_gpuvm failed\n");
+					goto out;
 				}
-				goto out;
-			}
-		}
+				map = map_gpuvm(fd, bb);
+				if (!map) {
+					(void)dprintf(STDERR_FILENO, "ERROR: mmap failed\n");
+					free_gpuvm(fd, bb);
+					goto out;
+				}
 
-		/* 4) Present */
-		if (use_prism) {
-			/* Commit this buffer to Prism */
-			if (prism_commit_buffer(&pc, prism_buf_idx) < 0) {
-				goto out;
-			}
-		} else {
-			/* Display mode: page flip */
-			int back = 1 - front_fb_index;
-			struct iegd_page_flip flip = {.handle = fbs[back].handle, .pad = 0};
+				rc = build_primitive_start(&ctx, map, bb->gpu, BB_SIZE, fb.gpu_addr, fb.width, fb.height, fb.stride,
+										   iegd_tiling_to_tilemode(fb.tiling));
+				if (rc < 0) {
+					(void)dprintf(STDERR_FILENO, "ERROR: build_primitive_start failed\n");
+					munmap(map, bb->size);
+					free_gpuvm(fd, bb);
+					goto out;
+				}
 
-			wb.flags = IEGD_PAGE_FLIP_QUERY;
-			if (ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb) < 0) {
-				(void)dprintf(STDERR_FILENO, "ERROR: WAIT_PAGE_FLIP query: %s\n", IEGD_TEST_STRERR(errno));
-				goto out;
+				if (batch_num == 0) {
+					rc = build_primitive(&ctx, &(struct primitive_draw){
+												   .topology = _3DPRIM_TRISTRIP,
+												   .verts = verts_fullscreen,
+												   .nverts = 4,
+												   .color = {BG_R, BG_G, BG_B, BG_A},
+												   .has_color = 1,
+											   });
+					if (rc < 0) {
+						(void)dprintf(STDERR_FILENO, "ERROR: background clear failed\n");
+						munmap(map, bb->size);
+						free_gpuvm(fd, bb);
+						goto out;
+					}
+				}
+
+				while (pi < active->count) {
+					struct parsed_prim *pp = &active->items[pi];
+
+					rc = build_primitive(&ctx, &(struct primitive_draw){
+												   .topology = pp->topology,
+												   .verts = pp->verts,
+												   .nverts = (uint32_t)pp->nverts,
+												   .color = {pp->color[0], pp->color[1], pp->color[2], pp->color[3]},
+												   .fill = pp->fill,
+												   .size = pp->size,
+												   .has_color = 1,
+											   });
+					if (rc < 0) {
+						break;
+					}
+					pi++;
+					drawn++;
+				}
+
+				if (drawn == 0) {
+					(void)dprintf(STDERR_FILENO, "ERROR: primitive %d (%u verts) too large for batch buffer\n", pi,
+								  active->items[pi].nverts);
+					munmap(map, bb->size);
+					free_gpuvm(fd, bb);
+					goto out;
+				}
+
+				rc = build_primitive_end(&ctx);
+				if (rc < 0) {
+					(void)dprintf(STDERR_FILENO, "ERROR: build_primitive_end failed\n");
+					munmap(map, bb->size);
+					free_gpuvm(fd, bb);
+					goto out;
+				}
+
+				total_drawn += drawn;
+				munmap(map, bb->size);
+
+				if (submit_batch(fd, bb, fb.handle, (uint32_t)eq_id, &last_seqno) < 0) {
+					free_gpuvm(fd, bb);
+					goto out;
+				}
+				free_gpuvm(fd, bb);
+				batch_num++;
 			}
-			wb.flags = 0;
-			if (ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
-				(void)dprintf(STDERR_FILENO, "ERROR: PAGE_FLIP: %s\n", IEGD_TEST_STRERR(errno));
-				goto out;
-			}
+
 			{
-				int r = 0;
-
-				do {
-					r = ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb);
-				} while (r < 0 && errno == EINTR);
-				if (r < 0) {
-					(void)dprintf(STDERR_FILENO, "ERROR: WAIT_PAGE_FLIP: %s\n", IEGD_TEST_STRERR(errno));
+				struct iegd_wait_seqno wait = {
+					.exec_queue_id = (uint32_t)eq_id,
+					.seqno = last_seqno,
+					.timeout_ns = 5LL * 1000000000LL,
+				};
+				if (ioctl(fd, IEGD_IOCTL_WAIT_SEQNO, &wait) < 0) {
+					if (errno == ETIME) {
+						(void)dprintf(STDERR_FILENO, "ERROR: IEGD_IOCTL_WAIT_SEQNO timed out (GPU hang?): %s\n",
+									  IEGD_TEST_STRERR(errno));
+					} else {
+						(void)dprintf(STDERR_FILENO, "ERROR: IEGD_IOCTL_WAIT_SEQNO: %s\n", IEGD_TEST_STRERR(errno));
+					}
 					goto out;
 				}
 			}
-			front_fb_index = 1 - front_fb_index;
+
+			if (use_prism) {
+				if (prism_commit_buffer(&pc, prism_buf_idx) < 0) {
+					goto out;
+				}
+			} else {
+				struct iegd_page_flip flip = {.handle = fb.handle, .flags = 0};
+				struct iegd_page_flip_wait flip_wb = {.pipe = 0, .flags = IEGD_PAGE_FLIP_QUERY, .sequence = 0};
+				snprintf(flip.display_name, sizeof(flip.display_name), "%s", displays[d].disp.display_name);
+				snprintf(flip_wb.display_name, sizeof(flip_wb.display_name), "%s", displays[d].disp.display_name);
+
+				if (ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &flip_wb) < 0) {
+					(void)dprintf(STDERR_FILENO, "ERROR: WAIT_PAGE_FLIP query: %s\n", IEGD_TEST_STRERR(errno));
+					goto out;
+				}
+				flip_wb.flags = 0;
+				if (ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
+					(void)dprintf(STDERR_FILENO, "ERROR: PAGE_FLIP: %s\n", IEGD_TEST_STRERR(errno));
+					goto out;
+				}
+				{
+					int r = 0;
+					do {
+						r = ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &flip_wb);
+					} while (r < 0 && errno == EINTR);
+					if (r < 0) {
+						(void)dprintf(STDERR_FILENO, "ERROR: WAIT_PAGE_FLIP: %s\n", IEGD_TEST_STRERR(errno));
+						goto out;
+					}
+				}
+				displays[d].front_fb_index = 1 - displays[d].front_fb_index;
+			}
 		}
 
 	next_file:
@@ -1030,21 +1093,20 @@ out:
 	/* Prism cleanup */
 	if (use_prism) {
 		prism_disconnect(fd, &pc);
+	} else {
+		for (int d = 0; d < display_count; d++) {
+			for (int i = 0; i < 2; i++) {
+				if (displays[d].fbs[i].handle) {
+					struct iegd_close_gpuvm h = {.handle = displays[d].fbs[i].handle};
+					ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &h);
+				}
+			}
+		}
 	}
 
 	if (eq_id >= 0) {
 		struct iegd_exec_queue_destroy qd = {.exec_queue_id = (uint32_t)eq_id};
 		ioctl(fd, IEGD_IOCTL_EXEC_QUEUE_DESTROY, &qd);
-	}
-
-	if (!use_prism) {
-		for (int i = 0; i < 2; i++) {
-			if (!fbs[i].handle) {
-				continue;
-			}
-			struct iegd_bo_handle h = {.handle = fbs[i].handle};
-			ioctl(fd, IEGD_IOCTL_FREE_BO, &h);
-		}
 	}
 	close(fd);
 	for (int i = 0; i < nfiles; i++) {

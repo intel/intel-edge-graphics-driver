@@ -1,0 +1,380 @@
+From 3c2a780de81ed997477f9fcf2965c7ff31781e1a Mon Sep 17 00:00:00 2001
+From: Intel Edge Graphics Driver <intel-edge-graphics-driver@intel.com>
+Date: Tue, 25 Aug 2026 21:31:31 -0700
+Subject: [PATCH 1/2] intel: add INTEL_KMD_TYPE_IEGD and the IEGD Tile-64-Xe2
+ modifier
+
+Groundwork shared by the iris and anv IEGD backends, so either can be applied
+on its own. Neither backend is added here; this only teaches the common Intel
+layers that a third KMD exists.
+
+IEGD (/dev/iegd) is an out-of-tree kernel module exposing a character device
+rather than a DRM node, so the usual discovery does not work on it:
+drmGetVersion() and drmGetDevice2() either fail or report something else.
+intel_get_kmd_type() probes IEGD_IOCTL_GET_INFO before falling back to DRM, and
+intel_get_device_info_from_fd() takes the PCI ID from the same ioctl.
+
+Adding INTEL_KMD_TYPE_IEGD to the enum obliges every switch over it to handle
+the new value or hit UNREACHABLE, so the shared helpers in intel/common and
+intel/perf answer for IEGD: no engine query, no GuC semaphores, no render
+timestamp (a monotonic clock stands in), no protected contexts, no OA metrics,
+and rendering is allowed on the fd.
+
+isl gains IEGD_FORMAT_MOD_TILE64_XE2, the modifier describing the Tile-64-Xe2
+layout the IEGD display engine scans out, matching the DPT super-tile remapping
+the kernel driver programs. It supports render compression - on Xe2 flat CCS is
+a property of the mapping rather than an extra plane, so the modifier carries no
+aux plane and does not inflate surface size - and the plane-count query is
+guarded to Xe2 and later.
+
+The UAPI headers these need live in the driver tree, not in Mesa, so
+-Diegd-headers names the directory holding iegd_ioctl.h. It is resolved once in
+src/meson.build and shared, and configure fails with a clear message when it is
+unset or points somewhere without that header.
+---
+ meson.options                     |  7 +++++++
+ src/intel/common/intel_engine.c   |  5 +++++
+ src/intel/common/intel_gem.c      | 10 ++++++++++
+ src/intel/dev/intel_device_info.c | 32 +++++++++++++++++++++++++++++++
+ src/intel/dev/intel_kmd.c         | 10 ++++++++++
+ src/intel/dev/intel_kmd.h         |  1 +
+ src/intel/dev/meson.build         |  3 ++-
+ src/intel/isl/isl.h               | 12 ++++++++++--
+ src/intel/isl/isl_drm.c           | 22 +++++++++++++++++++++
+ src/intel/isl/isl_gfx20.c         |  5 ++++-
+ src/intel/perf/intel_perf.c       |  3 +++
+ src/meson.build                   | 12 ++++++++++++
+ 12 files changed, 118 insertions(+), 4 deletions(-)
+
+diff --git a/meson.options b/meson.options
+index 220d46eaba3..e15f25e6b90 100644
+--- a/meson.options
++++ b/meson.options
+@@ -879,3 +879,10 @@ option(
+   value : false,
+   description : 'use experimental virtio backend for intel driver',
+ )
++
++option(
++  'iegd-headers',
++  type : 'string',
++  value : '',
++  description : 'Path to the IEGD kernel driver cmn/ directory holding iegd_ioctl.h. Required: the IEGD backends in iris, anv, gbm, egl and loader are built unconditionally and include these headers.',
++)
+diff --git a/src/intel/common/intel_engine.c b/src/intel/common/intel_engine.c
+index fbff6490780..5c39a81262a 100644
+--- a/src/intel/common/intel_engine.c
++++ b/src/intel/common/intel_engine.c
+@@ -37,6 +37,9 @@ intel_engine_get_info(int fd, enum intel_kmd_type type)
+       return i915_engine_get_info(fd);
+    case INTEL_KMD_TYPE_XE:
+       return xe_engine_get_info(fd);
++   case INTEL_KMD_TYPE_IEGD:
++      /* IEGD has no engine query ioctl; caller handles NULL gracefully. */
++      return NULL;
+    default:
+       UNREACHABLE("Missing");
+       return NULL;
+@@ -84,6 +87,8 @@ is_guc_semaphore_functional(int fd, const struct intel_device_info *info)
+       return i915_engines_is_guc_semaphore_functional(fd, info);
+    case INTEL_KMD_TYPE_XE:
+       return xe_engines_is_guc_semaphore_functional(fd, info);
++   case INTEL_KMD_TYPE_IEGD:
++      return false;
+    default:
+       UNREACHABLE("Missing");
+       return false;
+diff --git a/src/intel/common/intel_gem.c b/src/intel/common/intel_gem.c
+index c3d06475612..b347466559c 100644
+--- a/src/intel/common/intel_gem.c
++++ b/src/intel/common/intel_gem.c
+@@ -109,6 +109,10 @@ intel_gem_read_render_timestamp(int fd,
+       return i915_gem_read_render_timestamp(fd, value);
+    case INTEL_KMD_TYPE_XE:
+       return xe_gem_read_render_timestamp(fd, value);
++   case INTEL_KMD_TYPE_IEGD:
++      /* IEGD has no render timestamp ioctl; return a monotonic fallback. */
++      *value = os_time_get_nano();
++      return true;
+    default:
+       UNREACHABLE("Missing");
+       return false;
+@@ -135,6 +139,8 @@ intel_gem_read_correlate_cpu_gpu_timestamp(int fd,
+                                                      cpu_timestamp,
+                                                      gpu_timestamp,
+                                                      cpu_delta);
++   case INTEL_KMD_TYPE_IEGD:
++      return false;
+    default:
+       UNREACHABLE("Missing");
+       return false;
+@@ -156,6 +162,8 @@ intel_gem_supports_protected_context(int fd, enum intel_kmd_type kmd_type)
+       return i915_gem_supports_protected_context(fd);
+    case INTEL_KMD_TYPE_XE:
+       return xe_gem_supports_protected_exec_queue(fd);
++   case INTEL_KMD_TYPE_IEGD:
++      return false;
+    default:
+       UNREACHABLE("Missing");
+       return false;
+@@ -196,6 +204,8 @@ intel_gem_can_render_on_fd(int fd, enum intel_kmd_type kmd_type)
+       return i915_gem_can_render_on_fd(fd);
+    case INTEL_KMD_TYPE_XE:
+       return xe_gem_can_render_on_fd(fd);
++   case INTEL_KMD_TYPE_IEGD:
++      return true;
+    default:
+       UNREACHABLE("Missing");
+       return false;
+diff --git a/src/intel/dev/intel_device_info.c b/src/intel/dev/intel_device_info.c
+index 5e6353bfed2..20360ff01a7 100644
+--- a/src/intel/dev/intel_device_info.c
++++ b/src/intel/dev/intel_device_info.c
+@@ -27,6 +27,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <sys/ioctl.h>
+ 
+ #include "util/libdrm.h"
+ 
+@@ -1914,6 +1915,23 @@ intel_get_device_info_from_fd(int fd, struct intel_device_info *devinfo, int min
+          return false;
+ 
+       devinfo->is_virtio = true;
++   } else if (intel_get_kmd_type(fd) == INTEL_KMD_TYPE_IEGD) {
++      /* IEGD (/dev/iegd) is a character device — drmGetDevice2() would fail.
++       * Probe device info via IEGD_IOCTL_GET_INFO instead, mirroring the
++       * anv_iegd_physical_device_try_create() path in ANV. */
++      struct { uint32_t v[3]; } iegd_info = {0};
++      if (ioctl(fd, _IOR('i', 1, struct { uint32_t v[3]; }),
++                &iegd_info) != 0) {
++         mesa_loge("IEGD: IEGD_IOCTL_GET_INFO failed");
++         return false;
++      }
++      if (!intel_device_info_init_common((int)iegd_info.v[1], false,
++                                         devinfo)) {
++         mesa_loge("IEGD: unsupported PCI ID 0x%04x",
++                   (unsigned)iegd_info.v[1]);
++         return false;
++      }
++      devinfo->pci_device_id = iegd_info.v[1];
+    } else {
+       drmDevicePtr drmdev = NULL;
+       if (drmGetDevice2(fd, DRM_DEVICE_GET_PCI_REVISION, &drmdev)) {
+@@ -1967,6 +1985,16 @@ intel_get_device_info_from_fd(int fd, struct intel_device_info *devinfo, int min
+             mesa_logw("Support for this platform is experimental with Xe KMD, bug reports may be ignored.");
+       }
+       break;
++   case INTEL_KMD_TYPE_IEGD:
++      /* IEGD: set safe defaults matching anv_iegd_physical_device_try_create.
++       * No additional kernel queries are needed. */
++      devinfo->gtt_size = 1ULL << 48;
++      devinfo->mem_alignment =
++         (devinfo->verx10 >= 125) ? (64 * 1024) : 4096;
++      devinfo->has_context_isolation = true;
++      intel_device_info_compute_system_memory(devinfo, false);
++      ret = true;
++      break;
+    default:
+       ret = false;
+       UNREACHABLE("Missing");
+@@ -2014,6 +2042,10 @@ bool intel_device_info_update_memory_info(struct intel_device_info *devinfo, int
+    case INTEL_KMD_TYPE_XE:
+       ret = intel_device_info_xe_query_regions(fd, devinfo, true);
+       break;
++   case INTEL_KMD_TYPE_IEGD:
++      /* IEGD has system memory only; nothing to query. */
++      ret = true;
++      break;
+    default:
+       ret = false;
+    }
+diff --git a/src/intel/dev/intel_kmd.c b/src/intel/dev/intel_kmd.c
+index 84cd676462a..4683f349510 100644
+--- a/src/intel/dev/intel_kmd.c
++++ b/src/intel/dev/intel_kmd.c
+@@ -22,6 +22,8 @@
+  */
+ 
+ #include <string.h>
++#include <sys/ioctl.h>
++#include "iegd_ioctl.h"
+ #include "util/libdrm.h"
+ 
+ #include "virtio/intel_virtio.h"
+@@ -31,6 +33,14 @@
+ enum intel_kmd_type
+ intel_get_kmd_type(int fd)
+ {
++   /* Probe for IEGD (/dev/iegd) before trying DRM.  IEGD is a character
++    * device so drmGetVersion() would fail or return a wrong name for it. */
++   {
++      struct iegd_info info = {0};
++      if (ioctl(fd, IEGD_IOCTL_GET_INFO, &info) == 0)
++         return INTEL_KMD_TYPE_IEGD;
++   }
++
+    enum intel_kmd_type type = INTEL_KMD_TYPE_INVALID;
+    drmVersionPtr version = drmGetVersion(fd);
+ 
+diff --git a/src/intel/dev/intel_kmd.h b/src/intel/dev/intel_kmd.h
+index 6ea66174c27..9945e9f82ab 100644
+--- a/src/intel/dev/intel_kmd.h
++++ b/src/intel/dev/intel_kmd.h
+@@ -31,6 +31,7 @@ enum intel_kmd_type {
+    INTEL_KMD_TYPE_INVALID = 0,
+    INTEL_KMD_TYPE_I915,
+    INTEL_KMD_TYPE_XE,
++   INTEL_KMD_TYPE_IEGD, /* Out-of-tree IEGD kernel module (/dev/iegd) */
+    INTEL_KMD_TYPE_STUB, /* Only used by ANV to run tests */
+    INTEL_KMD_TYPE_LAST
+ };
+diff --git a/src/intel/dev/meson.build b/src/intel/dev/meson.build
+index 5085af1b8ef..6501965a30d 100644
+--- a/src/intel/dev/meson.build
++++ b/src/intel/dev/meson.build
+@@ -62,7 +62,8 @@ idep_intel_dev_info_gen = declare_dependency(sources : [intel_dev_info_gen_src[0
+ libintel_dev = static_library(
+   'intel_dev',
+   [files_libintel_dev, sha1_h, [intel_dev_wa_src]],
+-  include_directories : [inc_include, inc_src, inc_intel, inc_intel_dev_virtio],
++  include_directories : [inc_include, inc_src, inc_intel, inc_intel_dev_virtio,
++                         inc_iegd_uapi],
+   dependencies : [dep_libdrm, idep_mesautil, idep_intel_dev_wa,
+                   idep_intel_dev_info_gen],
+   c_args : [no_override_init_args],
+diff --git a/src/intel/isl/isl.h b/src/intel/isl/isl.h
+index 4d32062b3c7..fdd3c96f956 100644
+--- a/src/intel/isl/isl.h
++++ b/src/intel/isl/isl.h
+@@ -47,6 +47,13 @@
+ #include "util/macros.h"
+ #include "util/format/u_format.h"
+ 
++/* IEGD-private modifier: Tile-64 Xe2 without CCS.
++ * GPU renders in 64KB super-tile (512B x 128 rows) page order, matching the
++ * IEGD driver's display_tile4_fill_dpt_entries() DPT super-tile remapping.
++ * Uses vendor prefix 0x02 with private value 0x80 (outside standard Linux
++ * DRM modifier range). For use only with the IEGD out-of-tree driver. */
++#define IEGD_FORMAT_MOD_TILE64_XE2  ((uint64_t)0x02 << 56 | 0x80)
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -2560,9 +2567,10 @@ isl_drm_modifier_plane_is_clear_color(uint64_t modifier, uint32_t plane)
+    if (modifier == DRM_FORMAT_MOD_INVALID)
+       return false;
+ 
+-   ASSERTED const struct isl_drm_modifier_info *mod_info =
++   const struct isl_drm_modifier_info *mod_info =
+       isl_drm_modifier_get_info(modifier);
+-   assert(mod_info);
++   if (!mod_info)
++      return false;
+ 
+    switch (modifier) {
+    case I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC:
+diff --git a/src/intel/isl/isl_drm.c b/src/intel/isl/isl_drm.c
+index 80e4feb286c..8f2a0b9f41a 100644
+--- a/src/intel/isl/isl_drm.c
++++ b/src/intel/isl/isl_drm.c
+@@ -31,6 +31,12 @@
+ #include "dev/intel_device_info.h"
+ #include "dev/intel_debug.h"
+ 
++/* IEGD-private modifier: Tile-64 Xe2 without CCS.
++ * GPU renders in 64KB super-tile (512B x 128 rows) page order, matching the
++ * IEGD driver's display_tile4_fill_dpt_entries() DPT super-tile remapping.
++ * Uses the Intel vendor prefix (0x02) with a private modifier value (0x80)
++ * that is outside the range of all standard Linux kernel DRM modifiers.
++ * Not a standard Linux DRM modifier — for use only with the IEGD driver. */
+ uint32_t
+ isl_tiling_to_i915_tiling(enum isl_tiling tiling)
+ {
+@@ -184,6 +190,16 @@ isl_drm_modifier_info_list[] = {
+       .supports_render_compression = true,
+       .supports_clear_color = false,
+    },
++   {
++      /* IEGD-private: Tile-64 Xe2.  GPU writes 64KB super-tiles
++       * (512B x 128 rows) matching IEGD display_tile4_fill_dpt_entries().
++       * Flat-CCS render compression is opt-in per BO via IEGD_ALLOC_COMPRESSED. */
++      .modifier = IEGD_FORMAT_MOD_TILE64_XE2,
++      .name = "IEGD_FORMAT_MOD_TILE64_XE2",
++      .tiling = ISL_TILING_64_XE2,
++      .supports_render_compression = true,
++      .supports_clear_color = false,
++   },
+    {
+       .modifier = DRM_FORMAT_MOD_INVALID,
+    },
+@@ -292,6 +308,12 @@ isl_drm_modifier_get_score(const struct intel_device_info *devinfo,
+          return 0;
+ 
+       return 4;
++   case IEGD_FORMAT_MOD_TILE64_XE2:
++      /* Supported on Xe2+ (PTL, verx10 >= 200) only. */
++      if (devinfo->verx10 < 200)
++         return 0;
++
++      return 3;
+    }
+ }
+ 
+diff --git a/src/intel/isl/isl_gfx20.c b/src/intel/isl/isl_gfx20.c
+index 9bf6bb2775a..229418575da 100644
+--- a/src/intel/isl/isl_gfx20.c
++++ b/src/intel/isl/isl_gfx20.c
+@@ -64,7 +64,10 @@ isl_gfx20_filter_tiling(const struct isl_device *dev,
+          *flags &= ~ISL_TILING_64_XE2_BIT;
+    }
+ 
+-   if (info->usage & ISL_SURF_USAGE_DISPLAY_BIT)
++   /* The IEGD display can scan out Tile-64 (incl. Tile-64 + CCS), so don't
++    * force display surfaces down to Tile-4 as we do for the i915/xe path. */
++   if ((info->usage & ISL_SURF_USAGE_DISPLAY_BIT) &&
++       dev->info->kmd_type != INTEL_KMD_TYPE_IEGD)
+       *flags &= ~ISL_TILING_64_XE2_BIT;
+ 
+    /* From RENDER_SURFACE_STATE::AuxiliarySurfaceMode,
+diff --git a/src/intel/perf/intel_perf.c b/src/intel/perf/intel_perf.c
+index 1bb57d17e89..4c7d4f36d52 100644
+--- a/src/intel/perf/intel_perf.c
++++ b/src/intel/perf/intel_perf.c
+@@ -722,6 +722,9 @@ oa_metrics_available(struct intel_perf_config *perf, int fd,
+    case INTEL_KMD_TYPE_XE:
+       oa_metrics_available = xe_oa_metrics_available(perf, fd, use_register_snapshots);
+       break;
++   case INTEL_KMD_TYPE_IEGD:
++      /* OA performance counters are not supported for IEGD. */
++      return false;
+    default:
+       UNREACHABLE("missing");
+       break;
+diff --git a/src/meson.build b/src/meson.build
+index a4f80844f17..4eda6ca7b46 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -15,6 +15,18 @@ inc_tool = include_directories('tool')
+ inc_virtio = include_directories('virtio')
+ inc_virtio_gpu = include_directories('virtio/virtio-gpu')
+ inc_frontends = include_directories('gallium/frontends')
++
++# IEGD kernel driver UAPI, shared by the IEGD backends in iris, anv, gbm, egl and
++# loader.  The headers live in the driver tree rather than in Mesa so that what
++# is compiled always matches the driver being built against.
++_iegd_headers = get_option('iegd-headers')
++if _iegd_headers == ''
++  error('IEGD support needs -Diegd-headers=<path to drivers.gpu.iegd/cmn>')
++endif
++if not fs.exists(_iegd_headers / 'iegd_ioctl.h')
++  error('-Diegd-headers=@0@ does not contain iegd_ioctl.h'.format(_iegd_headers))
++endif
++inc_iegd_uapi = include_directories(_iegd_headers)
+ pps_datasources = []
+ pps_includes = []
+ 
+-- 
+2.53.0
+

@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Intel Corporation
 
 get_info_api
-alloc_bo_api
-free_bo_api
-import_bo_api
+ggtt_format
+alloc_gpuvm_api
+free_gpuvm_api
+import_gpuvm_api
 exec_queue_create_api
 exec_queue_destroy_api
 exec_batchbuffer_api
@@ -20,9 +21,41 @@ sec_sharing
 sec_wait_seqno
 sched_preempt_clean
 display_initialization
-get_display_info_api
 page_flip_api
 wait_page_flip_api
-set_mode_api
 debug_wedge_api
 configurator
+
+# Subtests excluded from the bat suite (run-tests.sh --suite bat).
+# Format: <binary>@<subtest>, exact match.
+[full-only]
+# core_module_load
+core_module_load@subtest_10_many_reload                          # stress
+
+# display_initialization
+display_initialization@subtest_02_loadtime_proto_bringup       # run and checked by configurator KernelInitTests
+display_initialization@subtest_04_loadtime_resolution_sweep    # run and checked by configurator KernelInitTests
+display_initialization@subtest_05_loadtime_fb_tiling_sweep     # run and checked by configurator KernelInitTests
+display_initialization@subtest_15_loadtime_flip_basic          # run and checked by configurator KernelInitTests
+display_initialization@subtest_18_loadtime_present_pipeline    # stress
+display_initialization@subtest_22_loadtime_load_unload_soak    # stress
+
+# page_flip_api
+page_flip_api@subtest_03_page_flip_scanout_functional          # flip and readback covered by 07
+page_flip_api@subtest_06_page_flip_render_verify               # run and checked by configurator KernelInitTests
+page_flip_api@subtest_08_page_flip_shape_cycle                 # flip and readback covered by 07
+page_flip_api@subtest_09_page_flip_multi_fd_shared             # slow; single-fd flip covered by 07
+
+# configurator
+configurator@HttpApiTests.subtest_13_repeated_regeneration     # stress
+configurator@HttpApiTests.subtest_14_concurrent_downloads      # stress
+configurator@HttpApiTests.subtest_15_server_restart            # stress
+configurator@BuildTests.subtest_21_both_variant_builds         # same variant built by KernelInitTests 28
+configurator@BuildTests.subtest_22_dp_only_variant_builds      # same variant built by KernelInitTests 29
+configurator@BuildTests.subtest_23_hdmi_only_variant_builds    # same variant built by KernelInitTests 30
+configurator@KernelInitTests.subtest_28_both_variant_gating    # full-only; DP-only and HDMI-only variants remain in BAT
+configurator@KernelInitTests.subtest_31_clamp_out_of_range_both       # slow; out-of-range proto covered by display_initialization 12
+configurator@KernelInitTests.subtest_32_clamp_out_of_range_dp_only    # out-of-range proto covered by display_initialization 12
+configurator@KernelInitTests.subtest_33_clamp_out_of_range_hdmi_only  # out-of-range proto covered by display_initialization 12
+configurator@KernelInitTests.subtest_34_clamp_disabled_proto_dp_only  # disabled-proto clamp exercised by KernelInitTests 29
+configurator@KernelInitTests.subtest_35_clamp_disabled_proto_hdmi_only # disabled-proto clamp exercised by KernelInitTests 30

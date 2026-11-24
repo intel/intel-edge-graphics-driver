@@ -62,7 +62,9 @@ s32 iegd_release(UNUSED oal_inode_t *inode, oal_file_t *file)
 	iegd_priv = (struct iegd_file_private *)file->private_data;
 
 	if (iegd_priv) {
-		struct iegd_device *dev = iegd_priv->ppgtt.dev;
+		struct iegd_device *dev = iegd_priv->dev;
+
+		file_priv_close(iegd_priv);
 
 		if (dev) {
 			oal_mutex_lock(&dev->scanout_owner_lock);
@@ -76,6 +78,7 @@ s32 iegd_release(UNUSED oal_inode_t *inode, oal_file_t *file)
 				 * display_lock is safe: every other site releases
 				 * scanout_owner_lock before taking display_lock. */
 				oal_mutex_lock(&dev->display_lock);
+				iegd_priv->scanout_closing = true;
 				display_shutdown_scanout(dev);
 				oal_mutex_unlock(&dev->display_lock);
 
@@ -94,21 +97,17 @@ s32 iegd_release(UNUSED oal_inode_t *inode, oal_file_t *file)
 	return 0;
 }
 
-/**
- * @brief Read from the IEGD character device.
- *
- * @param file Pointer to the file structure.
- * @param buf User-space buffer to read data into.
- * @param count Number of bytes to read.
- * @param ppos Current file position.
- * @return Number of bytes read, or negative value on failure.
- */
-ssize_t iegd_read(UNUSED oal_file_t *file, UNUSED char __user *buf, UNUSED size_t count, UNUSED oal_loff_t *ppos)
-{
-	/* Implement read functionality */
-	DBG("iegd: Read operation\n");
-	return 0;
-}
+/* __weak fallbacks for iegd_read()/iegd_poll()/async-flip work and shutdown: used
+ * when IEGD_ENABLE_OPENGL_FEATURES=0, mirroring the display_dp_get_ops()/
+ * display_hdmi_get_ops() and iegd_sysfs_init()/fini() pattern. The strong
+ * definitions live in iegd_page_flip_async.c. */
+ssize_t __weak iegd_read(oal_file_t *file, char __user *buf, size_t count, UNUSED oal_loff_t *ppos) { return -ENOSYS; }
+
+oal_poll_t __weak iegd_poll(oal_file_t *file, struct poll_table_struct *wait) { return EPOLLERR; }
+
+void __weak iegd_async_flip_work_fn(oal_work_t *work) {}
+
+void __weak iegd_async_flip_shutdown(struct iegd_device *dev) {}
 
 /**
  * @brief Memory-map the IEGD device into user space.
@@ -120,7 +119,7 @@ ssize_t iegd_read(UNUSED oal_file_t *file, UNUSED char __user *buf, UNUSED size_
 s32 iegd_mmap(oal_file_t *filp, oal_vm_area_t *vma)
 {
 	struct iegd_file_private *iegd_priv = filp->private_data;
-	struct iegd_buffer_object *bo = NULL;
+	struct iegd_gpuvm *gpuvm = NULL;
 	u32 handle = 0;
 	int ret = 0;
 
@@ -134,26 +133,26 @@ s32 iegd_mmap(oal_file_t *filp, oal_vm_area_t *vma)
 
 	DBG("iegd: mmap operation - handle=0x%x\n", handle);
 
-	/* Look up the buffer object using the handle */
-	bo = iegd_idr_find_and_get(&iegd_priv->ppgtt.idr, handle, offsetof(struct iegd_buffer_object, refcount));
-	if (!bo) {
+	/* Look up the GPUVM using the handle */
+	gpuvm = iegd_idr_find_and_get(&iegd_priv->gpuvm_idr, handle, offsetof(struct iegd_gpuvm, refcount));
+	if (!gpuvm) {
 		ERR("iegd: Invalid buffer handle 0x%x for mmap\n", handle);
 		return -EINVAL;
 	}
 
-	if (!bo->buffer) {
-		ERR("iegd: Buffer object has no buffer for handle 0x%x\n", handle);
-		iegd_buffer_object_put(bo);
+	if (!gpuvm->bo) {
+		ERR("iegd: GPUVM has no buffer for handle 0x%x\n", handle);
+		iegd_gpuvm_put(gpuvm);
 		return -EINVAL;
 	}
 
 	/* Map the buffer into user space */
-	ret = mmap_buffer(vma, bo->buffer);
+	ret = mmap_buffer(vma, gpuvm->bo);
 	if (!ret) {
 		DBG("iegd: Successfully mapped buffer handle 0x%x\n", handle);
 	}
 
-	iegd_buffer_object_put(bo);
+	iegd_gpuvm_put(gpuvm);
 
 	return ret;
 }

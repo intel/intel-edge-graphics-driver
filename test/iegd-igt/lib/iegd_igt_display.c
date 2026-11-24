@@ -97,15 +97,15 @@ int iegd_igt_display_validate(int fd, const struct iegd_igt_display_expect *exp)
 	struct iegd_display_info info = {0};
 	int saved_errno = 0;
 
-	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info) != 0) {
+	if (iegd_igt_get_first_display(fd, &info) != 0) {
 		saved_errno = errno;
 		if (saved_errno == EINVAL) {
-			IEGD_IGT_SKIP("no active display to validate (GET_DISPLAY_INFO EINVAL)");
+			IEGD_IGT_SKIP("no active display to validate (GET_DISPLAY_LIST returned no displays)");
 		}
 		if (saved_errno == ENOTTY) {
-			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_GET_DISPLAY_INFO");
+			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_GET_DISPLAY_LIST");
 		}
-		IEGD_IGT_FAIL("GET_DISPLAY_INFO failed (errno=%d: %s)", saved_errno, IEGD_STRERR(saved_errno));
+		IEGD_IGT_FAIL("GET_DISPLAY_LIST failed (errno=%d: %s)", saved_errno, IEGD_STRERR(saved_errno));
 	}
 
 	/* Geometry invariants that hold for any programmed mode. */
@@ -117,15 +117,15 @@ int iegd_igt_display_validate(int fd, const struct iegd_igt_display_expect *exp)
 
 	if (exp) {
 		if (exp->width) {
-			IEGD_IGT_ASSERT_EQ(info.width, exp->width, "GET_DISPLAY_INFO width %u != expected %u", info.width,
+			IEGD_IGT_ASSERT_EQ(info.width, exp->width, "GET_DISPLAY_LIST width %u != expected %u", info.width,
 							   exp->width);
 		}
 		if (exp->height) {
-			IEGD_IGT_ASSERT(info.height >= exp->height, "GET_DISPLAY_INFO height %u below expected %u", info.height,
+			IEGD_IGT_ASSERT(info.height >= exp->height, "GET_DISPLAY_LIST height %u below expected %u", info.height,
 							exp->height);
 		}
 		if (exp->check_tiling) {
-			IEGD_IGT_ASSERT_EQ(info.tiling, exp->tiling, "GET_DISPLAY_INFO tiling %u != expected %u", info.tiling,
+			IEGD_IGT_ASSERT_EQ(info.tiling, exp->tiling, "GET_DISPLAY_LIST tiling %u != expected %u", info.tiling,
 							   exp->tiling);
 		}
 	}
@@ -226,7 +226,7 @@ int iegd_igt_scn_flip_storm(int fd, unsigned int iters)
 
 	ret = query_seq(fd, &after);
 	if (iegd_igt_flip_state_cleanup(fd, &state) != IEGD_IGT_RESULT_SUCCESS) {
-		IEGD_IGT_FAIL("FREE_BO failed on a scanout BO that should have been idle after the flip storm");
+		IEGD_IGT_FAIL("CLOSE_GPUVM failed on a scanout GPUVM that should have been idle after the flip storm");
 	}
 	if (ret < 0) {
 		IEGD_IGT_FAIL("WAIT_PAGE_FLIP QUERY (after) failed: %s", IEGD_STRERR(-ret));
@@ -307,7 +307,7 @@ int iegd_igt_scn_flip_pending(int fd)
 	}
 
 	/* Drain exactly as many completions as were actually queued (the second flip
-	 * only counts if it was also accepted), so cleanup never frees a live BO. */
+	 * only counts if it was also accepted), so cleanup never frees a live GPUVM. */
 	wb.pipe = 0;
 	wb.flags = 0;
 	wb.sequence = pre_seq + (ret == 0 ? 1 : 0);
@@ -361,9 +361,9 @@ int iegd_igt_scn_buf_exhaustion(int fd, unsigned int cap)
 	}
 
 	for (n = 0; n < cap; n++) {
-		struct iegd_alloc_bo alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
+		struct iegd_alloc_gpuvm alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
 
-		if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc) < 0) {
+		if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc) < 0) {
 			fail_errno = errno;
 			break;
 		}
@@ -381,16 +381,16 @@ int iegd_igt_scn_buf_exhaustion(int fd, unsigned int cap)
 	}
 
 	if (n == 0) {
-		/* Could not allocate even one scanout BO — no display / ioctl absent. */
+		/* Could not allocate even one scanout GPUVM — no display / ioctl absent. */
 		free(handles);
 		if (fail_errno == ENOTTY) {
-			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_ALLOC_BO");
+			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_ALLOC_GPUVM");
 		}
-		IEGD_IGT_SKIP("no scanout BO could be allocated (errno=%d)", fail_errno);
+		IEGD_IGT_SKIP("no scanout GPUVM could be allocated (errno=%d)", fail_errno);
 	}
 
 	if (n < cap) {
-		iegd_igt_info("scanout allocation exhausted after %u BOs (errno=%d: %s)", n, fail_errno,
+		iegd_igt_info("scanout allocation exhausted after %u GPUVMs (errno=%d: %s)", n, fail_errno,
 					  IEGD_STRERR(fail_errno));
 		/* A graceful, sane failure code is required — not a crash/garbage.
 		 * The driver may report memory exhaustion (ENOMEM/ENOSPC/EINVAL) or a
@@ -402,49 +402,49 @@ int iegd_igt_scn_buf_exhaustion(int fd, unsigned int cap)
 		}
 	} else {
 		for (unsigned int i = 0; i < n; i++) {
-			struct iegd_bo_handle boh = {.handle = handles[i]};
+			struct iegd_close_gpuvm boh = {.handle = handles[i]};
 
-			if (ioctl(fd, IEGD_IOCTL_FREE_BO, &boh) != 0) {
-				iegd_igt_warn("FREE_BO handle=%u failed at safety cap (errno=%d: %s)", handles[i], errno,
+			if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh) != 0) {
+				iegd_igt_warn("CLOSE_GPUVM handle=%u failed at safety cap (errno=%d: %s)", handles[i], errno,
 							  IEGD_STRERR(errno));
 				cleanup_failures++;
 			}
 		}
 		free(handles);
 		if (cleanup_failures != 0) {
-			IEGD_IGT_FAIL("%d scanout BO cleanup operations failed at safety cap", cleanup_failures);
+			IEGD_IGT_FAIL("%d scanout GPUVM cleanup operations failed at safety cap", cleanup_failures);
 		}
 		IEGD_IGT_SKIP("scanout allocation did not reach a driver rejection before safety cap=%u", cap);
 	}
 
 	/* Free everything, then prove a fresh allocation recovers. */
 	for (unsigned int i = 0; i < n; i++) {
-		struct iegd_bo_handle boh = {.handle = handles[i]};
+		struct iegd_close_gpuvm boh = {.handle = handles[i]};
 
-		if (ioctl(fd, IEGD_IOCTL_FREE_BO, &boh) != 0) {
-			iegd_igt_warn("FREE_BO handle=%u failed (errno=%d: %s)", handles[i], errno, IEGD_STRERR(errno));
+		if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh) != 0) {
+			iegd_igt_warn("CLOSE_GPUVM handle=%u failed (errno=%d: %s)", handles[i], errno, IEGD_STRERR(errno));
 			cleanup_failures++;
 		}
 	}
 	if (cleanup_failures != 0) {
 		free(handles);
-		IEGD_IGT_FAIL("%d scanout BO cleanup operations failed after exhaustion", cleanup_failures);
+		IEGD_IGT_FAIL("%d scanout GPUVM cleanup operations failed after exhaustion", cleanup_failures);
 	}
 
 	{
-		struct iegd_alloc_bo again = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
+		struct iegd_alloc_gpuvm again = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
 
-		if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &again) < 0) {
-			iegd_igt_warn("recovery ALLOC_BO failed after freeing all (errno=%d: %s)", errno, IEGD_STRERR(errno));
+		if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &again) < 0) {
+			iegd_igt_warn("recovery ALLOC_GPUVM failed after freeing all (errno=%d: %s)", errno, IEGD_STRERR(errno));
 			free(handles);
 			IEGD_IGT_FAIL("scanout allocation did not recover after exhaustion");
 		}
 		{
-			struct iegd_bo_handle boh = {.handle = again.handle};
+			struct iegd_close_gpuvm boh = {.handle = again.handle};
 
-			if (ioctl(fd, IEGD_IOCTL_FREE_BO, &boh) != 0) {
+			if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh) != 0) {
 				free(handles);
-				IEGD_IGT_FAIL("recovery FREE_BO failed (errno=%d: %s)", errno, IEGD_STRERR(errno));
+				IEGD_IGT_FAIL("recovery CLOSE_GPUVM failed (errno=%d: %s)", errno, IEGD_STRERR(errno));
 			}
 		}
 	}
@@ -455,9 +455,9 @@ int iegd_igt_scn_buf_exhaustion(int fd, unsigned int cap)
 
 cleanup_fail:
 	for (unsigned int i = 0; i < n; i++) {
-		struct iegd_bo_handle boh = {.handle = handles[i]};
+		struct iegd_close_gpuvm boh = {.handle = handles[i]};
 
-		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &boh);
+		(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 	}
 	free(handles);
 	IEGD_IGT_FAIL("scanout exhaustion returned an unexpected error code");
@@ -465,30 +465,30 @@ cleanup_fail:
 
 int iegd_igt_scn_free_in_use(int fd)
 {
-	struct iegd_alloc_bo alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
-	struct iegd_alloc_bo replacement = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
+	struct iegd_alloc_gpuvm alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
+	struct iegd_alloc_gpuvm replacement = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
 	struct iegd_page_flip flip = {0};
 	struct iegd_page_flip_wait wb = {0};
 	struct iegd_display_info info = {0};
-	struct iegd_bo_handle boh = {0};
+	struct iegd_close_gpuvm boh = {0};
 	u64 pre_seq = 0;
 	int free_ret = 0;
 	int free_errno = 0;
 	int ret = 0;
 
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc) < 0) {
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc) < 0) {
 		int e = errno;
 
 		if (e == ENOTTY) {
-			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_ALLOC_BO");
+			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_ALLOC_GPUVM");
 		}
-		IEGD_IGT_SKIP("could not allocate scanout BO (errno=%d: %s)", e, IEGD_STRERR(e));
+		IEGD_IGT_SKIP("could not allocate scanout GPUVM (errno=%d: %s)", e, IEGD_STRERR(e));
 	}
 
 	ret = query_seq(fd, &pre_seq);
 	if (ret < 0) {
 		boh.handle = alloc.handle;
-		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &boh);
+		(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 		if (ret == -ENOTTY) {
 			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_WAIT_PAGE_FLIP");
 		}
@@ -500,8 +500,8 @@ int iegd_igt_scn_free_in_use(int fd)
 		int e = errno;
 
 		boh.handle = alloc.handle;
-		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &boh);
-		IEGD_IGT_FAIL("PAGE_FLIP to scanout BO failed (errno=%d: %s)", e, IEGD_STRERR(e));
+		(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
+		IEGD_IGT_FAIL("PAGE_FLIP to scanout GPUVM failed (errno=%d: %s)", e, IEGD_STRERR(e));
 	}
 	wb.pipe = 0;
 	wb.flags = 0;
@@ -510,46 +510,46 @@ int iegd_igt_scn_free_in_use(int fd)
 		int e = errno;
 
 		boh.handle = alloc.handle;
-		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &boh);
+		(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 		IEGD_IGT_FAIL("WAIT_PAGE_FLIP after flip failed (errno=%d: %s)", e, IEGD_STRERR(e));
 	}
 	{
 		char line[512] = {0};
 
 		/* The plane-config line the kernel emits when it actually programs the
-		 * scanout surface — corroborates the BO is genuinely live on pipe 0
+		 * scanout surface — corroborates the GPUVM is genuinely live on pipe 0
 		 * before we try to free it. */
 		if (iegd_igt_dmesg_find("Configuring plane for pipe 0", line, sizeof(line)) == IEGD_IGT_RESULT_SUCCESS) {
 			iegd_igt_info("active scanout confirmed live: dmesg=%s", line);
 		}
 	}
 
-	/* The BO is now the live scanout framebuffer — free its handle. */
+	/* The GPUVM is now the live scanout framebuffer — free its handle. */
 	boh.handle = alloc.handle;
-	free_ret = ioctl(fd, IEGD_IOCTL_FREE_BO, &boh);
+	free_ret = ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 	free_errno = errno;
 	if (free_ret != 0 && free_errno != EBUSY) {
-		IEGD_IGT_FAIL("FREE_BO on in-use scanout returned errno=%d (%s); expected 0 or EBUSY", free_errno,
+		IEGD_IGT_FAIL("CLOSE_GPUVM on in-use scanout returned errno=%d (%s); expected 0 or EBUSY", free_errno,
 					  IEGD_STRERR(free_errno));
 	}
 	iegd_igt_info("freed active scanout handle=%u (ret=%d errno=%d)", alloc.handle, free_ret,
 				  free_ret == 0 ? 0 : free_errno);
 
 	/* Driver must remain responsive after the active handle is released. */
-	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info) < 0) {
-		IEGD_IGT_FAIL("GET_DISPLAY_INFO failed after freeing in-use scanout (errno=%d: %s)", errno, IEGD_STRERR(errno));
+	if (iegd_igt_get_first_display(fd, &info) < 0) {
+		IEGD_IGT_FAIL("GET_DISPLAY_LIST failed after freeing in-use scanout (errno=%d: %s)", errno, IEGD_STRERR(errno));
 	}
 
-	/* Allocate and present a replacement BO to prove the live scanout reference
+	/* Allocate and present a replacement GPUVM to prove the live scanout reference
 	 * survived handle removal and the pipeline can transition away from it. */
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &replacement) < 0) {
-		IEGD_IGT_FAIL("replacement scanout allocation failed after freeing active BO (errno=%d: %s)", errno,
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &replacement) < 0) {
+		IEGD_IGT_FAIL("replacement scanout allocation failed after freeing active GPUVM (errno=%d: %s)", errno,
 					  IEGD_STRERR(errno));
 	}
 	ret = query_seq(fd, &pre_seq);
 	if (ret < 0) {
 		boh.handle = replacement.handle;
-		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &boh);
+		(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 		IEGD_IGT_FAIL("replacement WAIT_PAGE_FLIP QUERY failed: %s", IEGD_STRERR(-ret));
 	}
 	flip = (struct iegd_page_flip){0};
@@ -558,7 +558,7 @@ int iegd_igt_scn_free_in_use(int fd)
 		int e = errno;
 
 		boh.handle = replacement.handle;
-		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &boh);
+		(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 		IEGD_IGT_FAIL("replacement PAGE_FLIP failed (errno=%d: %s)", e, IEGD_STRERR(e));
 	}
 	wb = (struct iegd_page_flip_wait){0};
@@ -568,14 +568,14 @@ int iegd_igt_scn_free_in_use(int fd)
 		int e = errno;
 
 		boh.handle = replacement.handle;
-		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &boh);
+		(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 		IEGD_IGT_FAIL("replacement WAIT_PAGE_FLIP failed (errno=%d: %s)", e, IEGD_STRERR(e));
 	}
 	IEGD_IGT_ASSERT_EQ(wb.sequence, pre_seq + 1, "replacement flip did not advance the sequence");
 	{
 		char line[512] = {0};
 
-		/* Confirms the pipeline genuinely reprogrammed the plane to the new BO,
+		/* Confirms the pipeline genuinely reprogrammed the plane to the new GPUVM,
 		 * not just that the ioctl calls returned success. */
 		if (iegd_igt_dmesg_find("Configuring plane for pipe 0", line, sizeof(line)) == IEGD_IGT_RESULT_SUCCESS) {
 			iegd_igt_info("replacement scanout confirmed live: dmesg=%s", line);
@@ -585,8 +585,8 @@ int iegd_igt_scn_free_in_use(int fd)
 		IEGD_IGT_FAIL("GET_INFO failed after replacement flip (errno=%d: %s)", errno, IEGD_STRERR(errno));
 	}
 	boh.handle = replacement.handle;
-	if (ioctl(fd, IEGD_IOCTL_FREE_BO, &boh) < 0 && errno != EBUSY) {
-		IEGD_IGT_FAIL("replacement FREE_BO failed (errno=%d: %s)", errno, IEGD_STRERR(errno));
+	if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh) < 0 && errno != EBUSY) {
+		IEGD_IGT_FAIL("replacement CLOSE_GPUVM failed (errno=%d: %s)", errno, IEGD_STRERR(errno));
 	}
 	return IEGD_IGT_RESULT_SUCCESS;
 }

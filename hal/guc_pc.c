@@ -25,8 +25,8 @@
 #include "buffer.h"
 #include "iegd.h"
 #include "guc_pc.h"
-#include "regs/xe_gt_regs.h"
-#include "regs/xe_display_regs.h"
+#include "regs/cmn_gt_regs.h"
+#include "regs/cmn_display_regs.h"
 
 /* -------------------------------------------------------------------------
  * Frequency encoding (matches Xe xe_guc_pc.c)
@@ -96,7 +96,10 @@ u32 iegd_guc_pc_get_cur_freq(struct iegd_device *dev)
 {
 	u32 val = 0;
 
-	force_wake_get(dev, XE_GT_TYPE_MAIN);
+	if (force_wake_get(dev, XE_GT_TYPE_MAIN)) {
+		oal_warn("iegd: cur_freq forcewake failed\n");
+		return 0;
+	}
 	val = mmio_read32(dev->mmio_base, RPNSWREQ);
 	force_wake_put(dev, XE_GT_TYPE_MAIN);
 
@@ -190,7 +193,7 @@ static int slpc_get_policy_freq(struct iegd_device *dev, u32 mask, u32 *freq_mhz
 	u32 val = 0;
 	int ret = 0;
 
-	if (!dev->guc.slpc_bo) {
+	if (!dev->guc.slpc_buf) {
 		return -ENODEV;
 	}
 
@@ -199,7 +202,7 @@ static int slpc_get_policy_freq(struct iegd_device *dev, u32 mask, u32 *freq_mhz
 		return ret;
 	}
 
-	base = (const u8 *)BUFFER_VIRT_ADDR(dev->guc.slpc_bo);
+	base = (const u8 *)BUFFER_VIRT_ADDR(dev->guc.slpc_buf);
 	val = READ_ONCE(*(const u32 *)(base + SLPC_TASK_STATE_FREQ_OFFSET));
 	*freq_mhz = decode_freq(REG_FIELD_GET(mask, val));
 	return 0;

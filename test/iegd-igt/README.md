@@ -71,6 +71,11 @@ run-tests.sh
 - `awk`, `sed`, `grep` — standard POSIX tools used by `run-tests.sh` (present on all Linux systems)
 - IEGD kernel module loaded and `/dev/iegd` present — required at runtime to run tests against the driver
 
+The `ggtt_format` test runs without a loaded driver. It checks a userspace
+reference PTE format defined in `testcases/ggtt_tgl_pte.h`; it does not compile
+driver `.c` files or exercise the driver's encoder. Driver encoder behavior
+requires a kernel-side test or an exposed driver interface.
+
 ## Manual Execution Procedure
 
 ```text

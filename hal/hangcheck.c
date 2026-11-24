@@ -37,7 +37,7 @@
 #include "guc_ct.h"
 #include "hal.h"
 #include "mocs.h"
-#include "regs/xe_guc_regs.h"
+#include "regs/cmn_guc_regs.h"
 
 /* ── wedged state ─────────────────────────────────────────────────── */
 
@@ -244,7 +244,10 @@ static int iegd_gt_bringup(struct iegd_device *dev)
 	 * the reference — the hardware grip we take here stays asserted until
 	 * our matching put below.
 	 */
-	force_wake_get(dev, XE_GT_TYPE_MAIN);
+	ret = force_wake_get(dev, XE_GT_TYPE_MAIN);
+	if (ret) {
+		return ret;
+	}
 
 	/*
 	 * Step 2: Re-program PAT + MOCS on main GT.  GDRST clears these
@@ -255,15 +258,18 @@ static int iegd_gt_bringup(struct iegd_device *dev)
 	mocs_init(dev, XE_GT_TYPE_MAIN);
 
 	/*
-	 * Step 3: GGTT TLB invalidate.  GT reset clears engine TLB state but
-	 * not the GuC's GGTT TLB; flush it explicitly via the Xe2+ descriptor
-	 * pair.  Use the helper `ggtt_invalidate_tlb()` which performs the
-	 * descriptor write and polls DESC0.VALID for completion.  Force the
-	 * dirty flag so the helper does not early-out -- after a GT reset we
-	 * must flush unconditionally regardless of pending PTE-write state.
+	 * Step 3: GGTT TLB invalidate. GT reset clears engine TLB state but
+	 * not the GuC's GGTT TLB; use `ggtt_invalidate_tlb()` to run the
+	 * platform-specific invalidation sequence. Force the dirty flag so
+	 * the helper does not early-out -- after a GT reset we must flush
+	 * unconditionally regardless of pending PTE-write state.
 	 */
 	oal_atomic_set(&dev->ggtt.tlb_invalidation, 1);
-	ggtt_invalidate_tlb(&dev->ggtt);
+	ret = ggtt_invalidate_tlb(&dev->ggtt);
+	if (ret) {
+		force_wake_put(dev, XE_GT_TYPE_MAIN);
+		return ret;
+	}
 
 	/*
 	 * Step 4: Re-partition WOPCM.  iegd_wopcm_init() handles the
@@ -283,7 +289,12 @@ static int iegd_gt_bringup(struct iegd_device *dev)
 	 * registers; without re-programming, GuC's CT bring-up will time
 	 * out (-110) because GuC cannot drive the engines in legacy mode.
 	 */
-	iegd_hw_engines_restart(dev);
+	ret = iegd_hw_engines_restart(dev);
+	if (ret) {
+		force_wake_put(dev, XE_GT_TYPE_MAIN);
+		ERR("iegd: engine restart failed (%d)\n", ret);
+		return ret;
+	}
 
 	/* Step 6: Reload GuC firmware */
 	ret = iegd_guc_reload(dev);
@@ -401,7 +412,12 @@ static void gt_reset_work_fn(oal_work_t *work)
 	 * picks up where it left off.  Banned queues (the hang culprit)
 	 * are skipped — their fences were already cancelled.
 	 */
-	iegd_guc_replay_inflight(dev);
+	ret = iegd_guc_replay_inflight(dev);
+	if (ret) {
+		ERR("iegd: GT replay failed (%d) — declaring wedged\n", ret);
+		iegd_device_declare_wedged(dev);
+		goto out;
+	}
 
 	INFO("iegd: GT reset complete — GuC + CT restored\n");
 
@@ -492,7 +508,16 @@ static void wedge_recovery_work_fn(oal_work_t *work)
 	 * survived the reset.  Must come after wedged.flag is cleared so
 	 * the re-registration CT messages aren't rejected.
 	 */
-	iegd_guc_replay_inflight(dev);
+	ret = iegd_guc_replay_inflight(dev);
+	if (ret) {
+		ERR("iegd: wedge recovery replay failed (%d) — staying wedged\n", ret);
+		/* Restore the wedge without scheduling another recovery attempt. */
+		oal_atomic_set(&dev->wedged.flag, 1);
+		oal_mutex_lock(&dev->guc.submission_state.guc_id_lock);
+		oal_idr_for_each_entry(&dev->guc.submission_state.exec_queue_lookup, q, id) { set_exec_queue_wedged(q); }
+		oal_mutex_unlock(&dev->guc.submission_state.guc_id_lock);
+		goto out;
+	}
 
 	INFO("iegd: wedge recovery complete — device restored\n");
 
@@ -699,8 +724,8 @@ bool iegd_hangcheck_queue_guc_reset(struct iegd_device *dev, u32 guc_id, const c
 
 	oal_mutex_lock(&dev->guc.submission_state.guc_id_lock);
 	q = oal_idr_find(&dev->guc.submission_state.exec_queue_lookup, guc_id);
-	if (q) {
-		iegd_exec_queue_get(q);
+	if (q && !oal_kref_get_unless_zero(&q->refcount)) {
+		q = NULL;
 	}
 	oal_mutex_unlock(&dev->guc.submission_state.guc_id_lock);
 

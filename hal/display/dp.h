@@ -12,6 +12,7 @@
 #include "iegd_display_caps.h"
 
 /* DP Link Rates */
+#define DP_LINK_RATE_1620 162000 /* 1.62 Gbps (RBR)  */
 #define DP_LINK_RATE_2700 270000 /* 2.7 Gbps  (HBR)  */
 #define DP_LINK_RATE_5400 540000 /* 5.4 Gbps (HBR2) */
 
@@ -77,7 +78,14 @@ struct dp_link_config
  *
  * Return: 0 on success, negative on failure
  */
-int dp_aux_init(u8 port);
+int dp_aux_init(struct iegd_device *iegd_dev, u8 port);
+
+/**
+ * dp_aux_fini - Release AUX channel power for a port
+ * @iegd_dev: Device context owning the AUX channel.
+ * @port: DDI port number
+ */
+void dp_aux_fini(struct iegd_device *iegd_dev, u8 port);
 
 /**
  * dp_aux_xfer - Execute one AUX channel transaction
@@ -96,7 +104,8 @@ int dp_aux_init(u8 port);
  *   I2C:    Number of bytes copied to recv buffer (including reply code) on success,
  *           negative errno on hardware error
  */
-int dp_aux_xfer(u8 port, enum dp_aux_protocol protocol, const u8 *send, int send_bytes, u8 *recv, int recv_size);
+int dp_aux_xfer(struct iegd_device *iegd_dev, u8 port, enum dp_aux_protocol protocol, const u8 *send, int send_bytes,
+				u8 *recv, int recv_size);
 
 /**
  * dp_aux_read - Read from DP AUX channel
@@ -107,7 +116,7 @@ int dp_aux_xfer(u8 port, enum dp_aux_protocol protocol, const u8 *send, int send
  *
  * Return: Number of bytes read on success, negative on failure
  */
-int dp_aux_read(u8 port, u32 addr, u8 *buffer, size_t size);
+int dp_aux_read(struct iegd_device *iegd_dev, u8 port, u32 addr, u8 *buffer, size_t size);
 
 /**
  * dp_aux_write - Write to DP AUX channel
@@ -118,7 +127,7 @@ int dp_aux_read(u8 port, u32 addr, u8 *buffer, size_t size);
  *
  * Return: Number of bytes written on success, negative on failure
  */
-int dp_aux_write(u8 port, u32 addr, const u8 *buffer, size_t size);
+int dp_aux_write(struct iegd_device *iegd_dev, u8 port, u32 addr, const u8 *buffer, size_t size);
 
 /**
  * dp_read_dpcd - Read DisplayPort Configuration Data
@@ -129,7 +138,7 @@ int dp_aux_write(u8 port, u32 addr, const u8 *buffer, size_t size);
  *
  * Return: 0 on success, negative on failure
  */
-int dp_read_dpcd(u8 port, u8 *dpcd);
+int dp_read_dpcd(struct iegd_device *iegd_dev, u8 port, u8 *dpcd);
 
 /**
  * dp_log_sink_diag - Dump sink-side panel/link readiness DPCD bytes
@@ -140,7 +149,7 @@ int dp_read_dpcd(u8 port, u8 *dpcd);
  * LANE2_3_STATUS, LANE_ALIGN_STATUS, SINK_STATUS) and prints them via DBG.
  * Read-only; safe to call from any context that may issue AUX traffic.
  */
-void dp_log_sink_diag(u8 port, const char *tag);
+void dp_log_sink_diag(struct iegd_device *iegd_dev, u8 port, const char *tag);
 
 /**
  * dp_wait_sink_port0_in_sync - Poll SINK_STATUS until sink main-stream receiver locks
@@ -157,7 +166,7 @@ void dp_log_sink_diag(u8 port, const char *tag);
  * after a cold D3 recovery.  Add a 500 ms quiet delay before calling to avoid
  * flooding AUX during the monitor's init window.
  */
-int dp_wait_sink_port0_in_sync(u8 port, unsigned int timeout_ms);
+int dp_wait_sink_port0_in_sync(struct iegd_device *iegd_dev, u8 port, unsigned int timeout_ms);
 
 /**
  * dp_get_max_link_rate_cached - Derive max link rate from a cached DPCD byte
@@ -186,41 +195,49 @@ void dp_get_max_lane_count_cached(u8 lane_byte, u8 *max_lanes, bool *enhanced_fr
  *
  * Return: 0 on success, negative on failure
  */
-int dp_configure_link(const struct dp_link_config *config);
+int dp_configure_link(struct iegd_device *iegd_dev, const struct dp_link_config *config);
 
 /**
  * dp_link_training_clock_recovery - Perform clock recovery phase
+ * @iegd_dev: Device context owning the PHY
  * @config: Link configuration
  *
  * First phase of link training - achieves clock recovery.
  *
  * Return: DP_TRAINING_SUCCESS or error code
  */
-enum dp_training_status dp_link_training_clock_recovery(struct dp_link_config *config);
+enum dp_training_status dp_link_training_clock_recovery(struct iegd_device *iegd_dev, struct dp_link_config *config);
 
 /**
  * dp_link_training_channel_eq - Perform channel equalization phase
+ * @iegd_dev: Device context owning the PHY
  * @config: Link configuration
  *
  * Second phase of link training - achieves channel equalization.
  *
  * Return: DP_TRAINING_SUCCESS or error code
  */
-enum dp_training_status dp_link_training_channel_eq(struct dp_link_config *config);
+enum dp_training_status dp_link_training_channel_eq(struct iegd_device *iegd_dev, struct dp_link_config *config);
 
 /**
  * dp_link_training - Perform full DP link training
+ * @iegd_dev: Device context owning the PHY.
  * @config: Link configuration (updated with actual trained values)
  *
  * Performs complete link training sequence:
- * 1. Read DPCD
- * 2. Determine link capabilities
+ * 1. Read DPCD and determine link capabilities, unless @config->dpcd_done
+ *    is already set (re-entry after a PHY reprogram or rate fallback)
+ * 2. Program LINK_BW_SET / LANE_COUNT_SET on the sink
  * 3. Clock recovery training
  * 4. Channel equalization training
  *
+ * If the sink reports a link rate other than @config->phy_link_rate, sets
+ * @config->dpcd_done and returns DP_TRAINING_FAILED_CR so the caller can
+ * reprogram the PHY before retrying.
+ *
  * Return: DP_TRAINING_SUCCESS or error code
  */
-enum dp_training_status dp_link_training(struct dp_link_config *config);
+enum dp_training_status dp_link_training(struct iegd_device *iegd_dev, struct dp_link_config *config);
 
 /**
  * dp_set_training_pattern - Set DP training pattern
@@ -229,7 +246,7 @@ enum dp_training_status dp_link_training(struct dp_link_config *config);
  *
  * Return: 0 on success, negative on failure
  */
-int dp_set_training_pattern(u8 port, u8 pattern);
+int dp_set_training_pattern(struct iegd_device *iegd_dev, u8 port, u8 pattern);
 
 /**
  * dp_get_link_status - Read link status from sink
@@ -240,7 +257,7 @@ int dp_set_training_pattern(u8 port, u8 pattern);
  *
  * Return: 0 on success, negative on failure
  */
-int dp_get_link_status(u8 port, u8 *link_status);
+int dp_get_link_status(struct iegd_device *iegd_dev, u8 port, u8 *link_status);
 
 /**
  * dp_check_clock_recovery - Check if clock recovery is achieved
@@ -281,10 +298,9 @@ int dp_adjust_link_config(struct dp_link_config *config, const u8 *link_status);
  * DPCD, puts the sink into D3 standby, clears DP_TP_CTL ENABLE, and
  * zeros the DP-specific transcoder registers (TRANS_MSA_MISC, M/N/TU).
  *
- * The caller is responsible for the subsequent hardware teardown:
- * disable_pipe_and_transcoder(), disable_transcoder_clock(),
- * disable_ddi_buf(), phy_disable(), and power well disable.
+ * The caller is responsible for disabling the pipe/transcoder and DDI buffer
+ * first, then the transcoder clock, DDI IO power, and PHY/PLL.
  */
-void dp_disable(u8 port, u8 pipe);
+void dp_disable(struct iegd_device *iegd_dev, u8 port, u8 pipe);
 
 #endif /* _DISPLAY_DP_H_ */

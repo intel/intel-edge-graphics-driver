@@ -5,12 +5,12 @@
 
 /**
  * @file sec_privilege.c
- * @brief Security privilege check for SET_MODE.
+ * @brief Security privilege check for /dev/iegd device node access.
  *
  * @par Subtest Inventory
- * | ## | Pri | Subtest Function Name                                        | Verifies                               |
- * |----|-----|--------------------------------------------------------------|----------------------------------------|
- * | 01 | P2  | subtest_set_mode_access_denied                               | non-root SET_MODE -> EACCES            |
+ * | ## | Pri | Subtest Function Name                                         | Verifies                               |
+ * |----|-----|---------------------------------------------------------------|----------------------------------------|
+ * | 01 | P2  | subtest_01_device_node_access_denied                          | non-root open(R/W/RW) -> EACCES        |
  */
 
 #include "iegd_igt_core.h"
@@ -36,15 +36,16 @@
  *   1. Calls setgroups(0, NULL) to clear all supplementary groups.
  *   2. Calls setresgid() to become gid=NOBODY_GID.
  *   3. Calls setresuid() to become uid=NOBODY_UID.
- *   4. Attempts open(device_path, O_RDWR).
+ *   4. Attempts open(device_path, flags).
  *   5. Writes the open() errno (0 on success, -1 on setresuid/setresgid failure)
  *      to a pipe and exits.
  *
+ * @param flags           Access mode passed to open() (O_RDONLY, O_WRONLY, or O_RDWR)
  * @param open_errno_out  Output: errno from open() in child (0 = unexpectedly succeeded,
  *                        -1 = privilege drop failed — treat as SKIP)
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int try_open_as_nobody(int *open_errno_out)
+static int try_open_as_nobody(int flags, int *open_errno_out)
 {
 	int pipefd[2];
 	pid_t pid = 0;
@@ -84,7 +85,7 @@ static int try_open_as_nobody(int *open_errno_out)
 			_exit(1);
 		}
 
-		open_ret = open(dev_path, O_RDWR);
+		open_ret = open(dev_path, flags);
 		open_err = errno;
 		if (open_ret >= 0) {
 			close(open_ret);
@@ -123,34 +124,43 @@ static int try_open_as_nobody(int *open_errno_out)
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 /* ------------------------------------------------------------------ */
-/* TC-SEC-03: SET_MODE inaccessible without device node access          */
+/* TC-SEC-03: ioctls inaccessible without device node access           */
 /* ------------------------------------------------------------------ */
 
 /**
- * @brief TC-SEC-03: Unprivileged process cannot open /dev/iegd to call SET_MODE.
+ * @brief TC-SEC-03: Unprivileged process cannot open /dev/iegd to issue any ioctl.
  *
  * Verifies that a process with no access to the device node (uid=65534,
  * no video group membership) cannot open /dev/iegd at all — gated by
- * device node DAC (RA-01).
+ * device node DAC (RA-01). The ioctl path does not check the file's open
+ * mode, so read-only, write-only, and read-write opens must all be denied.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_set_mode_access_denied(void)
+static int subtest_01_device_node_access_denied(void)
 {
-	int open_errno = 0;
-	int ret = try_open_as_nobody(&open_errno);
+	static const struct
+	{
+		int flags;
+		const char *name;
+	} modes[] = {{O_RDONLY, "O_RDONLY"}, {O_WRONLY, "O_WRONLY"}, {O_RDWR, "O_RDWR"}};
 
-	if (ret != IEGD_IGT_RESULT_SUCCESS) {
-		return ret;
+	for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+		int open_errno = 0;
+		int ret = try_open_as_nobody(modes[i].flags, &open_errno);
+
+		if (ret != IEGD_IGT_RESULT_SUCCESS) {
+			return ret;
+		}
+
+		IEGD_IGT_ASSERT_EQ(open_errno, EACCES,
+						   "TC-SEC-03 FAIL: expected EACCES opening %s %s as uid=%u, got errno=%d (%s) — "
+						   "check device node permissions (expected crw-rw---- root:video or equivalent)",
+						   iegd_igt_device_path(), modes[i].name, NOBODY_UID, open_errno, IEGD_STRERR(open_errno));
 	}
 
-	IEGD_IGT_ASSERT_EQ(open_errno, EACCES,
-					   "TC-SEC-03 FAIL: expected EACCES opening %s as uid=%u, got errno=%d (%s) — "
-					   "check device node permissions (expected crw-rw---- root:video or equivalent)",
-					   iegd_igt_device_path(), NOBODY_UID, open_errno, IEGD_STRERR(open_errno));
-
-	iegd_igt_info("TC-SEC-03 PASS: open(%s) correctly denied with EACCES for uid=%u", iegd_igt_device_path(),
-				  NOBODY_UID);
+	iegd_igt_info("TC-SEC-03 PASS: open(%s) denied with EACCES for O_RDONLY, O_WRONLY, and O_RDWR as uid=%u",
+				  iegd_igt_device_path(), NOBODY_UID);
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
@@ -162,9 +172,9 @@ int main(int argc, char **argv)
 {
 	static const struct iegd_igt_subtest subtests[1] = {
 		{
-			.name = "set-mode-access-denied",
-			.description = "TC-SEC-03: SET_MODE inaccessible to unprivileged users via device node DAC",
-			.run = subtest_set_mode_access_denied,
+			.name = "subtest_01_device_node_access_denied",
+			.description = "TC-SEC-03: ioctls inaccessible to unprivileged users via device node DAC",
+			.run = subtest_01_device_node_access_denied,
 		},
 	};
 

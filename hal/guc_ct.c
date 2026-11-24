@@ -26,7 +26,7 @@
 #include "guc_ct.h"
 #include "guc.h"
 #include "exec_types.h"
-#include "regs/xe_guc_regs.h"
+#include "regs/cmn_guc_regs.h"
 #include "exec_internal.h"
 #include "hangcheck.h"
 
@@ -424,40 +424,41 @@ void iegd_guc_ct_irq_handler(struct iegd_device *dev)
 int iegd_ct_init(struct iegd_device *dev)
 {
 	struct iegd_ct *ct = &dev->ct;
-	struct iegd_buffer *bo = NULL;
+	struct iegd_buffer_object *buf = NULL;
 	int ret = 0;
 
 	OAL_BUILD_BUG_ON(sizeof(struct guc_ct_buffer_desc) != 64);
 	OAL_BUILD_BUG_ON(CT_TOTAL_SIZE % PAGE_SIZE);
 
-	bo = alloc_buffer(dev, CT_TOTAL_SIZE, PAGE_SIZE, false);
-	if (oal_is_err(bo)) {
+	buf = alloc_buffer(dev, CT_TOTAL_SIZE, PAGE_SIZE, false);
+	if (oal_is_err(buf)) {
 		ERR("CT: failed to alloc CT buffer\n");
-		return oal_ptr_err(bo);
+		return (int)oal_ptr_err(buf);
 	}
 
 	/* Map CPU-side virtual address */
-	if (!vmap_buffer(bo)) {
+	if (!vmap_buffer(buf)) {
 		ERR("CT: failed to vmap CT buffer\n");
 		ret = -ENOMEM;
 		goto err_free;
 	}
 
 	/* Bind CT buffer into GGTT */
-	if (!bind_buffer_to_ggtt(&dev->ggtt, bo)) {
+	if (!bind_buffer_to_ggtt(&dev->ggtt, buf)) {
 		ERR("CT: failed to bind CT buffer to GGTT\n");
 		ret = -ENOMEM;
 		goto err_free;
 	}
 
-	ct->bo = bo;
-	ct->ggtt_addr = (u32)BUFFER_GGTT_ADDR(bo);
+	ct->buf = buf;
+	ct->ggtt_addr = (u32)BUFFER_GGTT_ADDR(buf);
 	ct->enabled = false;
 	oal_mutex_init(&ct->ct_lock);
 	ct->fence_seqno = 0;
 	ct->fast_seqno = 0;
 	oal_idr_init(&ct->fence_lookup);
 	oal_atomic_set(&ct->sched_done_ctx_id, -1);
+	oal_mutex_init(&ct->sched_done_lock);
 	oal_init_waitqueue_head(&ct->g2h_wq);
 	oal_init_work(&ct->g2h_worker, g2h_work_func);
 
@@ -466,14 +467,14 @@ int iegd_ct_init(struct iegd_device *dev)
 	return 0;
 
 err_free:
-	free_buffer(bo);
+	free_buffer(buf);
 	return ret;
 }
 
 /* ct_init_descriptors() - Zero the CT buffer and set up H2G/G2H channel state */
 static void ct_init_descriptors(struct iegd_ct *ct)
 {
-	u8 *base = BUFFER_VIRT_ADDR(ct->bo);
+	u8 *base = BUFFER_VIRT_ADDR(ct->buf);
 
 	/* Zero entire buffer (descriptors + rings) */
 	memset(base, 0, CT_TOTAL_SIZE);
@@ -582,7 +583,7 @@ static int ct_control_toggle(struct iegd_device *dev, bool enable)
 /*
  * iegd_ct_enable() - Initialize and enable CT communication
  *
- * @dev: the iegd device (must have ct.bo allocated via iegd_ct_init)
+ * @dev: the iegd device (must have ct.buf allocated via iegd_ct_init)
  *
  * Brings up the CT channel in three phases:
  *  1. Zero the shared buffer and initialize H2G/G2H descriptor state
@@ -1429,13 +1430,13 @@ void iegd_ct_stop(struct iegd_device *dev)
  * @dev: the iegd device
  *
  * Marks CT as disabled, unbinds the CT buffer from GGTT, and frees it.
- * Safe to call if iegd_ct_init() was never called (ct->bo == NULL).
+ * Safe to call if iegd_ct_init() was never called (ct->buf == NULL).
  */
 void iegd_ct_fini(struct iegd_device *dev)
 {
 	struct iegd_ct *ct = &dev->ct;
 
-	if (!ct->bo) {
+	if (!ct->buf) {
 		return;
 	}
 
@@ -1449,10 +1450,11 @@ void iegd_ct_fini(struct iegd_device *dev)
 	 */
 	oal_cancel_work_sync(&ct->g2h_worker);
 
+	oal_mutex_destroy(&ct->sched_done_lock);
 	oal_mutex_destroy(&ct->ct_lock);
 	oal_idr_destroy(&ct->fence_lookup);
 
-	unbind_buffer_from_ggtt(&dev->ggtt, ct->bo);
-	free_buffer(ct->bo);
-	ct->bo = NULL;
+	unbind_buffer_from_ggtt(&dev->ggtt, ct->buf);
+	free_buffer(ct->buf);
+	ct->buf = NULL;
 }

@@ -212,31 +212,38 @@ static int wait_page_flip_complete(int fd, struct iegd_page_flip_wait *wb)
 	return ret;
 }
 
-static void free_bo_handle(int fd, u32 handle)
+static void free_gpuvm_handle(int fd, u32 handle)
 {
-	struct iegd_bo_handle free_req = {.handle = handle, .reserved = 0};
+	struct iegd_close_gpuvm free_req = {.handle = handle, .reserved = 0};
 
 	if (handle == 0) {
 		return;
 	}
 
-	if (ioctl(fd, IEGD_IOCTL_FREE_BO, &free_req) < 0) {
-		perror("IEGD_IOCTL_FREE_BO");
+	if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_req) < 0) {
+		perror("IEGD_IOCTL_CLOSE_GPUVM");
 	}
 }
 
 static int display_frame(int fd, const uint32_t *frame_data, uint32_t *fb_buffer,
-						 const struct iegd_display_info *display_info, const struct iegd_alloc_bo *scanout_bo, u32 pipe)
+						 const struct iegd_display_info *display_info, const struct iegd_alloc_gpuvm *scanout_gpuvm,
+						 u32 pipe, const char *display_name)
 {
 	uint32_t x = 0, y = 0;
 	size_t required_fb_size = 0;
 	struct iegd_page_flip_wait wb = {.pipe = pipe, .flags = IEGD_PAGE_FLIP_QUERY, .sequence = 0};
-	struct iegd_page_flip flip = {.handle = scanout_bo->handle, .pad = 0};
+	struct iegd_page_flip flip = {.handle = 0, .flags = 0};
 	int ret = 0;
 
-	if (!frame_data || !fb_buffer || !display_info || !scanout_bo) {
+	if (display_name && display_name[0] != '\0') {
+		snprintf(wb.display_name, sizeof(wb.display_name), "%s", display_name);
+		snprintf(flip.display_name, sizeof(flip.display_name), "%s", display_name);
+	}
+
+	if (!frame_data || !fb_buffer || !display_info || !scanout_gpuvm) {
 		return -1;
 	}
+	flip.handle = scanout_gpuvm->handle;
 
 	if (display_info->stride % sizeof(uint32_t) != 0) {
 		return -1;
@@ -248,7 +255,7 @@ static int display_frame(int fd, const uint32_t *frame_data, uint32_t *fb_buffer
 		return -1;
 	}
 	required_fb_size = (size_t)display_info->stride * display_info->height;
-	if (required_fb_size > scanout_bo->size) {
+	if (required_fb_size > scanout_gpuvm->size) {
 		return -1;
 	}
 
@@ -282,37 +289,55 @@ static int display_frame(int fd, const uint32_t *frame_data, uint32_t *fb_buffer
 	return 0;
 }
 
+#define MAX_OUTPUT_DISPLAYS 4
+
+struct animation_display
+{
+	struct iegd_display_info info;
+	struct iegd_alloc_gpuvm scanout_gpuvms[2];
+	uint32_t *buffers[2];
+	uint32_t *frame_buffer;
+	int back_idx;
+	int allocated_gpuvms;
+};
+
+static int discover_all_displays(int fd, struct iegd_display_info *displays, int max_displays)
+{
+	struct iegd_display_list list = {0};
+	int count = 0;
+
+	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_LIST, &list) < 0) {
+		return -1;
+	}
+	count = (int)list.count;
+	if (count > max_displays) {
+		count = max_displays;
+	}
+	memcpy(displays, list.displays, (size_t)count * sizeof(*displays));
+	return count;
+}
+
 int main(int argc, char **argv)
 {
 	int fd = 0, ret = 0;
-	struct iegd_display_info display_info;
-	struct iegd_alloc_bo scanout_bos[2] = {{0}, {0}};
-	uint32_t *frame_buffer = NULL;
-	uint32_t *buffers[2] = {NULL, NULL};
-	size_t fb_size = 0;
-	u32 pipe = 0;
-	int back_idx = 0;
+	char display_name[IEGD_DISPLAY_NAME_LEN] = {0};
 	int frame = 0;
 	bool loop_mode = false;
 	int loop_count = 0;
-	int allocated_bos = 0;
+	bool explicit_selector = false;
+	struct animation_display displays[MAX_OUTPUT_DISPLAYS] = {0};
+	int display_count = 0;
 
-	/* Parse arguments: optional "loop" flag and optional "-p pipe" */
+	/* Parse arguments: optional "loop" flag and optional display selector. */
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "loop") == 0) {
 			loop_mode = true;
 			printf("Loop mode enabled - press Ctrl+C to stop\n");
-		} else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
-			char *end = NULL;
-			unsigned long val = strtoul(argv[++i], &end, 10);
-
-			if (*end != '\0' || val > IEGD_MAX_PIPE) {
-				fprintf(stderr, "Invalid pipe '%s' (must be 0-%u)\n", argv[i], IEGD_MAX_PIPE);
-				return 1;
-			}
-			pipe = (u32)val;
+		} else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+			snprintf(display_name, sizeof(display_name), "%s", argv[++i]);
+			explicit_selector = true;
 		} else {
-			fprintf(stderr, "Usage: %s [-p pipe] [loop]\n", argv[0]);
+			fprintf(stderr, "Usage: %s [-d display] [loop]\n", argv[0]);
 			return 1;
 		}
 	}
@@ -324,93 +349,120 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	ret = ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &display_info);
-	if (ret < 0) {
-		perror("IEGD_IOCTL_GET_DISPLAY_INFO");
-		close(fd);
-		return 1;
-	}
+	if (explicit_selector) {
+		struct iegd_display_info found[MAX_OUTPUT_DISPLAYS] = {{0}};
 
-	if (display_info.height != 0 && (size_t)display_info.stride > SIZE_MAX / display_info.height) {
-		fprintf(stderr, "Frame buffer dimensions overflow: stride=%u height=%u\n", display_info.stride,
-				display_info.height);
-		close(fd);
-		return 1;
-	}
-	fb_size = (size_t)display_info.stride * display_info.height;
-
-	for (int i = 0; i < 2; i++) {
-		scanout_bos[i].size = 0;
-		scanout_bos[i].vma_alignment = 1;
-		scanout_bos[i].flags = IEGD_ALLOC_SCANOUT;
-		scanout_bos[i].pad = 0;
-		ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &scanout_bos[i]);
-		if (ret < 0) {
-			if (errno == EACCES) {
-				fprintf(stderr, "IEGD_IOCTL_ALLOC_BO(SCANOUT): not the display owner "
-								"(another process holds scanout/page-flip permission)\n");
-				ret = 0;
-			} else {
-				perror("IEGD_IOCTL_ALLOC_BO(SCANOUT)");
+		display_count = discover_all_displays(fd, found, MAX_OUTPUT_DISPLAYS);
+		if (display_count < 0) {
+			perror("IEGD_IOCTL_GET_DISPLAY_LIST");
+			close(fd);
+			return 1;
+		}
+		for (int i = 0; i < display_count; i++) {
+			if (strcmp(found[i].display_name, display_name) == 0) {
+				displays[0].info = found[i];
+				display_count = 1;
+				break;
 			}
-			goto cleanup;
 		}
-		allocated_bos++;
-
-		if (scanout_bos[i].size < fb_size) {
-			fprintf(stderr, "Allocated scanout BO too small: alloc=%u required=%zu\n", scanout_bos[i].size, fb_size);
-			ret = -1;
-			goto cleanup;
+		if (display_count != 1 || strcmp(displays[0].info.display_name, display_name) != 0) {
+			fprintf(stderr, "Display %s not found\n", display_name);
+			close(fd);
+			return 1;
 		}
-
-		buffers[i] =
-			mmap(NULL, scanout_bos[i].size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)scanout_bos[i].handle);
-		if (buffers[i] == MAP_FAILED) {
-			perror("mmap scanout BO");
-			buffers[i] = NULL;
-			ret = -1;
-			goto cleanup;
+	} else {
+		struct iegd_display_info found[MAX_OUTPUT_DISPLAYS] = {{0}};
+		display_count = discover_all_displays(fd, found, MAX_OUTPUT_DISPLAYS);
+		if (display_count < 0) {
+			perror("IEGD_IOCTL_GET_DISPLAY_LIST");
+			close(fd);
+			return 1;
+		}
+		for (int i = 0; i < display_count; i++) {
+			displays[i].info = found[i];
 		}
 	}
 
-	/* Allocate scratch buffer for frame generation */
-	if (display_info.width != 0 && (size_t)display_info.height > SIZE_MAX / display_info.width / sizeof(uint32_t)) {
-		fprintf(stderr, "Frame buffer dimensions overflow: %ux%u\n", display_info.width, display_info.height);
-		ret = -1;
-		goto cleanup;
+	if (display_count == 0) {
+		fprintf(stderr, "No enabled displays found\n");
+		close(fd);
+		return 1;
 	}
-	frame_buffer = malloc((size_t)display_info.width * display_info.height * sizeof(uint32_t));
-	if (!frame_buffer) {
-		perror("malloc frame_buffer");
-		ret = -1;
-		goto cleanup;
+
+	for (int d = 0; d < display_count; d++) {
+		struct animation_display *display = &displays[d];
+		char resolved_name[IEGD_DISPLAY_NAME_LEN] = {0};
+		size_t fb_size = (size_t)display->info.stride * display->info.height;
+
+		memcpy(resolved_name, display->info.display_name, sizeof(resolved_name));
+		printf("Output display: %s (index %u)%s\n", display->info.display_name, display->info.display_index,
+			   explicit_selector ? "" : " [default/all enabled]");
+		if (display->info.width == 0 || display->info.height == 0 ||
+			display->info.stride > SIZE_MAX / display->info.height ||
+			(display->info.width != 0 && display->info.height > SIZE_MAX / display->info.width / sizeof(uint32_t))) {
+			fprintf(stderr, "Frame buffer dimensions overflow for %s\n", display->info.display_name);
+			ret = -1;
+			goto cleanup;
+		}
+		display->frame_buffer = malloc((size_t)display->info.width * display->info.height * sizeof(uint32_t));
+		if (!display->frame_buffer) {
+			perror("malloc frame_buffer");
+			ret = -1;
+			goto cleanup;
+		}
+		for (int i = 0; i < 2; i++) {
+			display->scanout_gpuvms[i].vma_alignment = 1;
+			display->scanout_gpuvms[i].flags = IEGD_ALLOC_SCANOUT;
+			memcpy(display->scanout_gpuvms[i].display_name, resolved_name, sizeof(resolved_name));
+			if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &display->scanout_gpuvms[i]) < 0) {
+				if (errno == EACCES) {
+					fprintf(stderr, "IEGD_IOCTL_ALLOC_GPUVM(SCANOUT): not the display owner "
+									"(another process holds scanout/page-flip permission)\n");
+					ret = 0;
+				} else {
+					perror("IEGD_IOCTL_ALLOC_GPUVM(SCANOUT)");
+					ret = -1;
+				}
+				goto cleanup;
+			}
+			display->allocated_gpuvms++;
+			if (display->scanout_gpuvms[i].size < fb_size) {
+				fprintf(stderr, "Allocated scanout GPUVM too small for %s\n", display->info.display_name);
+				ret = -1;
+				goto cleanup;
+			}
+			display->buffers[i] = mmap(NULL, display->scanout_gpuvms[i].size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+									   (off_t)display->scanout_gpuvms[i].handle);
+			if (display->buffers[i] == MAP_FAILED) {
+				display->buffers[i] = NULL;
+				perror("mmap scanout GPUVM");
+				ret = -1;
+				goto cleanup;
+			}
+		}
 	}
 
 	printf("Playing Intel splash animation (generated on the fly)...\n");
 	printf("Frames: %d, Delay: %d ms\n", NUM_FRAMES, FRAME_DELAY_MS);
 
 	do {
-		/*
-		 * Reset back_idx to 0 each pass. With the current even
-		 * NUM_FRAMES value, the loop ends with buffer 0 as the back
-		 * buffer again, so starting the next pass from 0 is correct.
-		 */
-		back_idx = 0;
-
 		if (loop_mode && loop_count > 0) {
 			printf("Loop %d\n", loop_count);
 			usleep(1000000); /* 1 second pause between loops */
 		}
 
 		for (frame = 0; frame < NUM_FRAMES; frame++) {
-			generate_frame(frame_buffer, display_info.width, display_info.height, frame);
-
-			ret = display_frame(fd, frame_buffer, buffers[back_idx], &display_info, &scanout_bos[back_idx], pipe);
-			if (ret < 0) {
-				fprintf(stderr, "Failed to display frame %d\n", frame);
-				goto cleanup;
+			for (int d = 0; d < display_count; d++) {
+				struct animation_display *display = &displays[d];
+				generate_frame(display->frame_buffer, display->info.width, display->info.height, frame);
+				ret = display_frame(fd, display->frame_buffer, display->buffers[display->back_idx], &display->info,
+									&display->scanout_gpuvms[display->back_idx], 0, display->info.display_name);
+				if (ret < 0) {
+					fprintf(stderr, "Failed to display frame %d on %s\n", frame, display->info.display_name);
+					goto cleanup;
+				}
+				display->back_idx ^= 1;
 			}
-			back_idx ^= 1;
 			usleep(FRAME_DELAY_MS * 1000);
 		}
 
@@ -421,16 +473,17 @@ cleanup:
 	printf("Animation complete.\n");
 
 	/* Cleanup */
-	if (buffers[0] && buffers[0] != MAP_FAILED) {
-		munmap(buffers[0], scanout_bos[0].size);
+	for (int d = 0; d < display_count; d++) {
+		for (int i = 0; i < 2; i++) {
+			if (displays[d].buffers[i]) {
+				munmap(displays[d].buffers[i], displays[d].scanout_gpuvms[i].size);
+			}
+		}
+		for (int i = 0; i < displays[d].allocated_gpuvms; i++) {
+			free_gpuvm_handle(fd, displays[d].scanout_gpuvms[i].handle);
+		}
+		free(displays[d].frame_buffer);
 	}
-	if (buffers[1] && buffers[1] != MAP_FAILED) {
-		munmap(buffers[1], scanout_bos[1].size);
-	}
-	for (int i = 0; i < allocated_bos; i++) {
-		free_bo_handle(fd, scanout_bos[i].handle);
-	}
-	free(frame_buffer);
 	if (fd >= 0) {
 		close(fd);
 	}

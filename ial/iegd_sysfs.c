@@ -23,6 +23,7 @@
 
 #include "oal.h"
 #include "iegd.h"
+#include "device_platform.h"
 #include "guc_pc.h"
 #include "iegd_sysfs.h"
 
@@ -180,6 +181,10 @@ int iegd_sysfs_init(struct iegd_device *dev)
 {
 	int ret = 0;
 
+	if (!dev->render_enabled) {
+		return 0;
+	}
+
 	ret = sysfs_create_group(&dev->device->kobj, &gt_freq_group);
 	if (ret) {
 		ERR("iegd: failed to create gt_freq sysfs group: %d\n", ret);
@@ -192,4 +197,9 @@ int iegd_sysfs_init(struct iegd_device *dev)
  * iegd_sysfs_fini() - Remove all sysfs attribute groups.
  * @dev: the iegd device
  */
-void iegd_sysfs_fini(struct iegd_device *dev) { sysfs_remove_group(&dev->device->kobj, &gt_freq_group); }
+void iegd_sysfs_fini(struct iegd_device *dev)
+{
+	if (dev->render_enabled) {
+		sysfs_remove_group(&dev->device->kobj, &gt_freq_group);
+	}
+}

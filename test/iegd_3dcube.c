@@ -25,7 +25,9 @@
 #include <math.h>
 #include <mqueue.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -172,7 +174,7 @@ static const uint32_t xe2_vs_kernel[] = {
 #define NUM_VERTS (NUM_FACES * VERTS_PER_FACE) /* 36 */
 #define CUBE_VERTEX_SIZE 24					   /* 3 floats pos + 2 floats UV + 1 float faceIdx = 24 bytes */
 
-static volatile sig_atomic_t g_quit = 0;
+static atomic_int g_quit = 0;
 
 struct local_fb_info
 {
@@ -367,10 +369,10 @@ static const float cube_vb_static[NUM_VERTS * 6] = {
 /* clang-format on */
 
 /* ══════════════════════════════════════════════════════════════════════
- *  BO helpers
+ *  GPUVM helpers
  * ══════════════════════════════════════════════════════════════════════ */
 
-struct bo
+struct gpuvm
 {
 	uint32_t handle;
 	uint32_t size;
@@ -378,21 +380,21 @@ struct bo
 };
 
 /**
- * alloc_bo - Allocate a GPU buffer object.
+ * alloc_gpuvm - Allocate a GPUVM.
  * @fd:    Device file descriptor
  * @size:  Allocation size in bytes
  * @flags: IEGD_ALLOC_* flags (e.g. IEGD_ALLOC_BIND for long-lived buffers)
  *
- * Returns a heap-allocated bo struct on success, NULL on failure.
+ * Returns a heap-allocated gpuvm struct on success, NULL on failure.
  */
-static struct bo *alloc_bo(int fd, uint32_t size, uint32_t flags)
+static struct gpuvm *alloc_gpuvm(int fd, uint32_t size, uint32_t flags)
 {
-	struct iegd_alloc_bo a = {.size = size, .vma_alignment = 4096, .flags = flags};
-	struct bo *b = calloc(1, sizeof(*b));
+	struct iegd_alloc_gpuvm a = {.size = size, .vma_alignment = 4096, .flags = flags};
+	struct gpuvm *b = calloc(1, sizeof(*b));
 	if (!b) {
 		return NULL;
 	}
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &a) < 0) {
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &a) < 0) {
 		free(b);
 		return NULL;
 	}
@@ -402,22 +404,22 @@ static struct bo *alloc_bo(int fd, uint32_t size, uint32_t flags)
 	return b;
 }
 
-/** free_bo - Free a GPU buffer object and release the handle. */
-static void free_bo(int fd, struct bo *b)
+/** free_gpuvm - Free a GPUVM and release the handle. */
+static void free_gpuvm(int fd, struct gpuvm *b)
 {
-	struct iegd_bo_handle h = {.handle = b->handle};
-	ioctl(fd, IEGD_IOCTL_FREE_BO, &h);
+	struct iegd_close_gpuvm h = {.handle = b->handle};
+	ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &h);
 	free(b);
 }
 
 /**
- * map_bo - mmap a BO for CPU read/write access.
+ * map_gpuvm - mmap a GPUVM for CPU read/write access.
  * @fd: Device file descriptor
- * @b:  Buffer object to map
+ * @b:  GPUVM to map
  *
  * Returns a writable pointer on success, NULL on failure.
  */
-static void *map_bo(int fd, struct bo *b)
+static void *map_gpuvm(int fd, struct gpuvm *b)
 {
 	void *p = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)b->handle);
 	return (p == MAP_FAILED) ? NULL : p;
@@ -445,15 +447,15 @@ static int iegd_wait(int fd, int eq_id, uint32_t seqno, int timeout_ms)
 /**
  * submit_batch - Submit a batch buffer to the GPU exec queue.
  * @fd:            Device file descriptor
- * @bb:            Batch buffer BO
- * @extra_handles: Additional BO handles referenced by the batch
+ * @bb:            Batch buffer GPUVM
+ * @extra_handles: Additional GPUVM handles referenced by the batch
  * @extra_count:   Number of entries in @extra_handles
  * @eq_id:         Exec queue ID
  * @seqno_out:     Output: submission sequence number (may be NULL)
  *
  * Returns 0 on success, -1 on failure.
  */
-static int submit_batch(int fd, struct bo *bb, const uint32_t *extra_handles, uint32_t extra_count, uint32_t eq_id,
+static int submit_batch(int fd, struct gpuvm *bb, const uint32_t *extra_handles, uint32_t extra_count, uint32_t eq_id,
 						uint32_t *seqno_out)
 {
 	uint32_t handles[32], count = 0;
@@ -476,8 +478,8 @@ static int submit_batch(int fd, struct bo *bb, const uint32_t *extra_handles, ui
 		.batch_handles = (uintptr_t)&batch_handle,
 		.num_batchbuffers = 1,
 		.exec_queue_id = eq_id,
-		.bo_handles = (uintptr_t)handles,
-		.bo_handle_count = count,
+		.gpuvm_handles = (uintptr_t)handles,
+		.gpuvm_handle_count = count,
 	};
 	if (ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &ex) < 0) {
 		(void)dprintf(STDERR_FILENO, "ERROR: EXEC_BATCHBUFFER: %s\n", IEGD_TEST_STRERR(errno));
@@ -1316,7 +1318,7 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 /**
  * render_frame - Instantiate the template, patch addresses, and submit.
  * @fd:            Device file descriptor
- * @bb:            Freshly allocated batch buffer BO
+ * @bb:            Freshly allocated batch buffer GPUVM
  * @tmpl:          Template DWORDs from build_template()
  * @tmpl_bytes:    Size of @tmpl in bytes
  * @p:             Patch table (dword indices into the template)
@@ -1326,18 +1328,18 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
  * @hiz_gpu:       GPU address of the HiZ buffer (0 if none)
  * @tex_gpus:      Per-face texture GPU addresses
  * @num_textures:  Number of valid textures
- * @extra_handles: Additional BO handles for the exec (FB, depth, tex, etc.)
+ * @extra_handles: Additional GPUVM handles for the exec (FB, depth, tex, etc.)
  * @extra_count:   Number of entries in @extra_handles
  * @eq_id:         Exec queue ID
  *
  * Returns 0 on success, -1 on failure.
  */
-static int render_frame(int fd, struct bo *bb, uint32_t *tmpl, uint32_t tmpl_bytes, const struct patch_table *p,
+static int render_frame(int fd, struct gpuvm *bb, uint32_t *tmpl, uint32_t tmpl_bytes, const struct patch_table *p,
 						const float *mvp, uint64_t fb_gpu, uint64_t depth_gpu, uint64_t hiz_gpu,
 						const uint64_t tex_gpus[6], int num_textures, uint32_t *extra_handles, uint32_t extra_count,
 						uint32_t eq_id, uint32_t *seqno_out)
 {
-	uint32_t *m = map_bo(fd, bb);
+	uint32_t *m = map_gpuvm(fd, bb);
 	if (!m) {
 		return -1;
 	}
@@ -1411,24 +1413,255 @@ static int render_frame(int fd, struct bo *bb, uint32_t *tmpl, uint32_t tmpl_byt
  *  main
  * ══════════════════════════════════════════════════════════════════════ */
 
+#define MAX_OUTPUT_DISPLAYS 4
+
+static int discover_all_displays(int fd, struct iegd_display_info *displays, int max_displays)
+{
+	struct iegd_display_list list = {0};
+	int count = 0;
+
+	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_LIST, &list) < 0) {
+		return -1;
+	}
+	count = (int)list.count;
+	if (count > max_displays) {
+		count = max_displays;
+	}
+	memcpy(displays, list.displays, (size_t)count * sizeof(*displays));
+	return count;
+}
+
+struct render_display
+{
+	struct gpuvm *depth_gpuvm;
+	struct gpuvm *hiz_gpuvm;
+	struct local_fb_info fbs[2];
+	int front_fb_index;
+	int fb_compressed;
+	struct iegd_display_info disp;
+};
+
+/* ── Shared (read-only) render inputs for full-screen per-monitor threads ── */
+struct cube_shared
+{
+	int fd;
+	struct gpuvm **tex_gpuvms;
+	uint64_t *tex_gpus;
+	int num_textures;
+	struct gpuvm *digits_gpuvm;
+	uint32_t digits_w, digits_h, digits_stride;
+	struct timespec t0;
+};
+
+/**
+ * @brief Render one cube frame (+ optional FPS overlay) into @p fb and wait.
+ *
+ * Builds the MVP from @p t, patches the per-display template into the caller's
+ * reusable @p bb batch, submits on @p eq_id, draws the FPS overlay into @p fps_bb
+ * (may be NULL to skip), and waits for GPU completion. Does not present. Uses
+ * only read-only shared state plus the caller's per-display template/depth/HiZ
+ * and per-thread batch buffers, so it is safe to run concurrently per monitor.
+ *
+ * @return 0 on success, -1 on failure.
+ */
+static int cube_render_to(const struct cube_shared *sh, int eq_id, struct render_display *rdisp, uint32_t *tmpl,
+						  const struct patch_table *pts, struct local_fb_info *fb, float t, int show_fps,
+						  uint32_t cur_fps, struct gpuvm *bb, struct gpuvm *fps_bb)
+{
+	float proj[16], view[16], rotX[16], rotY[16], model[16], tmp[16], mvp[16];
+	uint32_t rw = fb->width, rh = fb->height;
+
+	mat4_perspective(proj, 45.0f * (3.14159265f / 180.0f), (float)rw / (float)rh, 0.1f, 100.0f);
+	mat4_translate(view, 0, 0, -2.2f);
+	mat4_rotate(rotX, t * 0.7f, 1, 0, 0);
+	mat4_rotate(rotY, t * 1.0f, 0, 1, 0);
+	mat4_multiply(model, rotY, rotX);
+	mat4_multiply(tmp, view, model);
+	mat4_multiply(mvp, proj, tmp);
+
+	uint32_t handles[32];
+	uint32_t hc = 0;
+	handles[hc++] = fb->handle;
+	handles[hc++] = rdisp->depth_gpuvm->handle;
+	if (rdisp->hiz_gpuvm) {
+		handles[hc++] = rdisp->hiz_gpuvm->handle;
+	}
+	for (int ti = 0; ti < sh->num_textures; ti++) {
+		handles[hc++] = sh->tex_gpuvms[ti]->handle;
+	}
+
+	uint32_t last_seqno = 0;
+	if (render_frame(sh->fd, bb, tmpl, BB_SIZE, pts, mvp, fb->gpu_addr, rdisp->depth_gpuvm->gpu,
+					 rdisp->hiz_gpuvm ? rdisp->hiz_gpuvm->gpu : 0, sh->tex_gpus, sh->num_textures, handles, hc,
+					 (uint32_t)eq_id, &last_seqno) < 0) {
+		return -1;
+	}
+
+	if (show_fps && sh->digits_gpuvm && fps_bb && cur_fps > 0) {
+		uint32_t *fm = map_gpuvm(sh->fd, fps_bb);
+		if (fm) {
+			struct render_surface dst_surf = {
+				.width = fb->width,
+				.height = fb->height,
+				.stride = fb->stride,
+				.format = SURFACEFORMAT_B8G8R8A8_UNORM,
+				.tiling = iegd_tiling_to_tilemode(fb->tiling),
+				.mocs_index = 2, /* IG_PAT: defer to PAT */
+				.gpu_addr = fb->gpu_addr,
+				.compression_format = rdisp->fb_compressed ? CMF_R8_G8_B8_A8 : 0u,
+			};
+			struct render_surface dig_surf = {
+				.width = sh->digits_w,
+				.height = sh->digits_h,
+				.stride = sh->digits_stride,
+				.format = SURFACEFORMAT_B8G8R8A8_UNORM,
+				.tiling = TILEMODE_TILE64,
+				.gpu_addr = sh->digits_gpuvm->gpu,
+			};
+			struct blit_ctx bctx;
+			if (build_blit_start(&bctx, fm, fps_bb->gpu, fps_bb->size, &dst_surf) == 0 &&
+				fps_overlay_blit(&bctx, &dig_surf, cur_fps, fb->width, fb->height, 0.5f) == 0 &&
+				build_blit_end(&bctx) == 0) {
+				munmap(fm, fps_bb->size);
+				uint32_t fh[2] = {fb->handle, sh->digits_gpuvm->handle};
+				if (submit_batch(sh->fd, fps_bb, fh, 2, (uint32_t)eq_id, &last_seqno) < 0) {
+					(void)dprintf(STDERR_FILENO, "WARNING: FPS overlay submit failed: %s\n", IEGD_TEST_STRERR(errno));
+				}
+			} else {
+				munmap(fm, fps_bb->size);
+			}
+		}
+	}
+
+	if (last_seqno && iegd_wait(sh->fd, eq_id, last_seqno, -1) < 0) {
+		(void)dprintf(STDERR_FILENO, "ERROR: WAIT_SEQNO: %s\n", IEGD_TEST_STRERR(errno));
+		return -1;
+	}
+	return 0;
+}
+
+/* ── Per-monitor render thread (full-screen mode) ────────────────────── */
+struct cube_thread_ctx
+{
+	const struct cube_shared *sh;
+	struct render_display *rdisp;
+	uint32_t *tmpl; /* this display's pipeline template */
+	const struct patch_table *pts;
+	atomic_int *p_show_fps;
+	int eq_id; /* own exec queue */
+	int index;
+	uint32_t frames;
+	int failed;
+};
+
+/**
+ * @brief Render loop for one monitor: draw the cube, page-flip, until g_quit.
+ */
+static void *cube_display_thread(void *arg)
+{
+	struct cube_thread_ctx *c = arg;
+	uint32_t cur_fps = 0, frames_since_fps = 0;
+	struct timespec fps_start;
+
+	printf("Monitor %d: render thread started on %s\n", c->index, c->rdisp->disp.display_name);
+
+	/* Reusable per-thread batch buffers (BIND keeps them PPGTT-mapped across
+	 * submits). WAIT_SEQNO inside cube_render_to() guarantees the GPU is done
+	 * before the next frame rewrites them. */
+	struct gpuvm *bb = alloc_gpuvm(c->sh->fd, BB_SIZE, IEGD_ALLOC_BIND);
+	struct gpuvm *fps_bb = c->sh->digits_gpuvm ? alloc_gpuvm(c->sh->fd, 16384, IEGD_ALLOC_BIND) : NULL;
+	if (!bb) {
+		(void)dprintf(STDERR_FILENO, "ERROR: alloc batch buffer for monitor %d\n", c->index);
+		c->failed = 1;
+		g_quit = 1;
+		if (fps_bb) {
+			free_gpuvm(c->sh->fd, fps_bb);
+		}
+		return NULL;
+	}
+
+	clock_gettime(CLOCK_MONOTONIC, &fps_start);
+
+	while (!g_quit) {
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		float t = (float)(now.tv_sec - c->sh->t0.tv_sec) + (float)(now.tv_nsec - c->sh->t0.tv_nsec) * 1e-9f;
+
+		int back = 1 - c->rdisp->front_fb_index;
+		struct local_fb_info fb = c->rdisp->fbs[back];
+
+		if (cube_render_to(c->sh, c->eq_id, c->rdisp, c->tmpl, c->pts, &fb, t, atomic_load(c->p_show_fps), cur_fps, bb,
+						   fps_bb) < 0) {
+			c->failed = 1;
+			g_quit = 1;
+			break;
+		}
+
+		struct iegd_page_flip flip = {.handle = fb.handle, .flags = 0};
+		struct iegd_page_flip_wait flip_wb = {.pipe = 0, .flags = IEGD_PAGE_FLIP_QUERY, .sequence = 0};
+		snprintf(flip.display_name, sizeof(flip.display_name), "%s", c->rdisp->disp.display_name);
+		snprintf(flip_wb.display_name, sizeof(flip_wb.display_name), "%s", c->rdisp->disp.display_name);
+		if (ioctl(c->sh->fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &flip_wb) < 0) {
+			c->failed = 1;
+			g_quit = 1;
+			break;
+		}
+		flip_wb.flags = 0;
+		if (ioctl(c->sh->fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
+			c->failed = 1;
+			g_quit = 1;
+			break;
+		}
+		{
+			int r = 0;
+			do {
+				r = ioctl(c->sh->fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &flip_wb);
+			} while (r < 0 && errno == EINTR);
+			if (r < 0) {
+				c->failed = 1;
+				g_quit = 1;
+				break;
+			}
+		}
+		c->rdisp->front_fb_index = 1 - c->rdisp->front_fb_index;
+
+		c->frames++;
+		frames_since_fps++;
+		struct timespec fps_now;
+		clock_gettime(CLOCK_MONOTONIC, &fps_now);
+		double elapsed =
+			(double)(fps_now.tv_sec - fps_start.tv_sec) + (double)(fps_now.tv_nsec - fps_start.tv_nsec) / 1e9;
+		if (elapsed >= 1.0) {
+			cur_fps = (uint32_t)(frames_since_fps / elapsed + 0.5);
+			fps_start = fps_now;
+			frames_since_fps = 0;
+		}
+	}
+
+	free_gpuvm(c->sh->fd, bb);
+	if (fps_bb) {
+		free_gpuvm(c->sh->fd, fps_bb);
+	}
+	return NULL;
+}
+
 int main(int argc, char *argv[])
 {
-	struct local_fb_info fbs[2] = {0};
-	struct iegd_display_info disp = {0};
-	struct iegd_page_flip_wait wb = {.pipe = 0, .flags = 0, .sequence = 0};
-	int front_fb_index = 0, fd = 0, eq_id = -1, ret = 1;
+	struct render_display displays[MAX_OUTPUT_DISPLAYS] = {0};
+	int display_count = 0;
+	int fd = 0, eq_id = -1, ret = 1;
 	struct termios orig_tio, raw_tio;
 	struct texture_info textures[6] = {0};
 	int num_textures = 0;
-	struct bo *tex_bos[6] = {0};
+	struct gpuvm *tex_gpuvms[6] = {0};
 	uint64_t tex_gpus[6] = {0};
 	int tex_compressed[6] = {0};
-	struct bo *depth_bo = NULL, *hiz_bo = NULL;
 	const int try_compress = 1;
-	int fb_compressed = 0;
+	static uint32_t tmpls[MAX_OUTPUT_DISPLAYS][BB_SIZE / 4];
+	struct patch_table pts[MAX_OUTPUT_DISPLAYS] = {0};
 
 	/* FPS overlay state */
-	struct bo *digits_bo = NULL;
+	struct gpuvm *digits_gpuvm = NULL;
 	uint32_t digits_w = 0, digits_h = 0, digits_stride = 0;
 	uint32_t cur_fps = 0;
 
@@ -1439,38 +1672,45 @@ int main(int argc, char *argv[])
 	struct prism_client pc;
 	prism_client_init(&pc);
 
-	/* Optional args: [-h|--help] [x y w h] */
+	char target_display[IEGD_DISPLAY_NAME_LEN] = {0};
+
+	/* Optional args: [-h|--help] [-d display] [x y w h] */
+	int pos_args[4];
+	int npos = 0;
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-			printf("Usage: %s [-h|--help] [x y w h]\n\n", argv[0]);
+		if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+			snprintf(target_display, sizeof(target_display), "%s", argv[++i]);
+		} else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+			printf("Usage: %s [-h|--help] [-d display] [x y w h]\n\n", argv[0]);
 			printf("Render a textured rotating 3D cube with hardware depth\n");
 			printf("buffer and HiZ.  Loads JPG textures from the executable's\n");
 			printf("directory (one per cube face, up to 6).\n\n");
 			printf("If the Prism compositor is running, renders in a window;\n");
 			printf("otherwise falls back to full-screen display mode.\n\n");
 			printf("Options:\n");
-			printf("  -h, --help  Show this help message and exit\n\n");
+			printf("  -h, --help  Show this help message and exit\n");
+			printf("  -d display  Target display name (e.g. HDMI-0, DP-1)\n\n");
 			printf("Arguments:\n");
 			printf("  x y w h Window position and size (default %d %d %d %d)\n", DEFAULT_WIN_X, DEFAULT_WIN_Y,
 				   DEFAULT_WIN_W, DEFAULT_WIN_H);
 			printf("\nExamples:\n");
 			printf("  %s                        # display mode (or Prism window at defaults)\n", argv[0]);
+			printf("  %s -d HDMI-0              # display mode on HDMI-0\n", argv[0]);
 			printf("  %s 100 100 640 480        # Prism window at (100,100) 640x480\n", argv[0]);
 			return 0;
+		} else if (npos < 4) {
+			char *endptr = NULL;
+			long val = strtol(argv[i], &endptr, 10);
+			if (*endptr == '\0') {
+				pos_args[npos++] = (int)val;
+			}
 		}
 	}
-	if (argc >= 5) {
-		char *endptr = NULL;
-		long val = 0;
-
-		val = strtol(argv[1], &endptr, 10);
-		win_x = (*endptr == '\0') ? (int)val : DEFAULT_WIN_X;
-		val = strtol(argv[2], &endptr, 10);
-		win_y = (*endptr == '\0') ? (int)val : DEFAULT_WIN_Y;
-		val = strtol(argv[3], &endptr, 10);
-		win_w = (*endptr == '\0' && val > 0) ? (int)val : DEFAULT_WIN_W;
-		val = strtol(argv[4], &endptr, 10);
-		win_h = (*endptr == '\0' && val > 0) ? (int)val : DEFAULT_WIN_H;
+	if (npos >= 4) {
+		win_x = pos_args[0];
+		win_y = pos_args[1];
+		win_w = (pos_args[2] > 0) ? pos_args[2] : DEFAULT_WIN_W;
+		win_h = (pos_args[3] > 0) ? pos_args[3] : DEFAULT_WIN_H;
 		if (win_x < 0) {
 			win_x = 0;
 		}
@@ -1504,11 +1744,12 @@ int main(int argc, char *argv[])
 	signal(SIGTERM, quit_handler);
 
 	/* ── Try Prism compositor — if available, use window mode ─── */
-	if (prism_connect(fd, &pc, "cube", win_x, win_y, win_w, win_h, IEGD_TILING_4, try_compress ? CMF_R8_G8_B8_A8 : 0) ==
-		0) {
+	if (prism_connect(fd, &pc, "cube", win_x, win_y, win_w, win_h, IEGD_TILING_4, try_compress ? CMF_R8_G8_B8_A8 : 0,
+					  target_display) == 0) {
 		use_prism = 1;
-		fb_compressed = (pc.buf_compression_format != 0);
-		printf("Prism compositor detected, connected (id=%u)%s\n", pc.id, fb_compressed ? " [compressed]" : "");
+		displays[0].fb_compressed = pc.buf_compression_format != 0;
+		printf("Prism compositor detected, connected (id=%u)%s\n", pc.id,
+			   displays[0].fb_compressed ? " [compressed]" : "");
 		printf("  window: x=%d y=%d w=%d h=%d\n", win_x, win_y, win_w, win_h);
 	} else {
 		printf("  Prism not running, using display mode\n");
@@ -1520,86 +1761,122 @@ int main(int argc, char *argv[])
 		 * Prism mode: render to shared buffers.
 		 * Set fbs[0] dimensions to window size for build_template.
 		 */
-		fbs[0].width = (uint32_t)win_w;
-		fbs[0].height = (uint32_t)win_h;
-		fbs[0].stride = pc.buf_stride;
-		fbs[0].tiling = pc.buf_tiling;
-		fbs[0].gpu_addr = pc.bufs_alloc[0].gpu_addr;
-		fbs[0].handle = pc.bufs_alloc[0].handle;
-		fbs[1] = fbs[0];
-		front_fb_index = 0;
+		displays[0].fbs[0].width = (uint32_t)win_w;
+		displays[0].fbs[0].height = (uint32_t)win_h;
+		displays[0].fbs[0].stride = pc.buf_stride;
+		displays[0].fbs[0].tiling = pc.buf_tiling;
+		displays[0].fbs[0].gpu_addr = pc.bufs_alloc[0].gpu_addr;
+		displays[0].fbs[0].handle = pc.bufs_alloc[0].handle;
+		displays[0].fbs[1] = displays[0].fbs[0];
+		displays[0].front_fb_index = 0;
+		display_count = 1;
 	} else {
-		struct iegd_alloc_bo scan_alloc[2] = {0};
+		if (target_display[0] != '\0') {
+			struct iegd_display_info found[MAX_OUTPUT_DISPLAYS] = {{0}};
 
-		if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &disp) < 0) {
-			(void)dprintf(STDERR_FILENO, "ERROR: GET_DISPLAY_INFO: %s\n", IEGD_TEST_STRERR(errno));
+			display_count = discover_all_displays(fd, found, MAX_OUTPUT_DISPLAYS);
+			if (display_count < 0) {
+				(void)dprintf(STDERR_FILENO, "ERROR: GET_DISPLAY_LIST failed: %s\n", IEGD_TEST_STRERR(errno));
+				goto out;
+			}
+			for (int i = 0; i < display_count; i++) {
+				if (strcmp(found[i].display_name, target_display) == 0) {
+					displays[0].disp = found[i];
+					display_count = 1;
+					break;
+				}
+			}
+			if (display_count != 1 || strcmp(displays[0].disp.display_name, target_display) != 0) {
+				(void)dprintf(STDERR_FILENO, "ERROR: Display %s not found\n", target_display);
+				goto out;
+			}
+		} else {
+			struct iegd_display_info found[MAX_OUTPUT_DISPLAYS] = {{0}};
+			display_count = discover_all_displays(fd, found, MAX_OUTPUT_DISPLAYS);
+			if (display_count < 0) {
+				(void)dprintf(STDERR_FILENO, "ERROR: GET_DISPLAY_LIST failed: %s\n", IEGD_TEST_STRERR(errno));
+				goto out;
+			}
+			for (int i = 0; i < display_count; i++) {
+				displays[i].disp = found[i];
+			}
+		}
+
+		if (display_count == 0) {
+			(void)dprintf(STDERR_FILENO, "ERROR: No active displays found\n");
 			goto out;
 		}
 
-		/* All scanout BOs must agree on compression state (single PLANE_CTL),
-		 * and the kernel's PAT/COMP_EN mapping must match the flags PLANE_CTL
-		 * will program.  So we drive compression as a single decision across
-		 * both BOs, and on EOPNOTSUPP at alloc time, we free everything already
-		 * allocated and retry the whole loop as plain SCANOUT — never leave a
-		 * SCANOUT|COMPRESSED BO in place while treating it as plain. */
-		int scanout_compressed = try_compress;
+		for (int d = 0; d < display_count; d++) {
+			struct render_display *rdisp = &displays[d];
+			struct iegd_alloc_gpuvm scan_alloc[2] = {0};
 
-	retry_display_scanout:
-		for (int i = 0; i < 2; i++) {
-			scan_alloc[i].size = 0; /* ignored for IEGD_ALLOC_SCANOUT */
-			scan_alloc[i].vma_alignment = 1;
-			scan_alloc[i].flags =
-				scanout_compressed ? (IEGD_ALLOC_SCANOUT | IEGD_ALLOC_COMPRESSED) : IEGD_ALLOC_SCANOUT;
-			scan_alloc[i].pad = 0;
-			if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &scan_alloc[i]) < 0) {
-				int saved_errno = errno;
+			printf("Output display: %s (index %u)%s\n", rdisp->disp.display_name, rdisp->disp.display_index,
+				   target_display[0] != '\0' ? "" : " [default/all enabled]");
 
-				/* Auto-downgrade to plain SCANOUT only if the kernel reports
-				 * flat-CCS unavailable (BIOS did not enable the metadata
-				 * carveout); propagate any other errno through the normal
-				 * plain-SCANOUT path so real failures (EACCES, EINVAL) are
-				 * surfaced instead of masked. */
-				if (scanout_compressed && saved_errno == EOPNOTSUPP) {
-					for (int j = 0; j < i; j++) {
-						struct iegd_bo_handle h = {.handle = scan_alloc[j].handle};
-						ioctl(fd, IEGD_IOCTL_FREE_BO, &h);
-						scan_alloc[j].handle = 0;
+			int scanout_compressed = try_compress;
+
+		retry_display_scanout:
+			for (int i = 0; i < 2; i++) {
+				scan_alloc[i].size = 0; /* ignored for IEGD_ALLOC_SCANOUT */
+				scan_alloc[i].vma_alignment = 1;
+				scan_alloc[i].flags =
+					scanout_compressed ? (IEGD_ALLOC_SCANOUT | IEGD_ALLOC_COMPRESSED) : IEGD_ALLOC_SCANOUT;
+				snprintf(scan_alloc[i].display_name, sizeof(scan_alloc[i].display_name), "%s",
+						 rdisp->disp.display_name);
+				scan_alloc[i].pad = 0;
+				if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &scan_alloc[i]) < 0) {
+					int saved_errno = errno;
+
+					if (scanout_compressed && saved_errno == EOPNOTSUPP) {
+						for (int j = 0; j < i; j++) {
+							struct iegd_close_gpuvm h = {.handle = scan_alloc[j].handle};
+							ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &h);
+							scan_alloc[j].handle = 0;
+							rdisp->fbs[j].handle = 0;
+						}
+						scanout_compressed = 0;
+						goto retry_display_scanout;
 					}
-					scanout_compressed = 0;
-					goto retry_display_scanout;
+
+					if (saved_errno == EACCES) {
+						dprintf(STDERR_FILENO,
+								"ERROR: ALLOC_GPUVM(SCANOUT%s)[%d]: not the display owner "
+								"(another process holds scanout/page-flip permission)\n",
+								scanout_compressed ? "|COMPRESSED" : "", i);
+						ret = 0;
+					} else {
+						dprintf(STDERR_FILENO, "ERROR: ALLOC_GPUVM(SCANOUT%s)[%d]: %s\n",
+								scanout_compressed ? "|COMPRESSED" : "", i, IEGD_TEST_STRERR(saved_errno));
+					}
+					for (int j = 0; j < i; j++) {
+						struct iegd_close_gpuvm h = {.handle = scan_alloc[j].handle};
+						ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &h);
+						rdisp->fbs[j].handle = 0;
+					}
+					goto out;
 				}
 
-				if (saved_errno == EACCES) {
-					dprintf(STDERR_FILENO,
-							"ERROR: ALLOC_BO(SCANOUT%s)[%d]: not the display owner "
-							"(another process holds scanout/page-flip permission)\n",
-							scanout_compressed ? "|COMPRESSED" : "", i);
-					ret = 0;
-				} else {
-					dprintf(STDERR_FILENO, "ERROR: ALLOC_BO(SCANOUT%s)[%d]: %s\n",
-							scanout_compressed ? "|COMPRESSED" : "", i, IEGD_TEST_STRERR(saved_errno));
-				}
-				for (int j = 0; j < i; j++) {
-					struct iegd_bo_handle h = {.handle = scan_alloc[j].handle};
-					ioctl(fd, IEGD_IOCTL_FREE_BO, &h);
-				}
-				goto out;
+				rdisp->fbs[i].width = rdisp->disp.width;
+				rdisp->fbs[i].height = rdisp->disp.height;
+				rdisp->fbs[i].stride = rdisp->disp.stride;
+				rdisp->fbs[i].size = scan_alloc[i].size;
+				rdisp->fbs[i].tiling = rdisp->disp.tiling;
+				rdisp->fbs[i].gpu_addr = scan_alloc[i].gpu_addr;
+				rdisp->fbs[i].handle = scan_alloc[i].handle;
 			}
-
-			fbs[i].width = disp.width;
-			fbs[i].height = disp.height;
-			fbs[i].stride = disp.stride;
-			fbs[i].size = scan_alloc[i].size;
-			fbs[i].tiling = disp.tiling;
-			fbs[i].gpu_addr = scan_alloc[i].gpu_addr;
-			fbs[i].handle = scan_alloc[i].handle;
+			rdisp->fb_compressed = scanout_compressed;
+			rdisp->front_fb_index = 0;
 		}
-		fb_compressed = scanout_compressed;
-		front_fb_index = 0;
 	}
 
-	printf("FB: %ux%u stride=%u tiling=%s%s\n", fbs[0].width, fbs[0].height, fbs[0].stride, tiling_name(fbs[0].tiling),
-		   fb_compressed ? " [compressed]" : "");
+	if (use_prism) {
+		displays[0].fb_compressed = pc.buf_compression_format != 0;
+	}
+
+	printf("FB: %ux%u stride=%u tiling=%s%s\n", displays[0].fbs[0].width, displays[0].fbs[0].height,
+		   displays[0].fbs[0].stride, tiling_name(displays[0].fbs[0].tiling),
+		   displays[0].fb_compressed ? " [compressed]" : "");
 
 	/* Exec queue */
 	{
@@ -1642,15 +1919,15 @@ int main(int argc, char *argv[])
 	/* Upload textures to GPU (Tile-4 swizzled) */
 	for (int i = 0; i < num_textures; i++) {
 		uint32_t sz = compute_buf_size(textures[i].stride, textures[i].height, IEGD_TILING_4);
-		tex_bos[i] = alloc_bo(fd, sz, IEGD_ALLOC_BIND);
-		if (!tex_bos[i]) {
-			(void)dprintf(STDERR_FILENO, "ERROR: alloc_bo for texture %d\n", i);
+		tex_gpuvms[i] = alloc_gpuvm(fd, sz, IEGD_ALLOC_BIND);
+		if (!tex_gpuvms[i]) {
+			(void)dprintf(STDERR_FILENO, "ERROR: alloc_gpuvm for texture %d\n", i);
 			goto out;
 		}
-		tex_gpus[i] = tex_bos[i]->gpu;
-		void *dst = map_bo(fd, tex_bos[i]);
+		tex_gpus[i] = tex_gpuvms[i]->gpu;
+		void *dst = map_gpuvm(fd, tex_gpuvms[i]);
 		if (!dst) {
-			(void)dprintf(STDERR_FILENO, "ERROR: map_bo for texture %d\n", i);
+			(void)dprintf(STDERR_FILENO, "ERROR: map_gpuvm for texture %d\n", i);
 			goto out;
 		}
 		memset(dst, 0, sz);
@@ -1660,21 +1937,21 @@ int main(int argc, char *argv[])
 				put_pixel(dst, x, y, textures[i].stride, IEGD_TILING_4, pixel);
 			}
 		}
-		munmap(dst, tex_bos[i]->size);
+		munmap(dst, tex_gpuvms[i]->size);
 		stbi_image_free(textures[i].pixels);
 		textures[i].pixels = NULL;
 
 		/* Promote to flat-CCS via RCS render-copy (Xe2/Xe3). */
 		if (try_compress) {
-			struct iegd_alloc_bo swap = {
-				.handle = tex_bos[i]->handle,
-				.gpu_addr = tex_bos[i]->gpu,
+			struct iegd_alloc_gpuvm swap = {
+				.handle = tex_gpuvms[i]->handle,
+				.gpu_addr = tex_gpuvms[i]->gpu,
 				.size = sz,
 			};
-			if (iegd_ccs_promote_bo_to_compressed_rcs(fd, textures[i].width, textures[i].height, textures[i].stride, sz,
-													  &swap) == 0) {
-				tex_bos[i]->handle = swap.handle;
-				tex_bos[i]->gpu = swap.gpu_addr;
+			if (iegd_ccs_promote_gpuvm_to_compressed_rcs(fd, textures[i].width, textures[i].height, textures[i].stride,
+														 sz, &swap) == 0) {
+				tex_gpuvms[i]->handle = swap.handle;
+				tex_gpuvms[i]->gpu = swap.gpu_addr;
 				tex_gpus[i] = swap.gpu_addr;
 				tex_compressed[i] = 1;
 				printf("  tex[%d] %ux%u promoted to flat-CCS\n", i, textures[i].width, textures[i].height);
@@ -1685,34 +1962,29 @@ int main(int argc, char *argv[])
 		}
 	}
 
-	/* Allocate depth buffer BO (D24_UNORM_X8 = 4 bytes/pixel, Tile-4) */
-	uint32_t depth_pitch = compute_stride(fbs[0].width, IEGD_TILING_4);
-	uint32_t depth_size = compute_buf_size(depth_pitch, fbs[0].height, IEGD_TILING_4);
-	depth_bo = alloc_bo(fd, depth_size, IEGD_ALLOC_BIND);
-	if (!depth_bo) {
-		(void)dprintf(STDERR_FILENO, "ERROR: alloc depth BO (%u bytes)\n", depth_size);
-		goto out;
-	}
-
-	/* Allocate HiZ buffer (Tile-4 aligned) */
-	{
+	for (int d = 0; d < display_count; d++) {
+		struct render_display *rdisp = &displays[d];
+		uint32_t depth_pitch = compute_stride(rdisp->fbs[0].width, IEGD_TILING_4);
+		uint32_t depth_size = compute_buf_size(depth_pitch, rdisp->fbs[0].height, IEGD_TILING_4);
 		uint32_t hiz_pitch = ((depth_pitch + 511) / 512) * 128;
-		uint32_t hiz_qpitch = 8u * ((fbs[0].height + 31) / 32);
+		uint32_t hiz_qpitch = 8u * ((rdisp->fbs[0].height + 31) / 32);
 		uint32_t hiz_size = compute_buf_size(hiz_pitch, hiz_qpitch, IEGD_TILING_4);
-		hiz_bo = alloc_bo(fd, hiz_size, IEGD_ALLOC_BIND);
-		if (!hiz_bo) {
-			(void)dprintf(STDERR_FILENO, "ERROR: alloc HiZ BO (%u bytes)\n", hiz_size);
+		uint32_t fb_tiling = iegd_tiling_to_tilemode(rdisp->fbs[0].tiling);
+
+		rdisp->depth_gpuvm = alloc_gpuvm(fd, depth_size, IEGD_ALLOC_BIND);
+		if (!rdisp->depth_gpuvm) {
+			(void)dprintf(STDERR_FILENO, "ERROR: alloc depth GPUVM (%u bytes)\n", depth_size);
 			goto out;
 		}
-	}
-
-	/* Build template */
-	uint32_t fb_tiling = iegd_tiling_to_tilemode(fbs[0].tiling);
-	static uint32_t tmpl[BB_SIZE / 4];
-	struct patch_table pt = {0};
-	if (build_template(tmpl, BB_SIZE, fbs[0].width, fbs[0].height, fbs[0].stride, fb_tiling, textures, num_textures,
-					   fb_compressed, tex_compressed, &pt) < 0) {
-		goto out;
+		rdisp->hiz_gpuvm = alloc_gpuvm(fd, hiz_size, IEGD_ALLOC_BIND);
+		if (!rdisp->hiz_gpuvm) {
+			(void)dprintf(STDERR_FILENO, "ERROR: alloc HiZ GPUVM (%u bytes)\n", hiz_size);
+			goto out;
+		}
+		if (build_template(tmpls[d], BB_SIZE, rdisp->fbs[0].width, rdisp->fbs[0].height, rdisp->fbs[0].stride,
+						   fb_tiling, textures, num_textures, rdisp->fb_compressed, tex_compressed, &pts[d]) < 0) {
+			goto out;
+		}
 	}
 
 	/* Load FPS digit sprite sheet (digits16x16) */
@@ -1743,9 +2015,9 @@ int main(int argc, char *argv[])
 			digits_h = (uint32_t)dh;
 			digits_stride = compute_stride(digits_w, IEGD_TILING_4);
 			uint32_t dsz = compute_buf_size(digits_stride, digits_h, IEGD_TILING_4);
-			digits_bo = alloc_bo(fd, dsz, IEGD_ALLOC_BIND);
-			if (digits_bo) {
-				void *dm = map_bo(fd, digits_bo);
+			digits_gpuvm = alloc_gpuvm(fd, dsz, IEGD_ALLOC_BIND);
+			if (digits_gpuvm) {
+				void *dm = map_gpuvm(fd, digits_gpuvm);
 				if (dm) {
 					memset(dm, 0, dsz);
 					for (int y = 0; y < dh; y++) {
@@ -1758,8 +2030,8 @@ int main(int argc, char *argv[])
 					munmap(dm, dsz);
 					printf("  FPS digits: %s %dx%d\n", dig_path, dw, dh);
 				} else {
-					free_bo(fd, digits_bo);
-					digits_bo = NULL;
+					free_gpuvm(fd, digits_gpuvm);
+					digits_gpuvm = NULL;
 				}
 			}
 			stbi_image_free(ddata);
@@ -1770,166 +2042,142 @@ int main(int argc, char *argv[])
 
 	printf("Rendering — press 'q' to quit, 'f' to toggle FPS\n");
 
-	/* Frame loop */
-	struct timespec t0;
-	clock_gettime(CLOCK_MONOTONIC, &t0);
-	int frame = 0;
-	struct timespec fps_start;
-	clock_gettime(CLOCK_MONOTONIC, &fps_start);
-	uint32_t frames_since_fps = 0;
-	int show_fps = 1;
+	struct cube_shared sh = {
+		.fd = fd,
+		.tex_gpuvms = tex_gpuvms,
+		.tex_gpus = tex_gpus,
+		.num_textures = num_textures,
+		.digits_gpuvm = digits_gpuvm,
+		.digits_w = digits_w,
+		.digits_h = digits_h,
+		.digits_stride = digits_stride,
+	};
+	clock_gettime(CLOCK_MONOTONIC, &sh.t0);
+	atomic_int show_fps = 1;
+	int total_frames = 0;
 
-	while (!g_quit) {
-		struct timespec now;
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		float t = (float)(now.tv_sec - t0.tv_sec) + (float)(now.tv_nsec - t0.tv_nsec) * 1e-9f;
+	if (!use_prism) {
+		/* ── Full-screen: one render thread per monitor ── */
+		struct cube_thread_ctx ctx[MAX_OUTPUT_DISPLAYS];
+		pthread_t tids[MAX_OUTPUT_DISPLAYS];
+		int spawned = 0;
 
-		/* MVP matrix */
-		float proj[16], view[16], rotX[16], rotY[16], model[16], tmp[16], mvp[16];
-		uint32_t rw = fbs[0].width, rh = fbs[0].height;
-		mat4_perspective(proj, 45.0f * (3.14159265f / 180.0f), (float)rw / (float)rh, 0.1f, 100.0f);
-		mat4_translate(view, 0, 0, -2.2f);
-		mat4_rotate(rotX, t * 0.7f, 1, 0, 0);
-		mat4_rotate(rotY, t * 1.0f, 0, 1, 0);
-		mat4_multiply(model, rotY, rotX);
-		mat4_multiply(tmp, view, model);
-		mat4_multiply(mvp, proj, tmp);
+		memset(ctx, 0, sizeof(ctx));
+		for (int d = 0; d < display_count; d++) {
+			ctx[d].sh = &sh;
+			ctx[d].rdisp = &displays[d];
+			ctx[d].tmpl = tmpls[d];
+			ctx[d].pts = &pts[d];
+			ctx[d].p_show_fps = &show_fps;
+			ctx[d].index = d;
 
-		/* Render target */
-		struct local_fb_info fb;
-		int prism_buf_idx = -1;
+			struct iegd_exec_queue_create qc = {
+				.engine_class = IEGD_ENGINE_CLASS_RENDER,
+				.num_batchbuffers = 1,
+			};
+			if (ioctl(fd, IEGD_IOCTL_EXEC_QUEUE_CREATE, &qc) < 0) {
+				(void)dprintf(STDERR_FILENO, "ERROR: EXEC_QUEUE_CREATE for display %d: %s\n", d,
+							  IEGD_TEST_STRERR(errno));
+				g_quit = 1;
+				break;
+			}
+			ctx[d].eq_id = (int)qc.exec_queue_id;
+			if (pthread_create(&tids[d], NULL, cube_display_thread, &ctx[d]) != 0) {
+				(void)dprintf(STDERR_FILENO, "ERROR: pthread_create for display %d: %s\n", d, IEGD_TEST_STRERR(errno));
+				struct iegd_exec_queue_destroy qd = {.exec_queue_id = (uint32_t)ctx[d].eq_id};
+				ioctl(fd, IEGD_IOCTL_EXEC_QUEUE_DESTROY, &qd);
+				ctx[d].eq_id = -1;
+				g_quit = 1;
+				break;
+			}
+			spawned++;
+		}
 
-		if (use_prism) {
+		/* Main thread: keyboard only; rendering runs on the monitor threads. */
+		while (!g_quit) {
+			struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
+			if (poll(&pfd, 1, 100) > 0) {
+				char ch = 0;
+				if (read(STDIN_FILENO, &ch, 1) == 1) {
+					if (ch == 'q' || ch == 'Q') {
+						break;
+					}
+					if (ch == 'f' || ch == 'F') {
+						show_fps = !show_fps;
+					}
+				}
+			}
+		}
+		g_quit = 1;
+
+		/* Any display we failed to spawn has no joined context to flag; treat
+		 * a partial spawn as failure. */
+		ret = (spawned == display_count) ? 0 : 1;
+		for (int d = 0; d < spawned; d++) {
+			pthread_join(tids[d], NULL);
+			total_frames += (int)ctx[d].frames;
+			if (ctx[d].failed) {
+				ret = 1;
+			}
+		}
+		for (int d = 0; d < spawned; d++) {
+			struct iegd_exec_queue_destroy qd = {.exec_queue_id = (uint32_t)ctx[d].eq_id};
+			ioctl(fd, IEGD_IOCTL_EXEC_QUEUE_DESTROY, &qd);
+		}
+		printf("Done. %d frames.\n", total_frames);
+	} else {
+		/* ── Prism window: single-threaded ── */
+		struct timespec fps_start;
+		clock_gettime(CLOCK_MONOTONIC, &fps_start);
+		uint32_t frames_since_fps = 0;
+		int prism_err = 0;
+
+		/* Reusable batch buffers (BIND) — same rationale as the monitor threads. */
+		struct gpuvm *bb = alloc_gpuvm(fd, BB_SIZE, IEGD_ALLOC_BIND);
+		struct gpuvm *fps_bb = digits_gpuvm ? alloc_gpuvm(fd, 16384, IEGD_ALLOC_BIND) : NULL;
+		if (!bb) {
+			(void)dprintf(STDERR_FILENO, "ERROR: alloc batch buffer\n");
+			if (fps_bb) {
+				free_gpuvm(fd, fps_bb);
+			}
+			goto out;
+		}
+
+		while (!g_quit) {
+			struct timespec now;
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			float t = (float)(now.tv_sec - sh.t0.tv_sec) + (float)(now.tv_nsec - sh.t0.tv_nsec) * 1e-9f;
+
+			int prism_buf_idx = -1;
 			int rc = prism_next_buffer(&pc, &prism_buf_idx);
 			if (rc == 1) {
 				usleep(1000);
 				continue;
 			}
-			fb.width = (uint32_t)win_w;
-			fb.height = (uint32_t)win_h;
-			fb.stride = pc.buf_stride;
-			fb.gpu_addr = pc.bufs_alloc[prism_buf_idx].gpu_addr;
-			fb.handle = pc.bufs_alloc[prism_buf_idx].handle;
-			fb.tiling = pc.buf_tiling;
-		} else {
-			fb = fbs[1 - front_fb_index];
-		}
 
-		/* Alloc BB */
-		struct bo *bb = alloc_bo(fd, BB_SIZE, 0);
-		if (!bb) {
-			(void)dprintf(STDERR_FILENO, "ERROR: alloc BB\n");
-			goto out;
-		}
+			struct local_fb_info fb = {
+				.width = (uint32_t)win_w,
+				.height = (uint32_t)win_h,
+				.stride = pc.buf_stride,
+				.gpu_addr = pc.bufs_alloc[prism_buf_idx].gpu_addr,
+				.handle = pc.bufs_alloc[prism_buf_idx].handle,
+				.tiling = pc.buf_tiling,
+			};
 
-		/* HiZ fast-clear replaces CPU depth clear — no CPU clear needed */
-
-		uint32_t handles[32];
-		uint32_t hc = 0;
-		handles[hc++] = fb.handle;
-		handles[hc++] = depth_bo->handle;
-		if (hiz_bo) {
-			handles[hc++] = hiz_bo->handle;
-		}
-		for (int ti = 0; ti < num_textures; ti++) {
-			handles[hc++] = tex_bos[ti]->handle;
-		}
-
-		uint32_t last_seqno = 0;
-		if (render_frame(fd, bb, tmpl, BB_SIZE, &pt, mvp, fb.gpu_addr, depth_bo->gpu, hiz_bo ? hiz_bo->gpu : 0,
-						 tex_gpus, num_textures, handles, hc, (uint32_t)eq_id, &last_seqno) < 0) {
-			free_bo(fd, bb);
-			goto out;
-		}
-		free_bo(fd, bb);
-
-		/* FPS overlay via RCS build_blit (separate batch) */
-		if (show_fps && digits_bo && cur_fps > 0) {
-			struct bo *fps_bb = alloc_bo(fd, 16384, 0);
-			if (fps_bb) {
-				uint32_t *fm = map_bo(fd, fps_bb);
-				if (fm) {
-					struct render_surface dst_surf = {
-						.width = fb.width,
-						.height = fb.height,
-						.stride = fb.stride,
-						.format = SURFACEFORMAT_B8G8R8A8_UNORM,
-						.tiling = iegd_tiling_to_tilemode(fb.tiling),
-						.mocs_index = 2, /* IG_PAT: defer to PAT */
-						.gpu_addr = fb.gpu_addr,
-						.compression_format = fb_compressed ? CMF_R8_G8_B8_A8 : 0u,
-					};
-					struct render_surface dig_surf = {
-						.width = digits_w,
-						.height = digits_h,
-						.stride = digits_stride,
-						.format = SURFACEFORMAT_B8G8R8A8_UNORM,
-						.tiling = TILEMODE_TILE64,
-						.gpu_addr = digits_bo->gpu,
-					};
-					struct blit_ctx bctx;
-					if (build_blit_start(&bctx, fm, fps_bb->gpu, 16384, &dst_surf) == 0 &&
-						fps_overlay_blit(&bctx, &dig_surf, cur_fps, fb.width, fb.height, 0.5f) == 0 &&
-						build_blit_end(&bctx) == 0) {
-						munmap(fm, fps_bb->size);
-						uint32_t fh[2] = {fb.handle, digits_bo->handle};
-						if (submit_batch(fd, fps_bb, fh, 2, (uint32_t)eq_id, &last_seqno) < 0) {
-							(void)dprintf(STDERR_FILENO, "WARNING: FPS overlay submit failed: %s\n",
-										  IEGD_TEST_STRERR(errno));
-						}
-					} else {
-						munmap(fm, fps_bb->size);
-					}
-				}
-				free_bo(fd, fps_bb);
+			if (cube_render_to(&sh, eq_id, &displays[0], tmpls[0], &pts[0], &fb, t, show_fps, cur_fps, bb, fps_bb) <
+				0) {
+				prism_err = 1;
+				break;
 			}
-		}
-
-		/* Wait for GPU to finish before presenting */
-		if (last_seqno && iegd_wait(fd, eq_id, last_seqno, -1) < 0) {
-			(void)dprintf(STDERR_FILENO, "ERROR: WAIT_SEQNO: %s\n", IEGD_TEST_STRERR(errno));
-			goto out;
-		}
-
-		/* Present */
-		if (use_prism) {
 			if (prism_commit_buffer(&pc, prism_buf_idx) < 0) {
-				goto out;
+				prism_err = 1;
+				break;
 			}
-		} else {
-			/* Display mode: page flip */
-			int back = 1 - front_fb_index;
-			struct iegd_page_flip flip = {.handle = fbs[back].handle, .pad = 0};
 
-			wb.flags = IEGD_PAGE_FLIP_QUERY;
-			if (ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb) < 0) {
-				goto out;
-			}
-			wb.flags = 0;
-			if (ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
-				(void)dprintf(STDERR_FILENO, "ERROR: PAGE_FLIP: %s\n", IEGD_TEST_STRERR(errno));
-				goto out;
-			}
-			{
-				int r = 0;
-				do {
-					r = ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb);
-				} while (r < 0 && errno == EINTR);
-				if (r < 0) {
-					goto out;
-				}
-			}
-			front_fb_index = 1 - front_fb_index;
-		}
-
-		frame++;
-		frames_since_fps++;
-
-		/* FPS counter — update cur_fps every 1s */
-		{
+			total_frames++;
+			frames_since_fps++;
 			struct timespec fps_now;
 			clock_gettime(CLOCK_MONOTONIC, &fps_now);
-
 			double fps_elapsed =
 				(double)(fps_now.tv_sec - fps_start.tv_sec) + (double)(fps_now.tv_nsec - fps_start.tv_nsec) / 1e9;
 			if (fps_elapsed >= 1.0) {
@@ -1937,42 +2185,43 @@ int main(int argc, char *argv[])
 				fps_start = fps_now;
 				frames_since_fps = 0;
 			}
-		}
 
-		/* Check for 'q' without blocking */
-		struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
-		if (poll(&pfd, 1, 0) > 0) {
-			char ch = 0;
-			if (read(STDIN_FILENO, &ch, 1) == 1) {
-				if (ch == 'q' || ch == 'Q') {
-					break;
-				}
-				if (ch == 'f' || ch == 'F') {
-					show_fps = !show_fps;
+			struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
+			if (poll(&pfd, 1, 0) > 0) {
+				char ch = 0;
+				if (read(STDIN_FILENO, &ch, 1) == 1) {
+					if (ch == 'q' || ch == 'Q') {
+						break;
+					}
+					if (ch == 'f' || ch == 'F') {
+						show_fps = !show_fps;
+					}
 				}
 			}
 		}
-	}
 
-	printf("Done. %d frames.\n", frame);
-	ret = 0;
+		free_gpuvm(fd, bb);
+		if (fps_bb) {
+			free_gpuvm(fd, fps_bb);
+		}
+		if (prism_err) {
+			goto out;
+		}
+
+		printf("Done. %d frames.\n", total_frames);
+		ret = 0;
+	}
 
 out:
 	if (isatty(STDIN_FILENO)) {
 		tcsetattr(STDIN_FILENO, TCSANOW, &orig_tio);
 	}
-	if (depth_bo) {
-		free_bo(fd, depth_bo);
-	}
-	if (hiz_bo) {
-		free_bo(fd, hiz_bo);
-	}
-	if (digits_bo) {
-		free_bo(fd, digits_bo);
+	if (digits_gpuvm) {
+		free_gpuvm(fd, digits_gpuvm);
 	}
 	for (int i = 0; i < num_textures; i++) {
-		if (tex_bos[i]) {
-			free_bo(fd, tex_bos[i]);
+		if (tex_gpuvms[i]) {
+			free_gpuvm(fd, tex_gpuvms[i]);
 		}
 		if (textures[i].pixels) {
 			stbi_image_free(textures[i].pixels);
@@ -1984,13 +2233,21 @@ out:
 	}
 	if (use_prism) {
 		prism_disconnect(fd, &pc);
-	} else {
-		for (int i = 0; i < 2; i++) {
-			if (!fbs[i].handle) {
-				continue;
+	}
+	for (int d = 0; d < display_count; d++) {
+		if (displays[d].depth_gpuvm) {
+			free_gpuvm(fd, displays[d].depth_gpuvm);
+		}
+		if (displays[d].hiz_gpuvm) {
+			free_gpuvm(fd, displays[d].hiz_gpuvm);
+		}
+		if (!use_prism) {
+			for (int i = 0; i < 2; i++) {
+				if (displays[d].fbs[i].handle) {
+					struct iegd_close_gpuvm h = {.handle = displays[d].fbs[i].handle};
+					ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &h);
+				}
 			}
-			struct iegd_bo_handle h = {.handle = fbs[i].handle};
-			ioctl(fd, IEGD_IOCTL_FREE_BO, &h);
 		}
 	}
 	close(fd);

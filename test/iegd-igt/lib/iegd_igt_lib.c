@@ -47,20 +47,37 @@ int iegd_igt_get_info(struct iegd_info *info)
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
-/**
- * @brief Get display geometry from the driver.
- * @param info Output: pointer to iegd_display_info struct
- * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
- */
-int iegd_igt_get_display_info(struct iegd_display_info *info)
+int iegd_igt_get_display_list(int fd, struct iegd_display_list *list)
 {
-	if (!info) {
-		IEGD_IGT_FAIL("iegd_igt_get_display_info: info pointer is NULL");
+	if (fd < 0 || !list) {
+		errno = EINVAL;
+		return -1;
 	}
-	IEGD_IGT_SIMPLE_IOCTL("IEGD_IOCTL_GET_DISPLAY_INFO", IEGD_IOCTL_GET_DISPLAY_INFO, info);
-	iegd_igt_info("GET_DISPLAY_INFO width=%u height=%u stride=%u format=%u tiling=%u", info->width, info->height,
-				  info->stride, info->format, info->tiling);
-	return IEGD_IGT_RESULT_SUCCESS;
+
+	memset(list, 0, sizeof(*list));
+	return ioctl(fd, IEGD_IOCTL_GET_DISPLAY_LIST, list);
+}
+
+int iegd_igt_get_first_display(int fd, struct iegd_display_info *info)
+{
+	struct iegd_display_list list = {0};
+
+	if (!info) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	if (iegd_igt_get_display_list(fd, &list) < 0) {
+		return -1;
+	}
+
+	if (list.count == 0) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	*info = list.displays[0];
+	return 0;
 }
 
 /**
@@ -72,7 +89,7 @@ int iegd_igt_get_display_info(struct iegd_display_info *info)
 int iegd_igt_flip_state_init(int fd, struct iegd_igt_flip_state *state)
 {
 	struct iegd_display_info disp = {0};
-	struct iegd_alloc_bo alloc = {0};
+	struct iegd_alloc_gpuvm alloc = {0};
 	int ret = 0;
 	int saved_errno = 0;
 
@@ -87,44 +104,46 @@ int iegd_igt_flip_state_init(int fd, struct iegd_igt_flip_state *state)
 		return IEGD_IGT_RESULT_SUCCESS;
 	}
 
-	ret = ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &disp);
+	ret = iegd_igt_get_first_display(fd, &disp);
 	if (ret < 0 || disp.width == 0 || disp.height == 0) {
 		saved_errno = errno;
 		if (saved_errno == ENOTTY) {
-			IEGD_IGT_SKIP("device %s does not expose IEGD_IOCTL_GET_DISPLAY_INFO", iegd_igt_device_path());
+			IEGD_IGT_SKIP("device %s does not expose IEGD_IOCTL_GET_DISPLAY_LIST", iegd_igt_device_path());
 		}
-		IEGD_IGT_FAIL("IEGD_IOCTL_GET_DISPLAY_INFO failed on %s: %s", iegd_igt_device_path(),
+		IEGD_IGT_FAIL("IEGD_IOCTL_GET_DISPLAY_LIST failed on %s: %s", iegd_igt_device_path(),
 					  iegd_igt_strerr(saved_errno));
 	}
 
 	for (int i = 0; i < 2; i++) {
-		alloc = (struct iegd_alloc_bo){0};
+		alloc = (struct iegd_alloc_gpuvm){0};
 		alloc.size = 0; /* ignored for IEGD_ALLOC_SCANOUT */
 		alloc.vma_alignment = 1;
 		alloc.flags = IEGD_ALLOC_SCANOUT;
+		snprintf(alloc.display_name, sizeof(alloc.display_name), "%s", disp.display_name);
 		alloc.pad = 0;
-		ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc);
+		ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc);
 		if (ret < 0) {
 			saved_errno = errno;
 			for (int j = 0; j < i; j++) {
-				struct iegd_bo_handle fh = {.handle = state->scanout_handles[j]};
-				ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+				struct iegd_close_gpuvm fh = {.handle = state->scanout_handles[j]};
+				ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 				state->scanout_handles[j] = 0;
 			}
 			if (saved_errno == ENOTTY) {
-				IEGD_IGT_SKIP("device %s does not expose IEGD_IOCTL_ALLOC_BO", iegd_igt_device_path());
+				IEGD_IGT_SKIP("device %s does not expose IEGD_IOCTL_ALLOC_GPUVM", iegd_igt_device_path());
 			}
 			if (saved_errno == EACCES) {
 				IEGD_IGT_SKIP("device %s: not the display owner "
 							  "(another process holds scanout/page-flip permission)",
 							  iegd_igt_device_path());
 			}
-			IEGD_IGT_FAIL("IEGD_IOCTL_ALLOC_BO(SCANOUT) failed on %s: %s", iegd_igt_device_path(),
+			IEGD_IGT_FAIL("IEGD_IOCTL_ALLOC_GPUVM(SCANOUT) failed on %s: %s", iegd_igt_device_path(),
 						  iegd_igt_strerr(saved_errno));
 		}
 		state->scanout_handles[i] = alloc.handle;
 	}
 
+	snprintf(state->display_name, sizeof(state->display_name), "%s", disp.display_name);
 	state->front_idx = 0;
 	state->initialized = 1;
 
@@ -132,7 +151,7 @@ int iegd_igt_flip_state_init(int fd, struct iegd_igt_flip_state *state)
 }
 
 /**
- * @brief Free BOs held by a flip state and reset it.
+ * @brief Free GPUVMs held by a flip state and reset it.
  * @param fd Open IEGD device file descriptor
  * @param state Flip state to clean
  */
@@ -146,10 +165,10 @@ int iegd_igt_flip_state_cleanup(int fd, struct iegd_igt_flip_state *state)
 
 	for (int i = 0; i < 2; i++) {
 		if (state->scanout_handles[i]) {
-			struct iegd_bo_handle fh = {.handle = state->scanout_handles[i]};
+			struct iegd_close_gpuvm fh = {.handle = state->scanout_handles[i]};
 
-			if (ioctl(fd, IEGD_IOCTL_FREE_BO, &fh) < 0) {
-				iegd_igt_warn("FREE_BO handle=%u failed during cleanup (errno=%d: %s)", state->scanout_handles[i],
+			if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh) < 0) {
+				iegd_igt_warn("CLOSE_GPUVM handle=%u failed during cleanup (errno=%d: %s)", state->scanout_handles[i],
 							  errno, iegd_igt_strerr(errno));
 				result = IEGD_IGT_RESULT_FAIL;
 			}
@@ -157,6 +176,7 @@ int iegd_igt_flip_state_cleanup(int fd, struct iegd_igt_flip_state *state)
 		}
 	}
 	state->front_idx = 0;
+	state->display_name[0] = '\0';
 	state->initialized = 0;
 	return result;
 }
@@ -176,8 +196,8 @@ int iegd_igt_flip_state_cleanup(int fd, struct iegd_igt_flip_state *state)
  */
 int iegd_igt_page_flip_on_fd(int fd, struct iegd_igt_flip_state *state)
 {
-	struct iegd_page_flip_wait wb = {.pipe = 0, .flags = 0, .sequence = 0};
-	struct iegd_page_flip flip = {.handle = 0, .pad = 0};
+	struct iegd_page_flip_wait wb = {.flags = 0, .sequence = 0};
+	struct iegd_page_flip flip = {.handle = 0, .flags = 0};
 	int ret = 0;
 	int saved_errno = 0;
 
@@ -194,6 +214,9 @@ int iegd_igt_page_flip_on_fd(int fd, struct iegd_igt_flip_state *state)
 			return ret;
 		}
 	}
+
+	snprintf(wb.display_name, sizeof(wb.display_name), "%s", state->display_name);
+	snprintf(flip.display_name, sizeof(flip.display_name), "%s", state->display_name);
 
 	/* Step 1: QUERY — snapshot completed_seq */
 	wb.flags = IEGD_PAGE_FLIP_QUERY;
@@ -426,6 +449,51 @@ int iegd_igt_enumerate_displays(struct iegd_igt_display *list, int max)
 	return n;
 }
 
+int iegd_igt_enumerate_displays_all(struct iegd_igt_display *list, int max)
+{
+	const char *env = getenv("IEGD_DISPLAY"); /* NOLINT(concurrency-mt-unsafe) */
+	char buf[128];
+	char *save = NULL;
+	char *tok = NULL;
+	int n = 0;
+
+	if (!list || max <= 0) {
+		return 0;
+	}
+	if (!env || !*env || strcasecmp(env, "NONE") == 0 || strcasecmp(env, "NULL") == 0) {
+		return 0;
+	}
+	/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
+	strncpy(buf, env, sizeof(buf) - 1);
+	buf[sizeof(buf) - 1] = '\0';
+
+	for (tok = strtok_r(buf, ",", &save); tok != NULL && n < max; tok = strtok_r(NULL, ",", &save)) {
+		char *colon = strchr(tok, ':');
+		char *end = NULL;
+		u32 proto = 0;
+
+		if (colon) {
+			*colon = '\0';
+		}
+		/* Trim leading and trailing whitespace so " HDMI " matches. */
+		while (*tok == ' ' || *tok == '\t') {
+			tok++;
+		}
+		end = tok + strlen(tok);
+		while (end > tok && (end[-1] == ' ' || end[-1] == '\t')) {
+			*--end = '\0';
+		}
+		if (!proto_token_to_enum(tok, &proto)) {
+			continue;
+		}
+		list[n].proto = proto;
+		list[n].port = colon ? (u32)strtoul(colon + 1, NULL, 10) : 0;
+		list[n].name = iegd_igt_proto_name(proto);
+		n++;
+	}
+	return n;
+}
+
 int iegd_igt_connected_displays(struct iegd_igt_display *list, int max)
 {
 	int n = 0;
@@ -454,100 +522,104 @@ int iegd_igt_connected_displays(struct iegd_igt_display *list, int max)
 }
 
 /**
- * @brief Allocate a buffer object (BO) via IEGD_IOCTL_ALLOC_BO.
- * @param fd Open IEGD device file descriptor; must remain open for the lifetime of the BO.
- * @param bo Input/output: alloc_bo struct (size/alignment in, handle/gpu_addr out)
+ * @brief Allocate a GPUVM (GPUVM) via IEGD_IOCTL_ALLOC_GPUVM.
+ * @param fd Open IEGD device file descriptor; must remain open for the lifetime of the GPUVM.
+ * @param gpuvm Input/output: alloc_gpuvm struct (size/alignment in, handle/gpu_addr out)
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-int iegd_igt_alloc_bo(int fd, struct iegd_alloc_bo *bo)
+int iegd_igt_alloc_gpuvm(int fd, struct iegd_alloc_gpuvm *gpuvm)
 {
 	int ret = 0;
 	int saved_errno = 0;
 
-	if (!bo) {
-		IEGD_IGT_FAIL("iegd_igt_alloc_bo: bo pointer is NULL");
+	if (!gpuvm) {
+		IEGD_IGT_FAIL("iegd_igt_alloc_gpuvm: gpuvm pointer is NULL");
 	}
 
-	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, bo);
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, gpuvm);
 	saved_errno = errno;
 
 	if (ret < 0) {
 		if (saved_errno == ENOTTY) {
-			IEGD_IGT_SKIP("device %s does not expose IEGD_IOCTL_ALLOC_BO", iegd_igt_device_path());
+			IEGD_IGT_SKIP("device %s does not expose IEGD_IOCTL_ALLOC_GPUVM", iegd_igt_device_path());
 		}
-		IEGD_IGT_FAIL("IEGD_IOCTL_ALLOC_BO size=%u failed on %s: %s", bo->size, iegd_igt_device_path(),
+		IEGD_IGT_FAIL("IEGD_IOCTL_ALLOC_GPUVM size=%u failed on %s: %s", gpuvm->size, iegd_igt_device_path(),
 					  iegd_igt_strerr(saved_errno));
 	}
 
-	iegd_igt_info("ALLOC_BO size=%u handle=%u gpu_addr=0x%llx", bo->size, bo->handle, (unsigned long long)bo->gpu_addr);
+	iegd_igt_info("ALLOC_GPUVM size=%u handle=%u gpu_addr=0x%llx", gpuvm->size, gpuvm->handle,
+				  (unsigned long long)gpuvm->gpu_addr);
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
 /**
- * @brief Allocate a scanout buffer object, classifying failure as SKIP or FAIL.
+ * @brief Allocate a scanout GPUVM, classifying failure as SKIP or FAIL.
  * @param fd          Open IEGD device file descriptor; must be the scanout owner
- * @param bo          In: .flags must include IEGD_ALLOC_SCANOUT. Out: filled on success.
+ * @param gpuvm          In: .flags must include IEGD_ALLOC_SCANOUT. Out: filled on success.
  * @param label       Text appended to SKIP/FAIL messages for context; "" for none
  * @param cleanup     Called with @p cleanup_ctx before an early SKIP/FAIL return; may be NULL
  * @param cleanup_ctx Opaque context passed to @p cleanup
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-int iegd_igt_alloc_scanout_bo(int fd, struct iegd_alloc_bo *bo, const char *label, iegd_igt_cleanup_fn cleanup,
-							  void *cleanup_ctx)
+int iegd_igt_alloc_scanout_gpuvm(int fd, struct iegd_alloc_gpuvm *gpuvm, const char *label, iegd_igt_cleanup_fn cleanup,
+								 void *cleanup_ctx)
 {
 	int ret = 0;
 	int saved_errno = 0;
 
-	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, bo);
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, gpuvm);
 	if (ret < 0) {
 		saved_errno = errno;
 		if (cleanup) {
 			cleanup(cleanup_ctx);
 		}
 		if (saved_errno == EACCES) {
-			IEGD_IGT_SKIP("fd is not the scanout owner; cannot allocate scanout BO%s", label);
+			IEGD_IGT_SKIP("fd is not the scanout owner; cannot allocate scanout GPUVM%s", label);
 		}
 		if (saved_errno == ENODEV || saved_errno == ENOTTY) {
 			IEGD_IGT_SKIP("scanout allocation unavailable (errno=%d)", saved_errno);
 		}
-		IEGD_IGT_FAIL("ALLOC_BO(SCANOUT)%s failed: errno=%d", label, saved_errno);
+		IEGD_IGT_FAIL("ALLOC_GPUVM(SCANOUT)%s failed: errno=%d", label, saved_errno);
 	}
-	if (bo->handle == 0) {
+	if (gpuvm->handle == 0) {
 		if (cleanup) {
 			cleanup(cleanup_ctx);
 		}
-		IEGD_IGT_FAIL("scanout BO%s handle is zero", label);
+		IEGD_IGT_FAIL("scanout GPUVM%s handle is zero", label);
 	}
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
 /**
- * @brief Free a buffer object (BO) by handle via IEGD_IOCTL_FREE_BO.
- * @param fd Open IEGD device file descriptor on which the BO was allocated.
- * @param handle Handle returned by iegd_igt_alloc_bo()
+ * @brief Close this context's GPUVM handle via IEGD_IOCTL_CLOSE_GPUVM.
+ *
+ * Closes the handle; the backing object is freed only once its last reference
+ * (imports, mappings, scanout, ...) is dropped.
+ * @param fd Open IEGD device file descriptor on which the GPUVM was allocated.
+ * @param handle Handle returned by iegd_igt_alloc_gpuvm()
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-int iegd_igt_free_bo(int fd, u32 handle)
+int iegd_igt_free_gpuvm(int fd, u32 handle)
 {
-	struct iegd_bo_handle args;
+	struct iegd_close_gpuvm args;
 	int ret = 0;
 	int saved_errno = 0;
 
 	args.handle = handle;
 	args.reserved = 0;
 
-	ret = ioctl(fd, IEGD_IOCTL_FREE_BO, &args);
+	ret = ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &args);
 	saved_errno = errno;
 
 	if (ret < 0) {
 		if (saved_errno == ENOTTY) {
-			IEGD_IGT_SKIP("device %s does not expose IEGD_IOCTL_FREE_BO", iegd_igt_device_path());
+			IEGD_IGT_SKIP("device %s does not expose IEGD_IOCTL_CLOSE_GPUVM", iegd_igt_device_path());
 		}
-		IEGD_IGT_FAIL("IEGD_IOCTL_FREE_BO handle=%u failed on %s: %s", handle, iegd_igt_device_path(),
+		IEGD_IGT_FAIL("IEGD_IOCTL_CLOSE_GPUVM handle=%u failed on %s: %s", handle, iegd_igt_device_path(),
 					  iegd_igt_strerr(saved_errno));
 	}
 
-	iegd_igt_info("FREE_BO handle=%u", handle);
+	iegd_igt_info("CLOSE_GPUVM handle=%u", handle);
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 

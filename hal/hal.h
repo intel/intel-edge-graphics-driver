@@ -8,7 +8,9 @@
 
 #include <oal.h>
 #include <iegd.h>
-#include <xe_reg_defs.h>
+#include <cmn_reg_defs.h>
+#include "display/ops.h"
+#include "interrupt_platform.h"
 
 enum xe_force_wake_domain_id
 {
@@ -129,12 +131,43 @@ struct xe_pat_table_entry
 
 /* Device management */
 struct iegd_device;
-void force_wake_get(struct iegd_device *iegd_dev, enum xe_gt_type gt_type);
+int force_wake_get(struct iegd_device *iegd_dev, enum xe_gt_type gt_type);
 void force_wake_put(struct iegd_device *iegd_dev, enum xe_gt_type gt_type);
 void pat_init(struct iegd_device *iegd_dev, enum xe_gt_type gt_type);
 void flat_ccs_probe(struct iegd_device *iegd_dev);
 s32 device_init(struct iegd_device *iegd_dev);
 s32 device_deinit(struct iegd_device *iegd_dev);
+
+/* Display output management */
+int configure_pipe_misc(struct iegd_device *iegd_dev, u8 pipe);
+int configure_pipe_runtime_controls(struct iegd_device *iegd_dev, u8 pipe, u32 width, u32 height, u32 pxl_clk_khz,
+									u32 refresh_rate, bool is_dp);
+enum display_tiling normalize_tiling(struct iegd_device *iegd_dev, enum display_tiling tiling);
+int configure_cdclk(struct iegd_device *iegd_dev, u32 pixel_clock_khz);
+int enable_trans_ddi_func(struct iegd_device *iegd_dev, u8 pipe, u8 port, u8 lane_count,
+						  const struct display_proto_ops *proto_ops, bool hsync_positive, bool vsync_positive);
+int enable_ddi_buf(struct iegd_device *iegd_dev, u8 port, u8 lane_count, const struct display_proto_ops *proto_ops);
+void disable_ddi_buf(struct iegd_device *iegd_dev, u8 port);
+void reset_shared_display_state(struct iegd_device *iegd_dev);
+
+/* Display Power Well Management */
+int display_power_wait_for_clear(u32 reg, u32 mask, u32 timeout_us);
+int display_power_wait_for_state(u32 reg, u32 mask, u32 timeout_us);
+int display_power_init(struct iegd_device *iegd_dev);
+void display_power_fini(struct iegd_device *iegd_dev);
+int power_enable_dbuf(struct iegd_device *iegd_dev);
+void power_disable_dbuf(struct iegd_device *iegd_dev);
+int power_prepare_ddi(struct iegd_device *iegd_dev, u8 port, u8 pipe);
+bool power_ddi_io_after_phy(struct iegd_device *iegd_dev);
+int power_enable_ddi(struct iegd_device *iegd_dev, u8 port, u8 pipe);
+void power_disable_ddi(struct iegd_device *iegd_dev, u8 port, u8 pipe, bool release_shared_wells);
+void power_disable_all_ddi(struct iegd_device *iegd_dev);
+bool power_is_pipe_enabled(struct iegd_device *iegd_dev, u8 pipe);
+
+/* Display PHY */
+int phy_init(const struct phy_config *config);
+int phy_dp_set_signal_levels(struct iegd_device *iegd_dev, u8 port, u8 vs, u8 pe, u8 lane_count, u32 link_rate_khz);
+void phy_disable(struct iegd_device *iegd_dev, u8 port);
 
 /* Interrupt handling */
 void interrupt_init(struct iegd_device *iegd_dev);
@@ -143,6 +176,8 @@ void interrupt_uninstall(struct iegd_device *iegd_dev);
 void interrupt_display_postinstall(struct iegd_device *iegd_dev);
 void irq_enable_pipe_vblank(struct iegd_device *iegd_dev, u8 pipe);
 void irq_disable_pipe_vblank(struct iegd_device *iegd_dev, u8 pipe);
+void irq_postinstall(struct iegd_device *iegd_dev);
+void irq_reset(struct iegd_device *iegd_dev);
 
 /* Register management */
 void hal_set_mmio_base(oal_iomem_t *mmio_base);

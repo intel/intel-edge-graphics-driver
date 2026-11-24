@@ -6,7 +6,7 @@
 #ifndef _XE_INSTR_DEFS_H_
 #define _XE_INSTR_DEFS_H_
 
-#include "regs/xe_reg_defs.h"
+#include "regs/cmn_reg_defs.h"
 
 /*
  * The first dword of any GPU instruction is the "instruction header."  Bits

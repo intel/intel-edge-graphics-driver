@@ -139,7 +139,7 @@ int main()
 	/* Allocation loop */
 	int allocation_num = 0;
 	while (allocated_size < target_size) {
-		struct iegd_alloc_bo alloc_args;
+		struct iegd_alloc_gpuvm alloc_args;
 		u32 buffer_size = 0;
 		u32 alignment = 0;
 		void *mapped_addr = NULL;
@@ -167,7 +167,7 @@ int main()
 		alloc_args.size = buffer_size;
 		alloc_args.vma_alignment = alignment;
 
-		ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc_args);
+		ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc_args);
 		if (ret < 0) {
 			INFO("\n✗ Allocation failed after %d buffers: %s\n", buffer_count, strerror(errno));
 			INFO("  Requested size: %u bytes, alignment: %u\n", buffer_size, alignment);
@@ -179,9 +179,9 @@ int main()
 		if (mapped_addr == MAP_FAILED) {
 			INFO("\n✗ Mapping failed after %d buffers: %s\n", buffer_count, strerror(errno));
 			/* Free the allocated buffer */
-			struct iegd_bo_handle free_args = {0};
+			struct iegd_close_gpuvm free_args = {0};
 			free_args.handle = alloc_args.handle;
-			ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+			ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 			break;
 		}
 
@@ -256,7 +256,7 @@ int main()
 	int freed_count = 0;
 	for (int i = 0; i < buffer_count; i++) {
 		int idx = free_order[i];
-		struct iegd_bo_handle free_args = {0};
+		struct iegd_close_gpuvm free_args = {0};
 
 		/* Unmap first */
 		ret = munmap(buffers[idx].mapped_addr, buffers[idx].size);
@@ -267,7 +267,7 @@ int main()
 
 		/* Then free */
 		free_args.handle = buffers[idx].handle;
-		ret = ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ret = ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		if (ret < 0) {
 			ERR("✗ Failed to free buffer %d (handle 0x%08x): %s\n", idx, buffers[idx].handle, strerror(errno));
 			continue;

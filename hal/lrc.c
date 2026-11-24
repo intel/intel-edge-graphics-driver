@@ -6,8 +6,8 @@
 #include "oal.h"
 #include "hal.h"
 #include "vam.h"
-#include "regs/xe_engine_regs.h"
-#include "regs/xe_lrc_layout.h"
+#include "regs/cmn_engine_regs.h"
+#include "regs/cmn_lrc_layout.h"
 #include "instructions/xe_mi_commands.h"
 #include "exec_internal.h"
 #include "file_priv.h"
@@ -279,14 +279,14 @@ static inline u32 __iegd_lrc_regs_offset(struct iegd_lrc *lrc) { return iegd_lrc
 #define DECL_MAP_ADDR_HELPERS(elem)                                                                                    \
 	static inline void *__iegd_lrc_##elem##_map(struct iegd_lrc *lrc)                                                  \
 	{                                                                                                                  \
-		void *map = BUFFER_VIRT_ADDR(lrc->bo);                                                                         \
+		void *map = BUFFER_VIRT_ADDR(lrc->buf);                                                                        \
                                                                                                                        \
 		map += __iegd_lrc_##elem##_offset(lrc);                                                                        \
 		return map;                                                                                                    \
 	}                                                                                                                  \
 	static inline u32 __iegd_lrc_##elem##_ggtt_addr(struct iegd_lrc *lrc)                                              \
 	{                                                                                                                  \
-		return (u32)BUFFER_GGTT_ADDR(lrc->bo) + __iegd_lrc_##elem##_offset(lrc);                                       \
+		return (u32)BUFFER_GGTT_ADDR(lrc->buf) + __iegd_lrc_##elem##_offset(lrc);                                      \
 	}
 
 DECL_MAP_ADDR_HELPERS(ring)
@@ -476,23 +476,23 @@ int iegd_lrc_init(struct iegd_lrc *lrc, struct iegd_hw_engine *hwe, struct iegd_
 	lrc->ggtt = ggtt;
 	lrc->ppgtt = ppgtt;
 
-	lrc->bo = alloc_buffer(hwe->dev, ring_size + iegd_lrc_size(hwe->class), PAGE_SIZE, false);
-	if (oal_is_err(lrc->bo)) {
-		return oal_ptr_err(lrc->bo);
+	lrc->buf = alloc_buffer(hwe->dev, ring_size + iegd_lrc_size(hwe->class), PAGE_SIZE, false);
+	if (oal_is_err(lrc->buf)) {
+		return (int)oal_ptr_err(lrc->buf);
 	}
 
 	/* Allocate pages and create CPU mapping */
-	if (!vmap_buffer(lrc->bo)) {
-		free_buffer(lrc->bo);
-		lrc->bo = NULL;
+	if (!vmap_buffer(lrc->buf)) {
+		free_buffer(lrc->buf);
+		lrc->buf = NULL;
 		return -ENOMEM;
 	}
 
 	/* Bind to GGTT for GPU-visible access */
-	if (!bind_buffer_to_ggtt(ggtt, lrc->bo)) {
+	if (!bind_buffer_to_ggtt(ggtt, lrc->buf)) {
 		ERR("iegd_lrc_init: Failed to bind LRC to GGTT\n");
-		free_buffer(lrc->bo);
-		lrc->bo = NULL;
+		free_buffer(lrc->buf);
+		lrc->buf = NULL;
 		return -ENOMEM;
 	}
 
@@ -501,9 +501,9 @@ int iegd_lrc_init(struct iegd_lrc *lrc, struct iegd_hw_engine *hwe, struct iegd_
 
 	init_data = empty_lrc_data(hwe);
 	if (!init_data) {
-		unbind_buffer_from_ggtt(ggtt, lrc->bo);
-		free_buffer(lrc->bo);
-		lrc->bo = NULL;
+		unbind_buffer_from_ggtt(ggtt, lrc->buf);
+		free_buffer(lrc->buf);
+		lrc->buf = NULL;
 		return -ENOMEM;
 	}
 
@@ -547,11 +547,11 @@ int iegd_lrc_init(struct iegd_lrc *lrc, struct iegd_hw_engine *hwe, struct iegd_
  */
 void iegd_lrc_fini(struct iegd_lrc *lrc)
 {
-	if (lrc->bo) {
+	if (lrc->buf) {
 		if (lrc->ggtt) {
-			unbind_buffer_from_ggtt(lrc->ggtt, lrc->bo);
+			unbind_buffer_from_ggtt(lrc->ggtt, lrc->buf);
 		}
-		free_buffer(lrc->bo);
-		lrc->bo = NULL;
+		free_buffer(lrc->buf);
+		lrc->buf = NULL;
 	}
 }

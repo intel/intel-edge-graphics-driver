@@ -10,12 +10,12 @@
  * @par Subtest Inventory
  * | ## | Pri | Subtest Function Name                                        | Verifies                               |
  * |----|-----|--------------------------------------------------------------|----------------------------------------|
- * | 01 | P1  | subtest_valid_exec_wait                                      | valid submit+wait baseline             |
- * | 02 | P2  | subtest_null_batch_handles                                   | NULL batch_handles -> EINVAL           |
- * | 03 | P2  | subtest_invalid_queue_id                                     | bad queue id -> EINVAL                 |
- * | 04 | P2  | subtest_invalid_bo_handle                                    | bad bo handle -> ENOENT                |
- * | 05 | P2  | subtest_zero_batch_handle                                    | zero batch handle -> EINVAL            |
- * | 06 | P2  | subtest_batch_handle_not_in_list                             | batch not in handles -> EINVAL         |
+ * | 01 | P1  | subtest_01_valid_exec_wait                                   | valid submit+wait baseline             |
+ * | 02 | P2  | subtest_02_null_batch_handles                                | NULL batch_handles -> EINVAL           |
+ * | 03 | P2  | subtest_03_invalid_queue_id                                  | bad queue id -> EINVAL                 |
+ * | 04 | P2  | subtest_04_invalid_gpuvm_handle                              | bad gpuvm handle -> ENOENT             |
+ * | 05 | P2  | subtest_05_zero_batch_handle                                 | zero batch handle -> EINVAL            |
+ * | 06 | P2  | subtest_06_batch_handle_not_in_list                          | batch not in handles -> EINVAL         |
  */
 
 #include "core_exec_common.h"
@@ -28,7 +28,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 
-#define EXEC_BO_SIZE 4096U
+#define EXEC_GPUVM_SIZE 4096U
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                              */
@@ -93,7 +93,7 @@ static void cleanup_queue(int fd, u32 queue_id)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_null_batch_handles(void)
+static int subtest_02_null_batch_handles(void)
 {
 	int fd = -1;
 	u32 queue_id = 0;
@@ -132,7 +132,7 @@ static int subtest_null_batch_handles(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_invalid_queue_id(void)
+static int subtest_03_invalid_queue_id(void)
 {
 	int fd = -1;
 	u32 queue_id = 0;
@@ -164,18 +164,18 @@ static int subtest_invalid_queue_id(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Subtest: invalid BO handle in bo_handles                            */
+/* Subtest: invalid GPUVM handle in gpuvm_handles                            */
 /* ------------------------------------------------------------------ */
 
 /**
- * @brief EXEC_BATCHBUFFER with an invalid BO handle in bo_handles must return ENOENT.
+ * @brief EXEC_BATCHBUFFER with an invalid GPUVM handle in gpuvm_handles must return ENOENT.
  *
- * Passes a BO handle that was never allocated in this context.
- * The driver's lookup_bos() must reject it with -ENOENT.
+ * Passes a GPUVM handle that was never allocated in this context.
+ * The driver's lookup_gpuvms() must reject it with -ENOENT.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_invalid_bo_handle(void)
+static int subtest_04_invalid_gpuvm_handle(void)
 {
 	int fd = -1;
 	u32 queue_id = 0;
@@ -195,17 +195,17 @@ static int subtest_invalid_bo_handle(void)
 	exec.batch_handles = (u64)(uintptr_t)&batch_handle_val;
 	exec.num_batchbuffers = 1;
 	exec.exec_queue_id = queue_id;
-	exec.bo_handles = (u64)(uintptr_t)&invalid_handle;
-	exec.bo_handle_count = 1;
+	exec.gpuvm_handles = (u64)(uintptr_t)&invalid_handle;
+	exec.gpuvm_handle_count = 1;
 
 	ret = ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &exec);
 	obs_errno = (ret < 0) ? errno : 0;
 	cleanup_queue(fd, queue_id);
 
-	IEGD_IGT_ASSERT_EQ(obs_errno, ENOENT, "expected ENOENT for invalid BO handle 0xDEADBEEF, got errno=%d (%s)",
+	IEGD_IGT_ASSERT_EQ(obs_errno, ENOENT, "expected ENOENT for invalid GPUVM handle 0xDEADBEEF, got errno=%d (%s)",
 					   obs_errno, iegd_igt_strerr(obs_errno));
 
-	iegd_igt_info("EXEC_BATCHBUFFER correctly rejected invalid BO handle with ENOENT");
+	iegd_igt_info("EXEC_BATCHBUFFER correctly rejected invalid GPUVM handle with ENOENT");
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
@@ -221,7 +221,7 @@ static int subtest_invalid_bo_handle(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_zero_batch_handle(void)
+static int subtest_05_zero_batch_handle(void)
 {
 	int fd = -1;
 	u32 queue_id = 0;
@@ -236,8 +236,8 @@ static int subtest_zero_batch_handle(void)
 	}
 
 	/*
-	 * batch_handles[0] == 0 is rejected before lookup_bos is called
-	 * (handle 0 is never allocated — INVALID_HANDLE).  bo_handles is
+	 * batch_handles[0] == 0 is rejected before lookup_gpuvms is called
+	 * (handle 0 is never allocated — INVALID_HANDLE).  gpuvm_handles is
 	 * intentionally empty; the driver returns EINVAL before reaching it.
 	 */
 	// NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
@@ -245,8 +245,8 @@ static int subtest_zero_batch_handle(void)
 	exec.batch_handles = (u64)(uintptr_t)&zero_handle;
 	exec.num_batchbuffers = 1;
 	exec.exec_queue_id = queue_id;
-	exec.bo_handles = 0;
-	exec.bo_handle_count = 0;
+	exec.gpuvm_handles = 0;
+	exec.gpuvm_handle_count = 0;
 
 	ret = ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &exec);
 	obs_errno = (ret < 0) ? errno : 0;
@@ -260,29 +260,29 @@ static int subtest_zero_batch_handle(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* TC-SEC-01: batch handle not in bo_handles submission list           */
+/* TC-SEC-01: batch handle not in gpuvm_handles submission list           */
 /* ------------------------------------------------------------------ */
 
 /**
- * @brief TC-SEC-01: batch handle absent from bo_handles must return EINVAL.
+ * @brief TC-SEC-01: batch handle absent from gpuvm_handles must return EINVAL.
  *
- * Allocates two BOs: one to include in bo_handles (to satisfy lookup_bos),
- * and one to use as the batch handle but intentionally omit from bo_handles.
+ * Allocates two GPUVMs: one to include in gpuvm_handles (to satisfy lookup_gpuvms),
+ * and one to use as the batch handle but intentionally omit from gpuvm_handles.
  *
- * The driver must detect that the batch BO is not in the submission list and
+ * The driver must detect that the batch GPUVM is not in the submission list and
  * return -EINVAL.  This closes the TC-SEC-01 security gap: without this check
- * a caller could reference a BO that is not bound to the PPGTT for this job,
+ * a caller could reference a GPUVM that is not bound to the PPGTT for this job,
  * executing from an unmapped address.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_batch_handle_not_in_list(void)
+static int subtest_06_batch_handle_not_in_list(void)
 {
 	int fd = -1;
 	u32 queue_id = 0;
 	int ret = 0;
-	struct iegd_alloc_bo alloc_submitted = {.size = EXEC_BO_SIZE, .vma_alignment = 0, .flags = 0};
-	struct iegd_alloc_bo alloc_batch = {.size = EXEC_BO_SIZE, .vma_alignment = 0, .flags = 0};
+	struct iegd_alloc_gpuvm alloc_submitted = {.size = EXEC_GPUVM_SIZE, .vma_alignment = 0, .flags = 0};
+	struct iegd_alloc_gpuvm alloc_batch = {.size = EXEC_GPUVM_SIZE, .vma_alignment = 0, .flags = 0};
 	u32 submitted_handle = 0;
 	u32 batch_handle_val = 0;
 	struct iegd_exec_batchbuffer exec;
@@ -293,56 +293,57 @@ static int subtest_batch_handle_not_in_list(void)
 		return ret;
 	}
 
-	/* Allocate the BO that will be in bo_handles */
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc_submitted) < 0) {
+	/* Allocate the GPUVM that will be in gpuvm_handles */
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc_submitted) < 0) {
 		int saved = errno;
 		cleanup_queue(fd, queue_id);
 		if (saved == ENOTTY) {
-			IEGD_IGT_SKIP("IEGD_IOCTL_ALLOC_BO not available");
+			IEGD_IGT_SKIP("IEGD_IOCTL_ALLOC_GPUVM not available");
 		}
-		IEGD_IGT_FAIL("ALLOC_BO (submitted) failed: %s", iegd_igt_strerr(saved));
+		IEGD_IGT_FAIL("ALLOC_GPUVM (submitted) failed: %s", iegd_igt_strerr(saved));
 	}
 	submitted_handle = alloc_submitted.handle;
 
-	/* Allocate the batch BO — this will NOT be in bo_handles */
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc_batch) < 0) {
+	/* Allocate the batch GPUVM — this will NOT be in gpuvm_handles */
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc_batch) < 0) {
 		int saved = errno;
-		struct iegd_bo_handle fh = {.handle = submitted_handle, .reserved = 0};
-		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+		struct iegd_close_gpuvm fh = {.handle = submitted_handle, .reserved = 0};
+		(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 		cleanup_queue(fd, queue_id);
-		IEGD_IGT_FAIL("ALLOC_BO (batch) failed: %s", iegd_igt_strerr(saved));
+		IEGD_IGT_FAIL("ALLOC_GPUVM (batch) failed: %s", iegd_igt_strerr(saved));
 	}
 	batch_handle_val = alloc_batch.handle;
 
-	iegd_igt_info("submitted_handle=%u  batch_handle=%u (not in bo_handles list)", submitted_handle, batch_handle_val);
+	iegd_igt_info("submitted_handle=%u  batch_handle=%u (not in gpuvm_handles list)", submitted_handle,
+				  batch_handle_val);
 
 	/*
-	 * Submit with batch_handle pointing to alloc_batch, but bo_handles only
+	 * Submit with batch_handle pointing to alloc_batch, but gpuvm_handles only
 	 * contains submitted_handle.  The driver must return EINVAL because the
-	 * batch BO is not in the submission list.
+	 * batch GPUVM is not in the submission list.
 	 */
 	// NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
 	memset(&exec, 0, sizeof(exec));
 	exec.batch_handles = (u64)(uintptr_t)&batch_handle_val;
 	exec.num_batchbuffers = 1;
 	exec.exec_queue_id = queue_id;
-	exec.bo_handles = (u64)(uintptr_t)&submitted_handle;
-	exec.bo_handle_count = 1;
+	exec.gpuvm_handles = (u64)(uintptr_t)&submitted_handle;
+	exec.gpuvm_handle_count = 1;
 
 	ret = ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &exec);
 	obs_errno = (ret < 0) ? errno : 0;
 
 	{
-		struct iegd_bo_handle fh1 = {.handle = submitted_handle, .reserved = 0};
-		struct iegd_bo_handle fh2 = {.handle = batch_handle_val, .reserved = 0};
-		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &fh1);
-		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &fh2);
+		struct iegd_close_gpuvm fh1 = {.handle = submitted_handle, .reserved = 0};
+		struct iegd_close_gpuvm fh2 = {.handle = batch_handle_val, .reserved = 0};
+		(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh1);
+		(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh2);
 	}
 	cleanup_queue(fd, queue_id);
 
 	IEGD_IGT_ASSERT_EQ(obs_errno, EINVAL,
 					   "TC-SEC-01 FAIL: expected EINVAL when batch_handle=%u is absent from "
-					   "bo_handles list (only submitted_handle=%u is present), got errno=%d (%s)",
+					   "gpuvm_handles list (only submitted_handle=%u is present), got errno=%d (%s)",
 					   batch_handle_val, submitted_handle, obs_errno, iegd_igt_strerr(obs_errno));
 
 	iegd_igt_info("TC-SEC-01 PASS: EXEC_BATCHBUFFER correctly rejected batch handle "
@@ -357,18 +358,18 @@ static int subtest_batch_handle_not_in_list(void)
 /**
  * @brief Baseline: a valid noop submission must succeed and WAIT_SEQNO must complete.
  *
- * Allocates a one-page noop batch BO (MI_NOOP + MI_BATCH_BUFFER_END), submits
+ * Allocates a one-page noop batch GPUVM (MI_NOOP + MI_BATCH_BUFFER_END), submits
  * it on a render exec queue, then waits for GPU completion via
  * IEGD_IOCTL_WAIT_SEQNO.  Establishes that the happy path works before the
  * subsequent rejection subtests are exercised.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_valid_exec_wait(void)
+static int subtest_01_valid_exec_wait(void)
 {
 	int fd = -1;
 	u32 queue_id = 0;
-	struct iegd_alloc_bo alloc;
+	struct iegd_alloc_gpuvm alloc;
 	uint64_t seqno = 0;
 	struct iegd_wait_seqno wait;
 	int ret = 0;
@@ -387,7 +388,7 @@ static int subtest_valid_exec_wait(void)
 
 	ret = exec_submit_noop(fd, queue_id, &alloc, &seqno);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
-		(void)iegd_igt_free_bo(fd, alloc.handle);
+		(void)iegd_igt_free_gpuvm(fd, alloc.handle);
 		cleanup_queue(fd, queue_id);
 		return ret;
 	}
@@ -401,7 +402,7 @@ static int subtest_valid_exec_wait(void)
 	ret = ioctl(fd, IEGD_IOCTL_WAIT_SEQNO, &wait);
 	saved = (ret < 0) ? errno : 0;
 
-	(void)iegd_igt_free_bo(fd, alloc.handle);
+	(void)iegd_igt_free_gpuvm(fd, alloc.handle);
 	cleanup_queue(fd, queue_id);
 
 	IEGD_IGT_ASSERT_EQ(saved, 0, "IEGD_IOCTL_WAIT_SEQNO failed: %s", iegd_igt_strerr(saved));
@@ -419,34 +420,34 @@ int main(int argc, char **argv)
 {
 	static const struct iegd_igt_subtest subtests[6] = {
 		{
-			.name = "valid-exec-wait",
+			.name = "subtest_01_valid_exec_wait",
 			.description = "valid noop submission must execute and WAIT_SEQNO must complete",
-			.run = subtest_valid_exec_wait,
+			.run = subtest_01_valid_exec_wait,
 		},
 		{
-			.name = "null-batch-handles",
+			.name = "subtest_02_null_batch_handles",
 			.description = "EXEC_BATCHBUFFER batch_handles=0 (NULL ptr) must return EINVAL",
-			.run = subtest_null_batch_handles,
+			.run = subtest_02_null_batch_handles,
 		},
 		{
-			.name = "invalid-queue-id",
+			.name = "subtest_03_invalid_queue_id",
 			.description = "EXEC_BATCHBUFFER invalid exec_queue_id must return EINVAL",
-			.run = subtest_invalid_queue_id,
+			.run = subtest_03_invalid_queue_id,
 		},
 		{
-			.name = "invalid-bo-handle",
-			.description = "EXEC_BATCHBUFFER invalid BO handle in bo_handles must return ENOENT",
-			.run = subtest_invalid_bo_handle,
+			.name = "subtest_04_invalid_gpuvm_handle",
+			.description = "EXEC_BATCHBUFFER invalid GPUVM handle in gpuvm_handles must return ENOENT",
+			.run = subtest_04_invalid_gpuvm_handle,
 		},
 		{
-			.name = "zero-batch-handle",
+			.name = "subtest_05_zero_batch_handle",
 			.description = "EXEC_BATCHBUFFER batch_handles[0]==0 must return EINVAL",
-			.run = subtest_zero_batch_handle,
+			.run = subtest_05_zero_batch_handle,
 		},
 		{
-			.name = "batch-handle-not-in-list",
-			.description = "TC-SEC-01: batch handle absent from bo_handles must return EINVAL",
-			.run = subtest_batch_handle_not_in_list,
+			.name = "subtest_06_batch_handle_not_in_list",
+			.description = "TC-SEC-01: batch handle absent from gpuvm_handles must return EINVAL",
+			.run = subtest_06_batch_handle_not_in_list,
 		},
 	};
 

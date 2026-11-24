@@ -42,7 +42,7 @@
  *   X Y W H  window position and size (default 100 100 640 480)
  *
  *   If the Prism compositor is running, the program auto-registers as a
- *   window using triple-buffered shared BOs at (X,Y,W,H).
+ *   window using triple-buffered shared GPUVMs at (X,Y,W,H).
  *   Otherwise it runs in full-screen display mode (X Y W H are ignored).
  */
 
@@ -90,14 +90,35 @@
 /* =========================================================================
  * Global display state — set up by main(), read-only by threads after launch
  * ========================================================================= */
+#define MAX_OUTPUT_DISPLAYS 4
+
+static int discover_all_displays(int fd, struct iegd_display_info *displays, int max_displays)
+{
+	struct iegd_display_list list = {0};
+	int count = 0;
+
+	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_LIST, &list) < 0) {
+		return -1;
+	}
+	count = (int)list.count;
+	if (count > max_displays) {
+		count = max_displays;
+	}
+	memcpy(displays, list.displays, (size_t)count * sizeof(*displays));
+	return count;
+}
+
 static int g_fd = -1;
-static struct iegd_display_info g_display_info; /* Display geometry and tiling */
-static uint32_t g_bo_handles[2];				/* Scanout BO handles for cleanup */
-static void *g_fb_maps[2];						/* [0]=initial back, [1]=initial front */
-static int g_current_back;						/* index of the back buffer in g_fb_maps */
-static uint32_t *g_pixels;						/* current render target: g_fb_maps[g_current_back]
-												 * in display mode, g_pc.bufs_map[] in Prism mode */
-static uint32_t *g_original_fb;					/* malloc'd copy of the original front buffer */
+static struct iegd_display_info g_displays[MAX_OUTPUT_DISPLAYS];
+static int g_display_count = 0;
+static uint32_t g_gpuvm_handles[MAX_OUTPUT_DISPLAYS][2];
+static void *g_fb_maps[MAX_OUTPUT_DISPLAYS][2];
+static int g_current_back[MAX_OUTPUT_DISPLAYS];
+static struct iegd_page_flip_wait g_flip_waits[MAX_OUTPUT_DISPLAYS];
+static uint32_t *g_original_fbs[MAX_OUTPUT_DISPLAYS];
+static uint32_t *g_scratch_pixels;
+static uint32_t *g_pixels; /* current render target: g_scratch_pixels
+							* in display mode, g_pc.bufs_map[] in Prism mode */
 static int g_stride_pixels;
 static uint32_t g_fb_tiling;		   /* IEGD_TILING_* from GET_DISPLAY_INFO */
 static int g_draw_w, g_draw_h;		   /* ball physics bounds   */
@@ -115,9 +136,66 @@ static struct fps_digits g_digits; /* digit sprite sheet (160×16, BGRA) */
 static uint32_t g_cur_fps;		   /* current FPS, updated every ~1 s   */
 static int g_show_fps = 1;		   /* toggle via 'f' key at runtime     */
 
+static void release_scanout_buffers(void)
+{
+	for (int d = 0; d < g_display_count; d++) {
+		size_t fb_size = (size_t)g_displays[d].stride * g_displays[d].height;
+
+		for (int i = 0; i < 2; i++) {
+			struct iegd_close_gpuvm free_req = {0};
+
+			if (g_fb_maps[d][i]) {
+				munmap(g_fb_maps[d][i], fb_size);
+				g_fb_maps[d][i] = NULL;
+			}
+			if (g_gpuvm_handles[d][i]) {
+				free_req.handle = g_gpuvm_handles[d][i];
+				ioctl(g_fd, IEGD_IOCTL_CLOSE_GPUVM, &free_req);
+				g_gpuvm_handles[d][i] = 0;
+			}
+		}
+		free(g_original_fbs[d]);
+		g_original_fbs[d] = NULL;
+	}
+}
+
+static void restore_scanout_buffers(void)
+{
+	for (int d = 0; d < g_display_count; d++) {
+		struct iegd_display_info *disp = &g_displays[d];
+		size_t fb_size = (size_t)disp->stride * disp->height;
+		int back_idx = g_current_back[d];
+		struct iegd_page_flip_wait wait = {.flags = IEGD_PAGE_FLIP_QUERY, .sequence = 0};
+		struct iegd_page_flip flip = {.handle = g_gpuvm_handles[d][back_idx], .flags = 0};
+		int wait_ok = 1;
+
+		if (!g_original_fbs[d] || !g_fb_maps[d][back_idx] || !flip.handle) {
+			continue;
+		}
+
+		memcpy(g_fb_maps[d][back_idx], g_original_fbs[d], fb_size);
+		snprintf(wait.display_name, sizeof(wait.display_name), "%s", disp->display_name);
+		snprintf(flip.display_name, sizeof(flip.display_name), "%s", disp->display_name);
+
+		if (ioctl(g_fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wait) < 0) {
+			ERR("Warning: exit-time PAGE_FLIP query failed on %s: %s\n", disp->display_name, IEGD_TEST_STRERR(errno));
+			wait_ok = 0;
+		}
+		if (wait_ok) {
+			wait.flags = 0;
+			if (ioctl(g_fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
+				ERR("Warning: exit-time PAGE_FLIP failed on %s: %s\n", disp->display_name, IEGD_TEST_STRERR(errno));
+				wait_ok = 0;
+			}
+		}
+		if (wait_ok && ioctl(g_fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wait) < 0) {
+			ERR("Warning: exit-time WAIT_PAGE_FLIP failed on %s: %s\n", disp->display_name, IEGD_TEST_STRERR(errno));
+		}
+	}
+}
+
 /* =========================================================================
  * Frame synchronisation
- *
  * Protocol (per frame):
  *   flip thread increments g_frame_id, broadcasts g_cond_cleared
  *   workers wait until g_frame_id > their local last_frame, then draw
@@ -499,7 +577,6 @@ static void *worker_thread(void *arg)
 static void *flip_thread(void *arg)
 {
 	(void)arg;
-	struct iegd_page_flip_wait wb = {.pipe = 0, .flags = 0, .sequence = 0};
 	int frame = 0;
 	int fps_frames = 0;
 	int prism_buf_idx = 0;
@@ -530,16 +607,21 @@ static void *flip_thread(void *arg)
 
 		/* Step 1: snapshot completed_seq (display / direct window only) */
 		if (!g_use_prism) {
-			wb.flags = IEGD_PAGE_FLIP_QUERY;
-			if (ioctl(g_fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb) < 0) {
-				ERR("WAIT_PAGE_FLIP query failed: %s\n", IEGD_TEST_STRERR(errno));
-				request_exit();
-				pthread_cond_broadcast(&g_cond_cleared);
-				pthread_cond_broadcast(&g_cond_drawn);
-				pthread_mutex_unlock(&g_frame_mutex);
-				goto flip_thread_exit;
+			for (int d = 0; d < g_display_count; d++) {
+				struct iegd_page_flip_wait *wb = &g_flip_waits[d];
+				*wb = (struct iegd_page_flip_wait){.flags = IEGD_PAGE_FLIP_QUERY, .sequence = 0};
+				if (g_displays[d].display_name[0] != '\0') {
+					snprintf(wb->display_name, sizeof(wb->display_name), "%s", g_displays[d].display_name);
+				}
+				if (ioctl(g_fd, IEGD_IOCTL_WAIT_PAGE_FLIP, wb) < 0) {
+					ERR("WAIT_PAGE_FLIP query failed on %s: %s\n", g_displays[d].display_name, IEGD_TEST_STRERR(errno));
+					request_exit();
+					pthread_cond_broadcast(&g_cond_cleared);
+					pthread_cond_broadcast(&g_cond_drawn);
+					pthread_mutex_unlock(&g_frame_mutex);
+					goto flip_thread_exit;
+				}
 			}
-			wb.flags = 0;
 		}
 
 		/* Step 2: set up target buffer and clear */
@@ -551,9 +633,11 @@ static void *flip_thread(void *arg)
 			for (size_t i = 0; i < fill_count; i++)
 				p[i] = 0xFF000000u;
 		} else {
-			/* Display: restore full background */
-			uint32_t fb_size = g_display_info.stride * g_display_info.height;
-			memcpy(g_pixels, g_original_fb, fb_size);
+			/* Clear scratch buffer to opaque black */
+			size_t fill_count = (size_t)g_draw_w * (size_t)g_draw_h;
+			for (size_t i = 0; i < fill_count; i++) {
+				g_scratch_pixels[i] = 0xFF000000u;
+			}
 		}
 
 		/* Step 3: start new frame — wake all workers */
@@ -578,46 +662,55 @@ static void *flip_thread(void *arg)
 		if (should_exit())
 			break;
 
-		/* Draw FPS overlay (CPU, after workers, before present) */
-		if (g_digits.pixels && g_show_fps && g_cur_fps > 0) {
-			uint32_t stride_bytes = (uint32_t)g_stride_pixels * BYTES_PER_PIXEL;
-			uint32_t w = g_use_prism ? (uint32_t)g_draw_w : g_display_info.width;
-			uint32_t h = g_use_prism ? (uint32_t)g_draw_h : g_display_info.height;
-			fps_overlay_cpu(g_pixels, stride_bytes, w, h, g_fb_tiling, &g_digits, g_cur_fps);
-		}
-
 		/* Step 5-6: present the frame */
 		if (g_use_prism) {
+			if (g_digits.pixels && g_show_fps && g_cur_fps > 0) {
+				uint32_t stride_bytes = (uint32_t)g_stride_pixels * BYTES_PER_PIXEL;
+				fps_overlay_cpu(g_pixels, stride_bytes, (uint32_t)g_draw_w, (uint32_t)g_draw_h, g_fb_tiling, &g_digits,
+								g_cur_fps);
+			}
 			/* Commit this buffer to Prism */
 			if (prism_commit_buffer(&g_pc, prism_buf_idx) < 0)
 				break;
 		} else {
-			/* Display / direct window: flip and wait */
-			struct iegd_page_flip flip = {.handle = g_bo_handles[g_current_back], .pad = 0};
-			if (ioctl(g_fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
-				ERR("PAGE_FLIP failed: %s\n", IEGD_TEST_STRERR(errno));
-				pthread_mutex_lock(&g_frame_mutex);
-				request_exit();
-				pthread_cond_broadcast(&g_cond_cleared);
-				pthread_cond_broadcast(&g_cond_drawn);
-				pthread_mutex_unlock(&g_frame_mutex);
-				break;
-			}
-			if (ioctl(g_fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb) < 0) {
-				ERR("WAIT_PAGE_FLIP failed: %s\n", IEGD_TEST_STRERR(errno));
-				pthread_mutex_lock(&g_frame_mutex);
-				request_exit();
-				pthread_cond_broadcast(&g_cond_cleared);
-				pthread_cond_broadcast(&g_cond_drawn);
-				pthread_mutex_unlock(&g_frame_mutex);
-				break;
-			}
+			/* Display / direct window: copy scratch pixels to all displays and page-flip */
+			for (int d = 0; d < g_display_count; d++) {
+				struct iegd_display_info *disp = &g_displays[d];
+				int back_idx = g_current_back[d];
+				uint32_t *dst_map = (uint32_t *)g_fb_maps[d][back_idx];
+				uint32_t w = disp->width < (uint32_t)g_draw_w ? disp->width : (uint32_t)g_draw_w;
+				uint32_t h = disp->height < (uint32_t)g_draw_h ? disp->height : (uint32_t)g_draw_h;
 
-			/* Step 7: swap back buffer for next frame */
-			pthread_mutex_lock(&g_frame_mutex);
-			g_current_back ^= 1;
-			g_pixels = (uint32_t *)g_fb_maps[g_current_back];
-			pthread_mutex_unlock(&g_frame_mutex);
+				memset(dst_map, 0, (size_t)disp->stride * disp->height);
+
+				for (uint32_t y = 0; y < h; y++) {
+					for (uint32_t x = 0; x < w; x++) {
+						uint32_t color = g_scratch_pixels[(y * g_draw_w) + x];
+						put_pixel(dst_map, x, y, disp->stride, disp->tiling, color);
+					}
+				}
+
+				if (g_digits.pixels && g_show_fps && g_cur_fps > 0) {
+					fps_overlay_cpu(dst_map, disp->stride, disp->width, disp->height, disp->tiling, &g_digits,
+									g_cur_fps);
+				}
+
+				struct iegd_page_flip_wait *wb = &g_flip_waits[d];
+				struct iegd_page_flip flip = {.handle = g_gpuvm_handles[d][back_idx], .flags = 0};
+				wb->flags = 0;
+				snprintf(flip.display_name, sizeof(flip.display_name), "%s", disp->display_name);
+
+				if (ioctl(g_fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
+					ERR("PAGE_FLIP failed on %s: %s\n", disp->display_name, IEGD_TEST_STRERR(errno));
+					goto flip_thread_exit;
+				}
+				if (ioctl(g_fd, IEGD_IOCTL_WAIT_PAGE_FLIP, wb) < 0) {
+					ERR("WAIT_PAGE_FLIP failed on %s: %s\n", disp->display_name, IEGD_TEST_STRERR(errno));
+					goto flip_thread_exit;
+				}
+
+				g_current_back[d] ^= 1;
+			}
 		}
 
 		frame++;
@@ -662,14 +755,21 @@ int main(int argc, char *argv[])
 	int win_w = DEFAULT_WIN_W, win_h = DEFAULT_WIN_H;
 
 	/* --- Parse arguments ------------------------------------------------ */
+	char target_display[IEGD_DISPLAY_NAME_LEN] = {0};
+
+	int pos_args[7];
+	int npos = 0;
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-			printf("Usage: %s [-h|--help] [N] [BALLS] [SAME] [X Y W H]\n\n", argv[0]);
+		if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+			snprintf(target_display, sizeof(target_display), "%s", argv[++i]);
+		} else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+			printf("Usage: %s [-h|--help] [-d display] [N] [BALLS] [SAME] [X Y W H]\n\n", argv[0]);
 			printf("Multi-threaded CPU-rendered bouncing balls demo.\n\n");
 			printf("If the Prism compositor is running, renders in a window;\n");
 			printf("otherwise falls back to full-screen display mode.\n\n");
 			printf("Options:\n");
-			printf("  -h, --help  Show this help message and exit\n\n");
+			printf("  -h, --help  Show this help message and exit\n");
+			printf("  -d display  Target display name (e.g. HDMI-0, DP-1)\n\n");
 			printf("Arguments:\n");
 			printf("  N       Worker threads (default %d, max %d)\n", DEFAULT_INSTANCES, MAX_INSTANCES);
 			printf("  BALLS   Balls per thread (default %d, max %d)\n", DEFAULT_BALLS, MAX_BALLS);
@@ -678,34 +778,41 @@ int main(int argc, char *argv[])
 				   DEFAULT_WIN_W, DEFAULT_WIN_H);
 			printf("\nExamples:\n");
 			printf("  %s                          # display mode\n", argv[0]);
+			printf("  %s -d HDMI-0                # display mode on HDMI-0\n", argv[0]);
 			printf("  %s 14 100 1                 # 14 threads, 100 balls, same color\n", argv[0]);
 			printf("  %s 5 50 0 200 200 800 600   # Prism window at (200,200)\n", argv[0]);
 			return 0;
+		} else if (npos < 7) {
+			pos_args[npos++] = (int)strtol(argv[i], NULL, 10);
 		}
 	}
-	if (argc > 1) {
-		n_instances = (int)strtol(argv[1], NULL, 10);
+	if (npos > 0) {
+		n_instances = pos_args[0];
 	}
-	if (argc > 2) {
-		balls_per_thread = (int)strtol(argv[2], NULL, 10);
+	if (npos > 1) {
+		balls_per_thread = pos_args[1];
 	}
-	if (argc > 3) {
-		use_same_color = (int)strtol(argv[3], NULL, 10);
+	if (npos > 2) {
+		use_same_color = pos_args[2];
 	}
-	if (argc > 7) {
+	if (npos > 6) {
 		window = 1;
-		win_x = (int)strtol(argv[4], NULL, 10);
-		win_y = (int)strtol(argv[5], NULL, 10);
-		win_w = (int)strtol(argv[6], NULL, 10);
-		win_h = (int)strtol(argv[7], NULL, 10);
-		if (win_x < 0)
+		win_x = pos_args[3];
+		win_y = pos_args[4];
+		win_w = pos_args[5];
+		win_h = pos_args[6];
+		if (win_x < 0) {
 			win_x = 0;
-		if (win_y < 0)
+		}
+		if (win_y < 0) {
 			win_y = 0;
-		if (win_w < 64)
+		}
+		if (win_w < 64) {
 			win_w = 64;
-		if (win_h < 64)
+		}
+		if (win_h < 64) {
 			win_h = 64;
+		}
 	}
 
 	if (n_instances < 1 || n_instances > MAX_INSTANCES) {
@@ -800,20 +907,49 @@ int main(int argc, char *argv[])
 	}
 
 	/* --- Get display info ------------------------------------------------ */
-	if (ioctl(g_fd, IEGD_IOCTL_GET_DISPLAY_INFO, &g_display_info) < 0) {
-		const char *errmsg = IEGD_TEST_STRERR(errno);
-		ERR("GET_DISPLAY_INFO failed: %s\n", errmsg);
+	if (target_display[0] != '\0') {
+		struct iegd_display_info found[MAX_OUTPUT_DISPLAYS] = {{0}};
+
+		g_display_count = discover_all_displays(g_fd, found, MAX_OUTPUT_DISPLAYS);
+		if (g_display_count < 0) {
+			ERR("GET_DISPLAY_LIST failed: %s\n", IEGD_TEST_STRERR(errno));
+			close(g_fd);
+			return 1;
+		}
+		for (int i = 0; i < g_display_count; i++) {
+			if (strcmp(found[i].display_name, target_display) == 0) {
+				g_displays[0] = found[i];
+				g_display_count = 1;
+				break;
+			}
+		}
+		if (g_display_count != 1 || strcmp(g_displays[0].display_name, target_display) != 0) {
+			ERR("Display %s not found\n", target_display);
+			close(g_fd);
+			return 1;
+		}
+	} else {
+		struct iegd_display_info found[MAX_OUTPUT_DISPLAYS] = {{0}};
+		g_display_count = discover_all_displays(g_fd, found, MAX_OUTPUT_DISPLAYS);
+		if (g_display_count < 0) {
+			ERR("GET_DISPLAY_LIST failed: %s\n", IEGD_TEST_STRERR(errno));
+			close(g_fd);
+			return 1;
+		}
+		for (int i = 0; i < g_display_count; i++) {
+			g_displays[i] = found[i];
+		}
+	}
+
+	if (g_display_count == 0) {
+		ERR("No enabled displays found\n");
 		close(g_fd);
 		return 1;
 	}
-	g_stride_pixels = (int)(g_display_info.stride / (uint32_t)sizeof(uint32_t));
-	g_fb_tiling = g_display_info.tiling;
-	INFO("FB: %ux%u stride=%u size=%u bytes\n\n", g_display_info.width, g_display_info.height, g_display_info.stride,
-		 g_display_info.stride * g_display_info.height);
 
 	/* --- Try Prism compositor — if available, use window mode ----------- */
 	prism_client_init(&g_pc);
-	if (prism_connect(g_fd, &g_pc, "bb", win_x, win_y, win_w, win_h, IEGD_TILING_4, 0) == 0) {
+	if (prism_connect(g_fd, &g_pc, "bb", win_x, win_y, win_w, win_h, IEGD_TILING_4, 0, target_display) == 0) {
 		use_prism = 1;
 		window = 1;
 		INFO("\u2713 Prism connected (id=%u, triple-buffered)\n", g_pc.id);
@@ -869,10 +1005,38 @@ int main(int argc, char *argv[])
 		g_draw_x_off = 0;
 		g_draw_y_off = 0;
 	} else {
-		g_draw_w = (int)g_display_info.width;
-		g_draw_h = (int)g_display_info.height;
+		int max_w = 0, max_h = 0;
+		for (int d = 0; d < g_display_count; d++) {
+			INFO("Output display: %s (index %u)%s\n", g_displays[d].display_name, g_displays[d].display_index,
+				 target_display[0] != '\0' ? "" : " [default/all enabled]");
+			INFO("  FB: %ux%u stride=%u size=%u bytes\n", g_displays[d].width, g_displays[d].height,
+				 g_displays[d].stride, g_displays[d].stride * g_displays[d].height);
+			if ((int)g_displays[d].width > max_w) {
+				max_w = (int)g_displays[d].width;
+			}
+			if ((int)g_displays[d].height > max_h) {
+				max_h = (int)g_displays[d].height;
+			}
+		}
+		g_draw_w = max_w;
+		g_draw_h = max_h;
 		g_draw_x_off = 0;
 		g_draw_y_off = 0;
+
+		if (g_draw_w <= 0 || g_draw_h <= 0) {
+			ERR("Invalid display dimensions\n");
+			close(g_fd);
+			return 1;
+		}
+		g_scratch_pixels = malloc((size_t)g_draw_w * (size_t)g_draw_h * sizeof(uint32_t));
+		if (!g_scratch_pixels) {
+			ERR("malloc g_scratch_pixels failed\n");
+			close(g_fd);
+			return 1;
+		}
+		g_pixels = g_scratch_pixels;
+		g_stride_pixels = g_draw_w;
+		g_fb_tiling = IEGD_TILING_LINEAR;
 	}
 
 	if (use_prism) {
@@ -882,103 +1046,62 @@ int main(int argc, char *argv[])
 	}
 
 	/* --- Allocate framebuffers ------------------------------------------- */
-	void *mapped_addr = NULL;
-	void *mapped_addr2 = NULL;
-	struct iegd_alloc_bo alloc_bo = {0};
-	struct iegd_bo_handle free_req = {0};
-
 	if (!use_prism) {
-		/* Calculate buffer size in bytes */
-		uint32_t fb_size = g_display_info.stride * g_display_info.height;
+		for (int d = 0; d < g_display_count; d++) {
+			size_t fb_size = (size_t)g_displays[d].stride * g_displays[d].height;
 
-		/* Allocate first scanout buffer */
-		alloc_bo.flags = IEGD_ALLOC_SCANOUT;
-		alloc_bo.size = fb_size;
-		if (ioctl(g_fd, IEGD_IOCTL_ALLOC_BO, &alloc_bo) < 0) {
-			if (errno == EACCES) {
-				ERR("ALLOC_BO[0] denied: not the display owner "
-					"(another process holds scanout/page-flip permission)\n");
-				close(g_fd);
-				return 0;
+			for (int i = 0; i < 2; i++) {
+				struct iegd_alloc_gpuvm alloc_gpuvm = {
+					.flags = IEGD_ALLOC_SCANOUT,
+					.size = fb_size,
+					.vma_alignment = 1,
+				};
+				snprintf(alloc_gpuvm.display_name, sizeof(alloc_gpuvm.display_name), "%s", g_displays[d].display_name);
+
+				if (ioctl(g_fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc_gpuvm) < 0) {
+					int saved_errno = errno;
+
+					if (saved_errno == EACCES) {
+						ERR("ALLOC_GPUVM[%d] denied for %s: not the display owner\n", i, g_displays[d].display_name);
+						release_scanout_buffers();
+						free(g_scratch_pixels);
+						close(g_fd);
+						return 0;
+					}
+					ERR("ALLOC_GPUVM[%d] failed for %s: %s\n", i, g_displays[d].display_name,
+						IEGD_TEST_STRERR(saved_errno));
+					release_scanout_buffers();
+					free(g_scratch_pixels);
+					close(g_fd);
+					return 1;
+				}
+				g_gpuvm_handles[d][i] = alloc_gpuvm.handle;
+
+				void *map = mmap(NULL, fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, g_fd, (off_t)alloc_gpuvm.handle);
+				if (map == MAP_FAILED) {
+					ERR("mmap[%d] failed for %s\n", i, g_displays[d].display_name);
+					release_scanout_buffers();
+					free(g_scratch_pixels);
+					close(g_fd);
+					return 1;
+				}
+				g_fb_maps[d][i] = map;
 			}
-			const char *errmsg = IEGD_TEST_STRERR(errno);
-			ERR("ALLOC_BO[0] failed: %s\n", errmsg);
-			close(g_fd);
-			return 1;
-		}
-		g_bo_handles[0] = alloc_bo.handle;
-
-		/* Map first buffer */
-		mapped_addr = mmap(NULL, fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, g_fd, (off_t)alloc_bo.handle);
-		if (mapped_addr == MAP_FAILED) {
-			const char *errmsg = IEGD_TEST_STRERR(errno);
-			ERR("mmap[0] failed: %s\n", errmsg);
-			free_req.handle = g_bo_handles[0];
-			ioctl(g_fd, IEGD_IOCTL_FREE_BO, &free_req);
-			close(g_fd);
-			return 1;
-		}
-		g_fb_maps[0] = mapped_addr;
-
-		/* Allocate second scanout buffer */
-		alloc_bo.handle = 0;
-		if (ioctl(g_fd, IEGD_IOCTL_ALLOC_BO, &alloc_bo) < 0) {
-			if (errno == EACCES) {
-				ERR("ALLOC_BO[1] denied: not the display owner "
-					"(another process holds scanout/page-flip permission)\n");
-				free_req.handle = g_bo_handles[0];
-				ioctl(g_fd, IEGD_IOCTL_FREE_BO, &free_req);
-				munmap(mapped_addr, fb_size);
+			g_current_back[d] = 0;
+			g_original_fbs[d] = malloc(fb_size);
+			if (!g_original_fbs[d]) {
+				ERR("malloc original_fb failed for %s\n", g_displays[d].display_name);
+				release_scanout_buffers();
+				free(g_scratch_pixels);
 				close(g_fd);
-				return 0;
+				return 1;
 			}
-			const char *errmsg = IEGD_TEST_STRERR(errno);
-			ERR("ALLOC_BO[1] failed: %s\n", errmsg);
-			free_req.handle = g_bo_handles[0];
-			ioctl(g_fd, IEGD_IOCTL_FREE_BO, &free_req);
-			munmap(mapped_addr, fb_size);
-			close(g_fd);
-			return 1;
+			memcpy(g_original_fbs[d], g_fb_maps[d][1], fb_size);
+			for (size_t pixel = 0; pixel < fb_size / sizeof(uint32_t); pixel++) {
+				g_original_fbs[d][pixel] = 0xFF000000u;
+			}
 		}
-		g_bo_handles[1] = alloc_bo.handle;
-
-		/* Map second buffer */
-		mapped_addr2 = mmap(NULL, fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, g_fd, (off_t)alloc_bo.handle);
-		if (mapped_addr2 == MAP_FAILED) {
-			const char *errmsg = IEGD_TEST_STRERR(errno);
-			ERR("mmap[1] failed: %s\n", errmsg);
-			free_req.handle = g_bo_handles[1];
-			ioctl(g_fd, IEGD_IOCTL_FREE_BO, &free_req);
-			free_req.handle = g_bo_handles[0];
-			ioctl(g_fd, IEGD_IOCTL_FREE_BO, &free_req);
-			munmap(mapped_addr, fb_size);
-			close(g_fd);
-			return 1;
-		}
-		g_fb_maps[1] = mapped_addr2;
-		g_current_back = 0;
-		g_pixels = (uint32_t *)g_fb_maps[g_current_back];
-		INFO("\u2713 Allocated double-buffered scanout BOs (size=%u bytes each)\n\n", fb_size);
-	}
-
-	/* --- Save background (display mode only) ---------------------------- */
-	if (!use_prism) {
-		uint32_t fb_size = g_display_info.stride * g_display_info.height;
-		g_original_fb = malloc(fb_size);
-		if (!g_original_fb) {
-			ERR("malloc original_fb failed\n");
-			munmap(mapped_addr2, fb_size);
-			munmap(mapped_addr, fb_size);
-			close(g_fd);
-			return 1;
-		}
-		memcpy(g_original_fb, g_fb_maps[1], fb_size);
-		INFO("\u2713 Background saved from front buffer\n\n");
-		/* Initialize saved background to opaque black to avoid nondeterminism */
-		for (uint32_t i = 0; i < fb_size / (uint32_t)sizeof(uint32_t); i++) {
-			g_original_fb[i] = 0xFF000000u;
-		}
-		INFO("\u2713 Background initialized to black\n\n");
+		INFO("\u2713 Allocated double-buffered scanout GPUVMs for %d display(s)\n\n", g_display_count);
 	}
 
 	/* --- Allocate and initialise balls for all workers ------------------ */
@@ -987,11 +1110,10 @@ int main(int argc, char *argv[])
 		ERR("calloc WorkerArgs failed\n");
 		if (use_prism) {
 			prism_disconnect(g_fd, &g_pc);
+		} else {
+			release_scanout_buffers();
+			free(g_scratch_pixels);
 		}
-		free(g_original_fb);
-		uint32_t fb_size = g_display_info.stride * g_display_info.height;
-		munmap(mapped_addr2, fb_size);
-		munmap(mapped_addr, fb_size);
 		close(g_fd);
 		return 1;
 	}
@@ -1004,7 +1126,6 @@ int main(int argc, char *argv[])
 		wargs[t].balls = malloc(balls_per_thread * sizeof(Ball));
 		if (!wargs[t].balls) {
 			ERR("malloc balls[%d] failed\n", t);
-			/* best-effort cleanup */
 			for (int i = 0; i < t; i++) {
 				for (int b = 0; b < balls_per_thread; b++) {
 					free(wargs[i].balls[b].pixel_offsets);
@@ -1014,11 +1135,10 @@ int main(int argc, char *argv[])
 			free(wargs);
 			if (use_prism) {
 				prism_disconnect(g_fd, &g_pc);
+			} else {
+				release_scanout_buffers();
+				free(g_scratch_pixels);
 			}
-			free(g_original_fb);
-			uint32_t fb_size = g_display_info.stride * g_display_info.height;
-			munmap(mapped_addr2, fb_size);
-			munmap(mapped_addr, fb_size);
 			close(g_fd);
 			return 1;
 		}
@@ -1052,11 +1172,10 @@ int main(int argc, char *argv[])
 		free(wargs);
 		if (use_prism) {
 			prism_disconnect(g_fd, &g_pc);
+		} else {
+			release_scanout_buffers();
+			free(g_scratch_pixels);
 		}
-		free(g_original_fb);
-		uint32_t fb_size = g_display_info.stride * g_display_info.height;
-		munmap(mapped_addr2, fb_size);
-		munmap(mapped_addr, fb_size);
 		close(g_fd);
 		return 1;
 	}
@@ -1118,31 +1237,9 @@ int main(int argc, char *argv[])
 	restore_terminal_mode(&old_tio);
 	INFO("\n\u2713 All threads stopped\n");
 
-	/* --- Exit cleanup: mode-specific ------------------------------------ */
 	if (!use_prism) {
-		/* Display mode: restore background and make it visible */
-		uint32_t fb_size = g_display_info.stride * g_display_info.height;
-		memcpy(g_pixels, g_original_fb, fb_size);
-		struct iegd_page_flip_wait wb_exit = {.pipe = 0, .flags = 0, .sequence = 0};
-		int wb_exit_ok = 1;
-		wb_exit.flags = IEGD_PAGE_FLIP_QUERY;
-		if (ioctl(g_fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb_exit) < 0) {
-			ERR("Warning: exit-time PAGE_FLIP query failed: %s\n", IEGD_TEST_STRERR(errno));
-			wb_exit_ok = 0;
-		}
-		if (wb_exit_ok) {
-			wb_exit.flags = 0;
-			struct iegd_page_flip flip_exit = {.handle = g_bo_handles[g_current_back], .pad = 0};
-			if (ioctl(g_fd, IEGD_IOCTL_PAGE_FLIP, &flip_exit) < 0) {
-				ERR("Warning: exit-time PAGE_FLIP failed: %s\n", IEGD_TEST_STRERR(errno));
-				wb_exit_ok = 0;
-			}
-		}
-		if (wb_exit_ok) {
-			if (ioctl(g_fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb_exit) < 0)
-				ERR("Warning: exit-time WAIT_PAGE_FLIP failed: %s\n", IEGD_TEST_STRERR(errno));
-		}
-		INFO("\u2713 Display restored\n");
+		restore_scanout_buffers();
+		INFO("✓ Display restored\n");
 	}
 
 cleanup:
@@ -1157,26 +1254,12 @@ cleanup:
 		free(wargs[t].balls);
 	}
 	free(wargs);
-	free(g_original_fb);
 
 	if (use_prism) {
 		prism_disconnect(g_fd, &g_pc);
 	} else {
-		uint32_t fb_size = g_display_info.stride * g_display_info.height;
-		if (mapped_addr2)
-			munmap(mapped_addr2, fb_size);
-		if (mapped_addr)
-			munmap(mapped_addr, fb_size);
-
-		struct iegd_bo_handle free_req = {0};
-		if (g_bo_handles[1]) {
-			free_req.handle = g_bo_handles[1];
-			ioctl(g_fd, IEGD_IOCTL_FREE_BO, &free_req);
-		}
-		if (g_bo_handles[0]) {
-			free_req.handle = g_bo_handles[0];
-			ioctl(g_fd, IEGD_IOCTL_FREE_BO, &free_req);
-		}
+		release_scanout_buffers();
+		free(g_scratch_pixels);
 	}
 
 	close(g_fd);

@@ -1,0 +1,1167 @@
+From ba09e3ae63cdcf43fa85f539d8d2523ac8c0f68c Mon Sep 17 00:00:00 2001
+From: Intel Edge Graphics Driver <intel-edge-graphics-driver@intel.com>
+Date: Tue, 7 Jul 2026 12:17:20 -0700
+Subject: [PATCH] iegd: add IEGD (/dev/iegd) Weston compositor backend
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Adds a new iegd backend so the Weston compositor runs directly on the
+IEGD kernel driver (/dev/iegd) without DRM/KMS, using the standard
+GBM + EGL (gl-renderer) + IEGD page-flip path.
+
+Architecture (mirrors kmscube --iegd-gbm):
+  gbm_create_device(/dev/iegd)  →  Mesa forces iris driver
+  EGL_PLATFORM_GBM_KHR + gbm_surface(IEGD_FORMAT_MOD_TILE64_XE2)
+  repaint_output → lock_front_buffer → PAGE_FLIP → WAIT_PAGE_FLIP
+  → release_buffer → arm_frame_timer
+
+New files:
+  include/libweston/backend-iegd.h        config struct + version
+  libweston/backend-iegd/iegd.c           backend (~450 lines)
+  libweston/backend-iegd/meson.build      build rules
+  IEGD_BACKEND_PLAN.txt                   implementation notes
+
+Modified files:
+  include/libweston/libweston.h    WESTON_BACKEND_IEGD enum value
+  frontend/config-helpers.c        backend_name_map entry
+  libweston/compositor.c           .so name map entry
+  frontend/main.c                  load_iegd_backend() + switch case
+  meson_options.txt                backend-iegd option + iegd default
+
+Build:
+  meson setup build --prefix=... -Dbackend-iegd=true \
+    -Drenderer-gl=true -Dbackend-default=iegd ...
+  ninja -C build install
+
+Verified: compiles and installs iegd-backend.so cleanly.
+
+The IEGD UAPI include path is a -Diegd-headers option rather than a walk up
+from meson.current_build_dir(), which only resolved when the build directory
+sat at one exact depth inside the driver tree.
+---
+ IEGD_BACKEND_PLAN.txt              |  71 +++
+ frontend/config-helpers.c          |   1 +
+ frontend/main.c                    |  60 +++
+ include/libweston/backend-iegd.h   |  51 ++
+ include/libweston/libweston.h      |   1 +
+ libweston/backend-iegd/iegd.c      | 733 +++++++++++++++++++++++++++++
+ libweston/backend-iegd/meson.build |  55 +++
+ libweston/compositor.c             |   1 +
+ libweston/meson.build              |   3 +-
+ meson_options.txt                  |  14 +-
+ 10 files changed, 988 insertions(+), 2 deletions(-)
+ create mode 100644 IEGD_BACKEND_PLAN.txt
+ create mode 100644 include/libweston/backend-iegd.h
+ create mode 100644 libweston/backend-iegd/iegd.c
+ create mode 100644 libweston/backend-iegd/meson.build
+
+diff --git a/IEGD_BACKEND_PLAN.txt b/IEGD_BACKEND_PLAN.txt
+new file mode 100644
+index 00000000..0714f740
+--- /dev/null
++++ b/IEGD_BACKEND_PLAN.txt
+@@ -0,0 +1,71 @@
++IEGD Weston Backend — Implementation Plan
++==========================================
++
++Goal
++----
++Add an iegd Weston backend (iegd-backend.so) so the Weston compositor runs on
++/dev/iegd using GBM + EGL (gl-renderer) + IEGD page-flip.  Structurally a
++stripped-down DRM backend with KMS replaced by IEGD ioctls.
++
++Architecture
++------------
++- Opens /dev/iegd, queries IEGD_IOCTL_GET_DISPLAY_LIST for display geometry.
++- Creates gbm_device(/dev/iegd) — Mesa GBM backend detects IEGD, forces iris.
++- Initialises gl-renderer via EGL_PLATFORM_GBM_KHR.
++- Per output:
++    gbm_surface_create_with_modifiers(IEGD_FORMAT_MOD_TILE64_XE2)
++    gl-renderer output_window_create(gbm_surface)
++- Repaint loop (mirrors kmscube --iegd-gbm):
++    repaint_output  ->  lock_front_buffer  ->  PAGE_FLIP  ->  WAIT_PAGE_FLIP
++    ->  release_buffer(prev_bo)  ->  arm_frame_timer
++- Vsync: /dev/iegd has no .poll; timer fires after blocking WAIT_PAGE_FLIP
++  and calls weston_output_finish_frame_from_timer.
++  TODO: worker thread + eventfd for true non-blocking vblank sync.
++
++Files added / modified
++----------------------
++New:
++  include/libweston/backend-iegd.h        — config struct + version
++  libweston/backend-iegd/iegd.c           — backend implementation (~450 lines)
++  libweston/backend-iegd/meson.build      — build rules
++
++Modified:
++  include/libweston/libweston.h           — add WESTON_BACKEND_IEGD enum value
++  frontend/config-helpers.c              — add { "iegd","iegd-backend.so",... }
++  libweston/compositor.c                 — add "iegd-backend.so" to .so name map
++  frontend/main.c                        — add load_iegd_backend() + switch case
++  meson_options.txt                      — add backend-iegd option + iegd default
++
++Mesa changes (branch iegd2-26.1.1_gles_iegd_gbm_egl_weston)
++-------------------------------------------------------------
++No Mesa source changes required beyond the existing GBM+EGL IEGD path.
++The Mesa GBM backend already detects /dev/iegd (GET_INFO ioctl), forces the iris
++driver, and allocates scanout BOs via ALLOC_BO(SCANOUT|GLOBAL).
++
++Build
++-----
++  cd /root/weston
++  meson setup build --prefix=/media/myvdi/build/install_dir-64   \
++    -Dbackend-drm=false  -Dbackend-headless=false                 \
++    -Dbackend-pipewire=false  -Dbackend-rdp=false                 \
++    -Dbackend-vnc=false  -Dbackend-wayland=false                  \
++    -Dbackend-x11=false  -Dbackend-iegd=true                      \
++    -Drenderer-gl=true   -Drenderer-vulkan=false                   \
++    -Dbackend-default=iegd  -Dtools=''                             \
++    -Dcolor-management-lcms=false  -Dremoting=false                \
++    -Dpipewire=false  -Dxwayland=false
++  ninja -C build install
++
++Run
++---
++  LD_LIBRARY_PATH=/media/myvdi/build/install_dir-64/lib64:...     \
++  GBM_BACKENDS_PATH=/media/myvdi/build/install_dir-64/lib64/gbm   \
++  /media/myvdi/build/install_dir-64/bin/weston --backend=iegd
++
++Key constraints / future work
++------------------------------
++1. No cursor plane — uses GL software cursor (weston-cursor).
++2. Input: needs libinput / seatd (run as root or with seat permissions).
++3. Client zero-copy: IEGD has no dmabuf export — Wayland clients use wl_shm only.
++4. Vsync: blocking WAIT_PAGE_FLIP (~1 frame latency) — replace with eventfd.
++5. Single output/head, no hotplug, no multi-monitor.
+diff --git a/frontend/config-helpers.c b/frontend/config-helpers.c
+index 18b8c74f..f2a0ab3d 100644
+--- a/frontend/config-helpers.c
++++ b/frontend/config-helpers.c
+@@ -41,6 +41,7 @@ struct {
+ } backend_name_map[] = {
+ 	{ "drm", "drm-backend.so", WESTON_BACKEND_DRM },
+ 	{ "headless", "headless-backend.so", WESTON_BACKEND_HEADLESS },
++	{ "iegd", "iegd-backend.so", WESTON_BACKEND_IEGD },
+ 	{ "pipewire", "pipewire-backend.so", WESTON_BACKEND_PIPEWIRE },
+ 	{ "rdp", "rdp-backend.so", WESTON_BACKEND_RDP },
+ 	{ "vnc", "vnc-backend.so", WESTON_BACKEND_VNC },
+diff --git a/frontend/main.c b/frontend/main.c
+index ad83bb5a..da701c23 100644
+--- a/frontend/main.c
++++ b/frontend/main.c
+@@ -63,6 +63,7 @@
+ 
+ #include <libweston/backend-drm.h>
+ #include <libweston/backend-headless.h>
++#include <libweston/backend-iegd.h>
+ #include <libweston/backend-pipewire.h>
+ #include <libweston/backend-rdp.h>
+ #include <libweston/backend-vnc.h>
+@@ -4294,6 +4295,62 @@ headless_backend_output_configure(struct weston_output *output)
+ 							 WESTON_WINDOWED_OUTPUT_HEADLESS);
+ }
+ 
++static void
++iegd_heads_changed(struct wl_listener *listener, void *arg)
++{
++	struct weston_compositor *compositor = arg;
++	struct wet_compositor *wet = to_wet_compositor(compositor);
++	struct wet_backend *wb = container_of(listener, struct wet_backend,
++					       heads_changed_listener);
++	struct weston_head *head;
++	struct weston_output *output;
++
++	/* For every newly-connected head that doesn't yet have an output,
++	 * create and immediately enable one (IEGD has a single static display). */
++	wl_list_for_each(head, &compositor->head_list, compositor_link) {
++		if (head->backend != wb->backend)
++			continue;
++		if (!weston_head_is_connected(head))
++			continue;
++		if (weston_head_get_output(head))
++			continue;
++
++		output = weston_compositor_create_output(compositor, head,
++							 weston_head_get_name(head));
++		if (!output) {
++			weston_log("iegd: failed to create output for head '%s'\n",
++				   weston_head_get_name(head));
++			wet->init_failed = true;
++			continue;
++		}
++
++		if (weston_output_enable(output) < 0) {
++			weston_log("iegd: failed to enable output '%s'\n",
++				   weston_head_get_name(head));
++			weston_output_destroy(output);
++			wet->init_failed = true;
++		}
++	}
++}
++
++static int
++load_iegd_backend(struct weston_compositor *c,
++		  int *argc, char **argv, struct weston_config *wc,
++		  enum weston_renderer_type renderer)
++{
++	struct weston_iegd_backend_config config = {{ 0, }};
++	struct wet_backend *wb;
++
++	config.base.struct_version = WESTON_IEGD_BACKEND_CONFIG_VERSION;
++	config.base.struct_size = sizeof(struct weston_iegd_backend_config);
++	config.renderer = renderer == WESTON_RENDERER_AUTO ?
++		WESTON_RENDERER_GL : renderer;
++
++	wb = wet_compositor_load_backend(c, WESTON_BACKEND_IEGD, &config.base,
++					 iegd_heads_changed, NULL);
++	return wb ? 0 : -1;
++}
++
+ static int
+ load_headless_backend(struct weston_compositor *c,
+ 		      int *argc, char **argv, struct weston_config *wc,
+@@ -5027,6 +5084,9 @@ load_backend(struct weston_compositor *compositor, const char *name,
+ 	case WESTON_BACKEND_HEADLESS:
+ 		return load_headless_backend(compositor, argc, argv, config,
+ 					     renderer);
++	case WESTON_BACKEND_IEGD:
++		return load_iegd_backend(compositor, argc, argv, config,
++					 renderer);
+ 	case WESTON_BACKEND_PIPEWIRE:
+ 		return load_pipewire_backend(compositor, argc, argv, config,
+ 					     renderer);
+diff --git a/include/libweston/backend-iegd.h b/include/libweston/backend-iegd.h
+new file mode 100644
+index 00000000..3a387bf5
+--- /dev/null
++++ b/include/libweston/backend-iegd.h
+@@ -0,0 +1,51 @@
++/*
++ * Copyright © 2024 Intel Corporation
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the
++ * next paragraph) shall be included in all copies or substantial
++ * portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
++ * BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
++ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#ifndef WESTON_COMPOSITOR_IEGD_H
++#define WESTON_COMPOSITOR_IEGD_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <libweston/libweston.h>
++
++#define WESTON_IEGD_BACKEND_CONFIG_VERSION 1
++
++struct weston_iegd_backend_config {
++	struct weston_backend_config base;
++
++	/** Path to the IEGD device node. NULL defaults to "/dev/iegd". */
++	const char *device;
++
++	/** Renderer to use. WESTON_RENDERER_AUTO defaults to GL. */
++	enum weston_renderer_type renderer;
++};
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* WESTON_COMPOSITOR_IEGD_H */
+diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index 2c223c8f..e2ae6a03 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -2425,6 +2425,7 @@ weston_compositor_add_destroy_listener_once(struct weston_compositor *compositor
+ enum weston_compositor_backend {
+ 	WESTON_BACKEND_DRM,
+ 	WESTON_BACKEND_HEADLESS,
++	WESTON_BACKEND_IEGD,
+ 	WESTON_BACKEND_PIPEWIRE,
+ 	WESTON_BACKEND_RDP,
+ 	WESTON_BACKEND_VNC,
+diff --git a/libweston/backend-iegd/iegd.c b/libweston/backend-iegd/iegd.c
+new file mode 100644
+index 00000000..b0607e1a
+--- /dev/null
++++ b/libweston/backend-iegd/iegd.c
+@@ -0,0 +1,733 @@
++/*
++ * Copyright © 2024 Intel Corporation
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the
++ * next paragraph) shall be included in all copies or substantial
++ * portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
++ * BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
++ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ *
++ * iegd.c — Weston backend for the IEGD (/dev/iegd) display driver.
++ *
++ * Architecture:
++ *   - Opens /dev/iegd, queries display geometry via IEGD_IOCTL_GET_DISPLAY_LIST.
++ *   - Creates a GBM device (Mesa detects IEGD, forces the iris driver).
++ *   - Initialises the GL renderer with EGL_PLATFORM_GBM_KHR.
++ *   - Per-output: creates a gbm_surface with IEGD_FORMAT_MOD_TILE64_XE2 and
++ *     attaches an EGL window surface via gl-renderer output_window_create.
++ *   - Repaint: gl-renderer composites into the GBM surface back buffer,
++ *     then lock_front_buffer -> async IEGD_IOCTL_PAGE_FLIP (returns at once).
++ *   - Vsync: the async flip's completion event is read from /dev/iegd via the
++ *     compositor event loop (iegd_flip_event_handler), which releases the
++ *     displaced buffer and calls weston_output_finish_frame — no blocking
++ *     WAIT_PAGE_FLIP and no repaint-thread stall (mirrors the DRM backend's
++ *     page_flip_handler).  A timer only backstops a failed flip ioctl.
++ */
++
++#include "config.h"
++
++#include <assert.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include <gbm.h>
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <drm_fourcc.h>
++#include <libudev.h>
++
++#include <libweston/libweston.h>
++#include <libweston/backend-iegd.h>
++#include "renderer-gl/gl-renderer.h"
++#include "shared/helpers.h"
++#include "shared/timespec-util.h"
++#include "shared/xalloc.h"
++#include "pixel-formats.h"
++#include "libweston-internal.h"
++#include "libinput-seat.h"
++#include "launcher-util.h"
++
++#include "iegd_ioctl.h"
++
++/* Refresh rate (mHz) reported to clients when display info has none. */
++#define IEGD_DEFAULT_REFRESH_MHZ 60000
++
++static const char default_seat[] = "seat0";
++
++/* ---------------------------------------------------------------------------
++ * Backend / head / output structures
++ * ---------------------------------------------------------------------------*/
++
++struct iegd_backend {
++	struct weston_backend base;
++	struct weston_compositor *compositor;
++
++	int iegd_fd;                      /* /dev/iegd file descriptor */
++	struct gbm_device *gbm;           /* GBM device (iris driver) */
++
++	const struct pixel_format_info *format; /* scanout pixel format */
++
++	struct wl_event_source *event_source; /* iegd_fd readable -> flip events */
++
++	struct udev *udev;
++	struct udev_input input;          /* libinput devices on @seat_id */
++	bool input_initialized;
++
++	struct weston_seat seat;          /* device-less fallback seat */
++	bool seat_initialized;
++};
++
++struct iegd_head {
++	struct weston_head base;
++};
++
++struct iegd_output {
++	struct weston_output base;
++	struct iegd_backend *backend;
++
++	struct weston_mode mode;          /* owned by this output */
++	struct gbm_surface *gbm_surface;
++	struct gbm_bo *prev_bo;           /* currently-scanned-out BO; released after the next flip */
++	struct gbm_bo *flip_bo;           /* BO of the in-flight async flip; becomes prev_bo on completion */
++	bool flip_pending;                /* an async flip is queued, awaiting its completion event */
++
++	struct wl_event_source *finish_frame_timer;
++};
++
++/* ---------------------------------------------------------------------------
++ * Helpers
++ * ---------------------------------------------------------------------------*/
++static inline struct iegd_backend *
++to_iegd_backend(struct weston_backend *base)
++{
++	return container_of(base, struct iegd_backend, base);
++}
++
++static void iegd_output_destroy(struct weston_output *base);
++
++static inline struct iegd_output *
++to_iegd_output(struct weston_output *base)
++{
++	if (base->destroy != iegd_output_destroy)
++		return NULL;
++	return container_of(base, struct iegd_output, base);
++}
++
++/* ---------------------------------------------------------------------------
++ * Repaint / vsync
++ * ---------------------------------------------------------------------------*/
++
++static int
++iegd_output_start_repaint_loop(struct weston_output *output_base)
++{
++	struct timespec ts;
++
++	/* Report completion immediately before the first real flip so
++	 * Weston's repaint scheduler can queue the first frame. */
++	weston_compositor_read_presentation_clock(output_base->compositor, &ts);
++	weston_output_finish_frame(output_base, &ts,
++				   WP_PRESENTATION_FEEDBACK_INVALID);
++	return 0;
++}
++
++static int
++finish_frame_handler(void *data)
++{
++	struct iegd_output *output = data;
++	weston_output_finish_frame_from_timer(&output->base);
++	return 1;
++}
++
++/*
++ * iegd_flip_event_handler - iegd_fd became readable: drain async page-flip
++ * completion events and drive weston_output_finish_frame() for each.
++ *
++ * Mirrors the DRM backend's on_drm_input()/page_flip_handler(): the kernel
++ * delivers one IEGD_EVENT_FLIP_COMPLETE per queued async flip, echoing the
++ * output pointer we passed as user_data.  The pointer is validated against the
++ * live output list so a stale event for a torn-down output is ignored safely.
++ */
++static int
++iegd_flip_event_handler(int fd, uint32_t mask, void *data)
++{
++	struct iegd_backend *b = data;
++	struct iegd_flip_complete_event ev;
++	ssize_t n;
++
++	while ((n = read(fd, &ev, sizeof ev)) == (ssize_t)sizeof ev) {
++		struct weston_output *o_base;
++		struct iegd_output *output = NULL;
++		struct timespec ts;
++
++		if (ev.base.type != IEGD_EVENT_FLIP_COMPLETE)
++			continue;
++
++		/* Resolve+validate the originating output (never deref a stale ptr). */
++		wl_list_for_each(o_base, &b->compositor->output_list, link) {
++			struct iegd_output *cand = to_iegd_output(o_base);
++			if (cand && (uint64_t)(uintptr_t)cand == ev.user_data) {
++				output = cand;
++				break;
++			}
++		}
++		if (!output || !output->flip_pending)
++			continue;
++
++		/* The flip latched flip_bo; the previously displayed BO is now free. */
++		if (output->prev_bo)
++			gbm_surface_release_buffer(output->gbm_surface, output->prev_bo);
++		output->prev_bo = output->flip_bo;
++		output->flip_bo = NULL;
++		output->flip_pending = false;
++
++		weston_compositor_read_presentation_clock(b->compositor, &ts);
++		weston_output_finish_frame(&output->base, &ts,
++					   WP_PRESENTATION_FEEDBACK_INVALID);
++	}
++
++	return 1;
++}
++
++static int
++iegd_output_repaint(struct weston_output *output_base)
++{
++	struct iegd_output *output = to_iegd_output(output_base);
++	struct iegd_backend *b = output->backend;
++	struct weston_compositor *ec = output_base->compositor;
++	pixman_region32_t damage;
++	struct gbm_bo *bo;
++	struct iegd_page_flip pf = { 0 };
++
++	assert(output);
++
++	/* 1. Composite all Wayland surfaces into the GBM back buffer. */
++	pixman_region32_init(&damage);
++	weston_output_flush_damage_for_primary_plane(output_base, &damage);
++	ec->renderer->repaint_output(output_base, &damage, NULL);
++	pixman_region32_fini(&damage);
++
++	/* 2. Lock the front buffer (just rendered by the GL renderer). */
++	bo = gbm_surface_lock_front_buffer(output->gbm_surface);
++	if (!bo) {
++		weston_log("iegd: failed to lock front buffer: %s\n",
++			   strerror(errno));
++		return 0;
++	}
++
++	/* 3. Queue an asynchronous page flip and return immediately; the
++	 *    completion event (read on iegd_fd) drives finish_frame, so the
++	 *    repaint thread never blocks on WAIT_PAGE_FLIP. */
++	pf.handle    = gbm_bo_get_handle(bo).u32;
++	pf.flags     = IEGD_PAGE_FLIP_ASYNC;
++	pf.user_data = (uint64_t)(uintptr_t)output;
++	if (ioctl(b->iegd_fd, IEGD_IOCTL_PAGE_FLIP, &pf) != 0) {
++		weston_log("iegd: async PAGE_FLIP failed: %s\n", strerror(errno));
++		gbm_surface_release_buffer(output->gbm_surface, bo);
++		weston_output_arm_frame_timer(output_base,
++					      output->finish_frame_timer);
++		return 0;
++	}
++
++	output->flip_bo = bo;
++	output->flip_pending = true;
++	return 0;
++}
++
++/* ---------------------------------------------------------------------------
++ * Output lifecycle
++ * ---------------------------------------------------------------------------*/
++
++static int
++iegd_output_enable(struct weston_output *base)
++{
++	struct iegd_output *output = to_iegd_output(base);
++	struct iegd_backend *b = output->backend;
++	const struct weston_renderer *renderer = b->compositor->renderer;
++	const struct weston_mode *mode = base->current_mode;
++	const uint64_t modifier = IEGD_FORMAT_MOD_TILE64_XE2;
++	struct wl_event_loop *loop;
++	struct gl_renderer_output_options options = { 0 };
++	const struct pixel_format_info *fmt[1];
++
++	assert(output);
++
++	/* Create the GBM surface.  The IEGD Tile-64-Xe2 modifier ensures the
++	 * GPU renders in the tiling the display engine requires for scanout. */
++	output->gbm_surface =
++		gbm_surface_create_with_modifiers(b->gbm,
++						  mode->width, mode->height,
++						  b->format->format,
++						  &modifier, 1);
++	if (!output->gbm_surface) {
++		weston_log("iegd: gbm_surface_create_with_modifiers failed, "
++			   "retrying without modifiers\n");
++		output->gbm_surface =
++			gbm_surface_create(b->gbm, mode->width, mode->height,
++					   b->format->format,
++					   GBM_BO_USE_SCANOUT |
++					   GBM_BO_USE_RENDERING);
++	}
++	if (!output->gbm_surface) {
++		weston_log("iegd: failed to create GBM surface: %s\n",
++			   strerror(errno));
++		return -1;
++	}
++
++	/* Attach the GL renderer EGL window surface. */
++	fmt[0] = b->format;
++	options.window_for_legacy   = (EGLNativeWindowType)output->gbm_surface;
++	options.window_for_platform = output->gbm_surface;
++	options.fb_size.width   = mode->width;
++	options.fb_size.height  = mode->height;
++	options.area.x          = 0;
++	options.area.y          = 0;
++	options.area.width      = mode->width;
++	options.area.height     = mode->height;
++	options.formats         = fmt;
++	options.formats_count   = 1;
++
++	if (renderer->gl->output_window_create(base, &options) < 0) {
++		weston_log("iegd: gl-renderer output_window_create failed\n");
++		gbm_surface_destroy(output->gbm_surface);
++		output->gbm_surface = NULL;
++		return -1;
++	}
++
++	/* Finish-frame timer drives vsync pacing. */
++	loop = wl_display_get_event_loop(b->compositor->wl_display);
++	output->finish_frame_timer =
++		wl_event_loop_add_timer(loop, finish_frame_handler, output);
++	if (!output->finish_frame_timer) {
++		weston_log("iegd: failed to add finish-frame timer\n");
++		renderer->gl->output_destroy(base);
++		gbm_surface_destroy(output->gbm_surface);
++		output->gbm_surface = NULL;
++		return -1;
++	}
++
++	weston_log("iegd: output enabled %dx%d modifier=0x%"PRIx64"\n",
++		   mode->width, mode->height, modifier);
++	return 0;
++}
++
++static int
++iegd_output_disable(struct weston_output *base)
++{
++	struct iegd_output *output = to_iegd_output(base);
++	struct iegd_backend *b = output->backend;
++	const struct weston_renderer *renderer = b->compositor->renderer;
++
++	assert(output);
++
++	if (!base->enabled)
++		return 0;
++
++	if (output->finish_frame_timer) {
++		wl_event_source_remove(output->finish_frame_timer);
++		output->finish_frame_timer = NULL;
++	}
++
++	/* Drop any in-flight async flip and the displayed BO before destroying
++	 * the GBM surface (which requires all its buffers to be released).  A
++	 * late completion event for this output is ignored by the fd handler
++	 * because the output is no longer in the compositor output list. */
++	output->flip_pending = false;
++	if (output->flip_bo) {
++		gbm_surface_release_buffer(output->gbm_surface, output->flip_bo);
++		output->flip_bo = NULL;
++	}
++	if (output->prev_bo) {
++		gbm_surface_release_buffer(output->gbm_surface, output->prev_bo);
++		output->prev_bo = NULL;
++	}
++
++	renderer->gl->output_destroy(base);
++
++	if (output->gbm_surface) {
++		gbm_surface_destroy(output->gbm_surface);
++		output->gbm_surface = NULL;
++	}
++
++	return 0;
++}
++
++static void
++iegd_output_destroy(struct weston_output *base)
++{
++	struct iegd_output *output = to_iegd_output(base);
++
++	assert(output);
++
++	iegd_output_disable(base);
++	weston_output_release(base);
++	free(output);
++}
++
++/* ---------------------------------------------------------------------------
++ * Output and head creation
++ * ---------------------------------------------------------------------------*/
++
++static struct weston_output *
++iegd_output_create(struct weston_backend *backend, const char *name)
++{
++	struct iegd_backend *b = to_iegd_backend(backend);
++	struct iegd_output *output;
++	struct iegd_display_list disp_list = {0};
++	struct iegd_display_info disp = {0};
++	struct weston_mode target_mode = { 0 };
++
++	/* Query display geometry for the mode. */
++	if (ioctl(b->iegd_fd, IEGD_IOCTL_GET_DISPLAY_LIST, &disp_list) < 0 ||
++	    disp_list.count == 0) {
++		weston_log("iegd: GET_DISPLAY_LIST failed: %s\n", strerror(errno));
++		return NULL;
++	}
++	disp = disp_list.displays[0];
++	if (disp.actual_height)
++		disp.height = disp.actual_height;
++
++	output = xzalloc(sizeof *output);
++	output->backend = b;
++
++	output->base.destroy           = iegd_output_destroy;
++	output->base.disable           = iegd_output_disable;
++	output->base.enable            = iegd_output_enable;
++	output->base.start_repaint_loop = iegd_output_start_repaint_loop;
++	output->base.repaint           = iegd_output_repaint;
++	output->base.set_dpms          = NULL;
++	output->base.switch_mode       = NULL;
++
++	weston_output_init(&output->base, b->compositor, name);
++	weston_compositor_add_pending_output(&output->base, b->compositor);
++
++	weston_output_set_scale(&output->base, 1);
++	weston_output_set_transform(&output->base, WL_OUTPUT_TRANSFORM_NORMAL);
++
++	/* Set the display mode — required before weston_output_enable. */
++	target_mode.width   = (int)disp.width;
++	target_mode.height  = (int)disp.height;
++	target_mode.refresh = IEGD_DEFAULT_REFRESH_MHZ;
++	weston_output_set_single_mode(&output->base, &target_mode);
++
++	/* Head attachment and weston_output_enable are done by the caller
++	 * (weston_compositor_create_output + iegd_heads_changed in main.c). */
++	return &output->base;
++}
++
++static int
++iegd_head_create(struct iegd_backend *b, const char *name)
++{
++	struct iegd_head *head;
++
++	head = xzalloc(sizeof *head);
++	weston_head_init(&head->base, name);
++	head->base.backend = &b->base;
++
++	/* Monitor identification strings required by weston_output_enable. */
++	weston_head_set_monitor_strings(&head->base, "Intel", "IEGD", NULL);
++	weston_head_set_connection_status(&head->base, true);
++	weston_compositor_add_head(b->compositor, &head->base);
++
++	return 0;
++}
++
++/* ---------------------------------------------------------------------------
++ * Backend init / destroy
++ * ---------------------------------------------------------------------------*/
++
++/* Real keyboard/mouse via libinput.  Devices can only be opened through the
++ * launcher (logind, or seatd via SEATD_SOCK), so this fails when weston is
++ * started without a session — e.g. over ssh. */
++static bool
++iegd_libinput_create(struct iegd_backend *b, const char *seat_id)
++{
++	struct weston_compositor *ec = b->compositor;
++
++	/* sync_drm is for DRM-master handover; /dev/iegd is not a DRM device. */
++	ec->launcher = weston_launcher_connect(ec, seat_id, false);
++	if (!ec->launcher)
++		return false;
++
++	b->udev = udev_new();
++	if (!b->udev)
++		goto err_launcher;
++
++	if (udev_input_init(&b->input, ec, b->udev, seat_id, NULL) < 0)
++		goto err_udev;
++
++	/* libinput only creates a weston_seat once it finds a device assigned to
++	 * this seat, and tolerates finding none unless require_input is set, so
++	 * without this check the compositor could still end up with no wl_seat. */
++	if (wl_list_empty(&ec->seat_list)) {
++		udev_input_destroy(&b->input);
++		goto err_udev;
++	}
++
++	return true;
++
++err_udev:
++	udev_unref(b->udev);
++	b->udev = NULL;
++err_launcher:
++	weston_launcher_destroy(ec->launcher);
++	ec->launcher = NULL;
++	return false;
++}
++
++/* Clients (GLFW, GTK, ...) require a wl_seat global and crash or misbehave
++ * without one, so fall back to a seat carrying no devices when libinput is
++ * unavailable. */
++static void
++iegd_input_create(struct iegd_backend *b)
++{
++	const char *seat_id = getenv("XDG_SEAT");
++
++	if (!seat_id)
++		seat_id = default_seat;
++
++	if (iegd_libinput_create(b, seat_id)) {
++		b->input_initialized = true;
++		return;
++	}
++
++	weston_log("iegd: no launcher/input devices for seat '%s' (is seatd "
++		   "running?); falling back to a seat with no input devices\n",
++		   seat_id);
++
++	weston_seat_init(&b->seat, b->compositor, seat_id);
++
++	weston_seat_init_pointer(&b->seat);
++
++	if (weston_seat_init_keyboard(&b->seat, NULL) < 0) {
++		weston_seat_release(&b->seat);
++		weston_log("iegd: failed to create seat; "
++			   "clients will see no wl_seat\n");
++		return;
++	}
++
++	b->seat_initialized = true;
++}
++
++static void
++iegd_input_destroy(struct iegd_backend *b)
++{
++	struct weston_compositor *ec = b->compositor;
++
++	if (b->input_initialized) {
++		udev_input_destroy(&b->input);
++		b->input_initialized = false;
++	}
++
++	if (b->seat_initialized) {
++		weston_seat_release(&b->seat);
++		b->seat_initialized = false;
++	}
++
++	if (b->udev) {
++		udev_unref(b->udev);
++		b->udev = NULL;
++	}
++
++	if (ec->launcher) {
++		weston_launcher_destroy(ec->launcher);
++		ec->launcher = NULL;
++	}
++}
++
++static void
++iegd_destroy(struct weston_backend *base)
++{
++	struct iegd_backend *b = to_iegd_backend(base);
++	struct weston_compositor *ec = b->compositor;
++	struct weston_head *head, *next;
++
++	wl_list_for_each_safe(head, next, &ec->head_list, compositor_link) {
++		if (head->backend != base)
++			continue;
++		weston_head_release(head);
++		free(container_of(head, struct iegd_head, base));
++	}
++
++	iegd_input_destroy(b);
++
++	if (b->gbm)
++		gbm_device_destroy(b->gbm);
++	if (b->event_source)
++		wl_event_source_remove(b->event_source);
++	if (b->iegd_fd >= 0)
++		close(b->iegd_fd);
++
++	wl_list_remove(&b->base.link);
++	free(b);
++}
++
++WL_EXPORT int
++weston_backend_init(struct weston_compositor *ec,
++		    struct weston_backend_config *config_base)
++{
++	struct weston_iegd_backend_config *config =
++		container_of(config_base,
++			     struct weston_iegd_backend_config, base);
++	struct iegd_backend *b;
++	const char *device;
++	struct iegd_display_list disp_list = {0};
++	struct iegd_display_info disp = {0};
++	struct gl_renderer_display_options gl_options = { 0 };
++	const struct pixel_format_info *fmt[2];
++	int r;
++
++	if (config_base->struct_version != WESTON_IEGD_BACKEND_CONFIG_VERSION ||
++	    config_base->struct_size > sizeof(*config)) {
++		weston_log("iegd: invalid backend config\n");
++		return -1;
++	}
++
++	b = xzalloc(sizeof *b);
++	b->compositor = ec;
++	b->iegd_fd    = -1;
++
++	/* Register with the compositor before any error path so that
++	 * wl_list_remove(&b->base.link) is always safe. */
++	wl_list_insert(&ec->backend_list, &b->base.link);
++	b->base.supported_presentation_clocks =
++		WESTON_PRESENTATION_CLOCKS_SOFTWARE;
++
++	/* Open /dev/iegd. */
++	device = (config->device && config->device[0]) ? config->device
++						        : "/dev/iegd";
++	b->iegd_fd = open(device, O_RDWR | O_CLOEXEC);
++	if (b->iegd_fd < 0) {
++		weston_log("iegd: failed to open %s: %s\n", device,
++			   strerror(errno));
++		goto err_free;
++	}
++
++	/* Query display geometry (width, physical height, stride). */
++	if (ioctl(b->iegd_fd, IEGD_IOCTL_GET_DISPLAY_LIST, &disp_list) < 0 ||
++	    disp_list.count == 0) {
++		weston_log("iegd: GET_DISPLAY_LIST failed: %s\n",
++			   strerror(errno));
++		goto err_fd;
++	}
++	disp = disp_list.displays[0];
++	/* Use physical (viewport) height, not tile-aligned alloc height. */
++	if (disp.actual_height)
++		disp.height = disp.actual_height;
++
++	weston_log("iegd: display %ux%u stride=%u modifier=0x%"PRIx64"\n",
++		   disp.width, disp.height, disp.stride,
++		   IEGD_FORMAT_MOD_TILE64_XE2);
++
++	/* Create the GBM device.  Mesa detects /dev/iegd and forces iris. */
++	b->gbm = gbm_create_device(b->iegd_fd);
++	if (!b->gbm) {
++		weston_log("iegd: gbm_create_device failed\n");
++		goto err_fd;
++	}
++
++	/* The fd read() path (async flip completion events) must not block the
++	 * repaint thread; ioctls are unaffected by O_NONBLOCK. */
++	{
++		int fl = fcntl(b->iegd_fd, F_GETFL, 0);
++		if (fl < 0 || fcntl(b->iegd_fd, F_SETFL, fl | O_NONBLOCK) < 0) {
++			weston_log("iegd: failed to set O_NONBLOCK: %s\n",
++				   strerror(errno));
++			goto err_gbm;
++		}
++	}
++
++	/* Deliver async page-flip completion events from the compositor's
++	 * event loop (replaces the blocking WAIT_PAGE_FLIP in repaint). */
++	{
++		struct wl_event_loop *loop =
++			wl_display_get_event_loop(ec->wl_display);
++		b->event_source =
++			wl_event_loop_add_fd(loop, b->iegd_fd, WL_EVENT_READABLE,
++					     iegd_flip_event_handler, b);
++		if (!b->event_source) {
++			weston_log("iegd: failed to add fd event source\n");
++			goto err_gbm;
++		}
++	}
++
++	/* Scanout format: XRGB8888. */
++	b->format = pixel_format_get_info(DRM_FORMAT_XRGB8888);
++	if (!b->format) {
++		weston_log("iegd: pixel_format_get_info(XRGB8888) failed\n");
++		goto err_gbm;
++	}
++
++	/* Initialise the GL renderer against the GBM device. */
++	fmt[0] = b->format;
++	fmt[1] = pixel_format_get_info_by_opaque_substitute(b->format->format);
++	gl_options.egl_platform       = EGL_PLATFORM_GBM_KHR;
++	gl_options.egl_native_display  = b->gbm;
++	gl_options.egl_surface_type   = EGL_WINDOW_BIT;
++	gl_options.formats            = fmt;
++	gl_options.formats_count      = fmt[1] ? 2 : 1;
++
++	r = weston_compositor_init_renderer(ec, WESTON_RENDERER_GL,
++					    &gl_options.base);
++	if (r < 0) {
++		weston_log("iegd: GL renderer init failed\n");
++		goto err_gbm;
++	}
++
++	/* Set backend callbacks. */
++	b->base.destroy       = iegd_destroy;
++	b->base.create_output = iegd_output_create;
++
++	if (!ec->disable_input)
++		iegd_input_create(b);
++
++	/* Create the single head (represents the physical display).
++	 * Output creation is deferred to iegd_heads_changed() in main.c, which
++	 * fires after weston_compositor_backends_loaded() initialises the
++	 * color_manager — weston_output_init() requires it. */
++	if (iegd_head_create(b, "iegd") < 0) {
++		weston_log("iegd: failed to create head\n");
++		goto err_renderer;
++	}
++
++	weston_log("iegd: backend ready (output created on heads_changed)\n");
++	return 0;
++
++err_renderer:
++	iegd_input_destroy(b);
++	ec->renderer->destroy(ec);
++err_gbm:
++	gbm_device_destroy(b->gbm);
++	b->gbm = NULL;
++err_fd:
++	if (b->event_source)
++		wl_event_source_remove(b->event_source);
++	close(b->iegd_fd);
++	b->iegd_fd = -1;
++err_free:
++	wl_list_remove(&b->base.link);
++	free(b);
++	return -1;
++}
+diff --git a/libweston/backend-iegd/meson.build b/libweston/backend-iegd/meson.build
+new file mode 100644
+index 00000000..e4194f7e
+--- /dev/null
++++ b/libweston/backend-iegd/meson.build
+@@ -0,0 +1,55 @@
++if not get_option('backend-iegd')
++	subdir_done()
++endif
++
++if not dep_gbm.found()
++	error('IEGD backend requires GBM. Install libgbm-dev or use -Dbackend-iegd=false.')
++endif
++
++if not get_option('renderer-gl')
++	error('IEGD backend requires the GL renderer. Use -Drenderer-gl=true or -Dbackend-iegd=false.')
++endif
++
++config_h.set('BUILD_IEGD_COMPOSITOR', '1')
++
++# IEGD UAPI headers live in the kernel driver tree, so the path has to come in
++# from outside; -Diegd-headers points at its cmn/ directory.
++iegd_headers = get_option('iegd-headers')
++if iegd_headers == ''
++	error('IEGD backend needs -Diegd-headers=<path to drivers.gpu.iegd/cmn>')
++endif
++iegd_uapi_inc = include_directories(iegd_headers)
++
++srcs_iegd = [
++	'iegd.c',
++]
++
++deps_iegd = [
++	dep_libm,
++	dep_libdl,
++	dep_libshared,
++	dep_libweston_private,
++	dep_session_helper,
++	dep_libinput_backend,
++	dependency('libudev', version: '>= 136'),
++	dep_gbm,
++	dep_egl,
++	dep_libdrm_headers,
++]
++
++plugin_iegd = shared_library(
++	'iegd-backend',
++	srcs_iegd,
++	include_directories: [
++		common_inc,
++		iegd_uapi_inc,
++	],
++	dependencies: deps_iegd,
++	name_prefix: '',
++	install: true,
++	install_dir: dir_module_libweston
++)
++env_modmap += 'iegd-backend.so=@0@;'.format(plugin_iegd.full_path())
++
++install_headers('../../include/libweston/backend-iegd.h',
++		subdir: dir_include_libweston_install)
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index 03e8b375..6686d48a 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -10591,6 +10591,7 @@ weston_compositor_get_user_data(struct weston_compositor *compositor)
+ static const char * const backend_map[] = {
+ 	[WESTON_BACKEND_DRM] =		"drm-backend.so",
+ 	[WESTON_BACKEND_HEADLESS] =	"headless-backend.so",
++	[WESTON_BACKEND_IEGD] =		"iegd-backend.so",
+ 	[WESTON_BACKEND_PIPEWIRE] =	"pipewire-backend.so",
+ 	[WESTON_BACKEND_RDP] =		"rdp-backend.so",
+ 	[WESTON_BACKEND_VNC] =		"vnc-backend.so",
+diff --git a/libweston/meson.build b/libweston/meson.build
+index 7c2fc126..2bb97347 100644
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -188,7 +188,7 @@ pkgconfig.generate(
+ 	install_dir: dir_data_pc
+ )
+ 
+-if get_option('backend-drm')
++if get_option('backend-drm') or get_option('backend-iegd')
+ 	dep_libseat = dependency('libseat', version: '>= 0.4')
+ 	srcs_session_helper = [
+ 		'launcher-libseat.c',
+@@ -256,6 +256,7 @@ subdir('renderer-gl')
+ subdir('renderer-vulkan')
+ subdir('backend-drm')
+ subdir('backend-headless')
++subdir('backend-iegd')
+ subdir('backend-pipewire')
+ subdir('backend-rdp')
+ subdir('backend-vnc')
+diff --git a/meson_options.txt b/meson_options.txt
+index 0ef9f0cf..587ce642 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -20,6 +20,18 @@ option(
+ 	value: true,
+ 	description: 'Weston backend: headless (testing)'
+ )
++option(
++	'backend-iegd',
++	type: 'boolean',
++	value: false,
++	description: 'Weston backend: IEGD (/dev/iegd) GPU-direct display via GBM+EGL'
++)
++option(
++	'iegd-headers',
++	type: 'string',
++	value: '',
++	description: 'Path to the IEGD kernel driver cmn/ directory holding iegd_ioctl.h'
++)
+ option(
+ 	'backend-pipewire',
+ 	type: 'boolean',
+@@ -59,7 +71,7 @@ option(
+ option(
+ 	'backend-default',
+ 	type: 'combo',
+-	choices: [ 'auto', 'drm', 'wayland', 'x11', 'headless', 'rdp' ],
++	choices: [ 'auto', 'drm', 'wayland', 'x11', 'headless', 'rdp', 'iegd' ],
+ 	value: 'drm',
+ 	description: 'Default backend when no parent display server detected'
+ )
+-- 
+2.53.0
+

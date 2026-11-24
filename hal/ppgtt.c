@@ -24,7 +24,7 @@ static void unbind_in_range(struct iegd_ppgtt *ppgtt, u64 address, u64 size);
 
 #define BYTE_PER_ENTRY 8ULL
 #define ENTRIES_PER_PDE (PAGE_SIZE / BYTE_PER_ENTRY)
-#define LAYER_SHIFT(layer) (12 + (layer)*9)
+#define LAYER_SHIFT(layer) (12 + (layer) * 9)
 #define SCRATCH_PDE(ppgtt, layer) ((ppgtt)->pt_root.scratch_pde[layer])
 
 #define IEGD_PD_COMMON_FIELDS                                                                                          \
@@ -81,7 +81,8 @@ static void *alloc_pd_node(struct iegd_ppgtt *ppgtt, enum pd_layer layer)
 		return NULL;
 	}
 
-	if ((pd->pde_page = oal_alloc_page(GFP_KERNEL)) == NULL) {
+	pd->pde_page = oal_alloc_page(GFP_KERNEL);
+	if (!pd->pde_page) {
 		DBG("iegd ppgtt: Failed to allocate page directory page\n");
 		goto err_free_pd;
 	}
@@ -180,28 +181,35 @@ static inline u64 encode_leaf_pte(u64 addr, u32 pat_index)
 /**
  * @brief Encode a DMA address into a PPGTT page table entry
  * @param addr DMA address to encode
- * @param is_wc true for write-combined (PAT index 3), false for write-back (PAT index 2)
+ * @param is_wc true for write-combined, false for write-back
+ * @param platform Owning device's platform; selects the PAT index table
  * @return Encoded entry value with PAT bits, present, and read/write flags
  *
  * Used for entries at all levels of the 4-level page table hierarchy:
  * leaf PTEs (page table → 4K pages), PDEs (page directory → page tables),
  * PDPEs (PDP → page directories), and PML4Es (PML4 → PDPs).
  *
- * The Xe2 hardware uses the same entry format across all levels —
- * present, R/W, and PAT bits occupy the same bit positions regardless
- * of whether the entry points to the next-level table or a final page.
+ * The PTE format (present, R/W, and PAT-index bit positions) is shared
+ * across all levels and platforms, but the PAT index numbers are not:
+ * Xe2 (see xe2_pat_table[] in hal/device_xe2.c) orders WB at index 2 and
+ * UC at index 3, while TGL (see gen12_pat_table[] in hal/device_tgl.c)
+ * orders WB at index 0 and WC at index 1. Selecting the Xe2 indices on
+ * TGL would silently swap in UC/WT entries for WC/WB allocations.
  *
  * For directory entries (PDE/PDPE/PML4E) that point to page table
- * structures, callers pass is_wc=true (PAT index 3, UC/non-coherent)
- * since page tables are WC-mapped.  For leaf PTEs that map buffer
- * pages, callers pass the buffer's is_wc flag.
- *
- * Cache mode selection:
- * - PAT index 3 (UC, non-coherent) when is_wc is true: PAT0 | PAT1
- * - PAT index 2 (WB, 2-way coherent) when is_wc is false: PAT1
- * - DMA address masked to page boundaries
+ * structures, callers pass is_wc=true since page tables are WC-mapped.
+ * For leaf PTEs that map buffer pages, callers pass the buffer's is_wc flag.
  */
-static inline u64 encode_pte(u64 addr, bool is_wc) { return encode_leaf_pte(addr, is_wc ? 3 : 2); }
+static inline u64 encode_pte(u64 addr, bool is_wc, enum iegd_platform platform)
+{
+	u32 pat_index = is_wc ? 3 : 2;
+
+	if (platform == IEGD_PLATFORM_TGL) {
+		pat_index = is_wc ? 1 : 0;
+	}
+
+	return encode_leaf_pte(addr, pat_index);
+}
 
 typedef struct iegd_pd_node *(pt_node_func)(struct page_table_root *, u64 *);
 
@@ -322,7 +330,8 @@ static bool scratch_page_init(struct iegd_ppgtt *ppgtt)
 	struct iegd_pd_node *pd_nodes[LAYER_MAX] = {0};
 	struct page_table_root *root = &ppgtt->pt_root;
 
-	if ((root->scratch_vam = vam_alloc(&ppgtt->vam, PAGE_SIZE, 1)) == NULL) {
+	root->scratch_vam = vam_alloc(&ppgtt->vam, PAGE_SIZE, 1);
+	if (!root->scratch_vam) {
 		DBG("iegd ppgtt: Failed to allocate scratch VAM node\n");
 		return false;
 	}
@@ -346,13 +355,14 @@ static bool scratch_page_init(struct iegd_ppgtt *ppgtt)
 		parent->ref_count = 1;
 		parent->pd_node[parent_offset] = pd_nodes[i];
 
-		root->scratch_pde[i + 1] = encode_pte((u64)pd_nodes[i]->dma_addr, true);
+		root->scratch_pde[i + 1] = encode_pte((u64)pd_nodes[i]->dma_addr, true, ppgtt->dev->platform);
 		for (int j = 0; j < ENTRIES_PER_PDE; j++) {
 			parent->pde_base[j] = root->scratch_pde[i + 1];
 		}
 	}
 
-	if ((root->scratch_page = oal_alloc_page(GFP_KERNEL)) == NULL) {
+	root->scratch_page = oal_alloc_page(GFP_KERNEL);
+	if (!root->scratch_page) {
 		DBG("iegd ppgtt: Failed to allocate scratch page\n");
 		goto err_free_vam;
 	}
@@ -372,7 +382,7 @@ static bool scratch_page_init(struct iegd_ppgtt *ppgtt)
 		goto err_free_page;
 	}
 
-	root->scratch_pde[LAYER_PT] = encode_pte((u64)root->scratch_dma_addr, false);
+	root->scratch_pde[LAYER_PT] = encode_pte((u64)root->scratch_dma_addr, false, ppgtt->dev->platform);
 	for (i = 0; i < ENTRIES_PER_PDE; i++) {
 		pd_nodes[LAYER_PT]->pde_base[i] = root->scratch_pde[LAYER_PT];
 	}
@@ -466,7 +476,7 @@ static bool root_page_init(struct iegd_ppgtt *ppgtt)
 		goto err_vmap;
 	}
 	memset(root, 0, PAGE_SIZE);
-	root[0] = encode_pte(pt_root->pd->dma_addr, true);
+	root[0] = encode_pte(pt_root->pd->dma_addr, true, ppgtt->dev->platform);
 	oal_vunmap(root);
 
 	oal_wmb();
@@ -596,7 +606,7 @@ static bool bind_alloc(struct iegd_ppgtt *ppgtt, u64 address, u64 size)
 				}
 
 				pd->pd_node[offset] = child;
-				pd->pde_base[offset] = encode_pte((u64)child->dma_addr, true);
+				pd->pde_base[offset] = encode_pte((u64)child->dma_addr, true, ppgtt->dev->platform);
 				pd->ref_count++;
 			}
 			aligned_addr = next_address(layer, aligned_addr);
@@ -605,19 +615,6 @@ static bool bind_alloc(struct iegd_ppgtt *ppgtt, u64 address, u64 size)
 	return true;
 }
 
-/**
- * @brief Commit buffer page mappings to PPGTT page tables
- * @param root Pointer to the page table root
- * @param buffer Pointer to the buffer containing DMA-mapped segments
- * @param address Starting GPU virtual address
- * @param size Size of the mapping in bytes
- *
- * Fills in the lowest-level page table entries (PTEs) with DMA
- * addresses from the buffer's DMA-mapped segments, encoded via encode_leaf_pte()
- * using the buffer's cache mode (buffer->is_wc). Must be called after
- * bind_alloc has allocated the page table hierarchy. Updates reference
- * counts as PTEs are filled.
- */
 struct ppgtt_bind_segment_context
 {
 	struct page_table_root *root;
@@ -662,28 +659,55 @@ static int ppgtt_bind_segment(oal_dma_addr_t dma_addr, size_t len, void *data)
 	return 0;
 }
 
-static bool bind_commit(struct page_table_root *root, struct iegd_buffer *buffer, u64 address, u64 size)
+/**
+ * @brief Commit buffer page mappings to PPGTT page tables
+ * @param root Pointer to the page table root
+ * @param bo Pointer to the buffer containing DMA-mapped segments
+ * @param address Starting GPU virtual address
+ * @param size Size of the mapping in bytes
+ * @param pat_index_override PAT index to use for every leaf PTE, or a negative
+ *        value to derive it from the platform and bo->is_wc/is_compressed
+ * @param platform Owning device's platform; selects the PAT index table
+ * @return true if every page of the range was mapped, false if the buffer's
+ *         DMA segments did not exactly cover the range
+ *
+ * Fills in the lowest-level page table entries (PTEs) with DMA
+ * addresses from the buffer's DMA-mapped segments, encoded via encode_leaf_pte()
+ * using the PAT index selected for the platform and buffer cache mode. Must be
+ * called after bind_alloc has allocated the page table hierarchy. Updates
+ * reference counts as PTEs are filled.
+ */
+static bool bind_commit(struct page_table_root *root, struct iegd_buffer_object *bo, u64 address, u64 size,
+						int pat_index_override, enum iegd_platform platform)
 {
 	/*
 	 * Select the PAT index for this buffer's leaf PTEs.  Compressed
-	 * BOs use a PAT entry with COMP_EN=1 so Xe2 flat-CCS routes writes
-	 * through the metadata region; non-compressed BOs get the
+	 * GPUVMs use a PAT entry with COMP_EN=1 so Xe2 flat-CCS routes writes
+	 * through the metadata region; non-compressed GPUVMs get the
 	 * historical WB/WC entries.  See xe2_pat_table[] in hal/device.c.
+	 * TGL has no COMP_EN encoding and orders WB/WC at indices 0/1 (see
+	 * gen12_pat_table[] in hal/device_tgl.c); TGL never sets is_compressed
+	 * since flat-CCS is unconditionally unsupported there.
 	 */
 	u32 pat_index = 0;
-	if (buffer->is_compressed) {
-		pat_index = buffer->is_wc ? 12 : 9; /* comp_en variants */
+
+	if (pat_index_override >= 0) {
+		pat_index = (u32)pat_index_override;
+	} else if (platform == IEGD_PLATFORM_TGL) {
+		pat_index = bo->is_wc ? 1 : 0;
+	} else if (bo->is_compressed) {
+		pat_index = bo->is_wc ? 12 : 9; /* comp_en variants */
 	} else {
-		pat_index = buffer->is_wc ? 3 : 2;
+		pat_index = bo->is_wc ? 3 : 2;
 	}
 
-	if (buffer->is_compressed) {
-		DBG("iegd: ppgtt bind compressed BO: va=0x%llx size=%llu is_wc=%d pat_index=%u\n", (unsigned long long)address,
-			(unsigned long long)size, (int)buffer->is_wc, pat_index);
+	if (bo->is_compressed) {
+		DBG("iegd: ppgtt bind compressed GPUVM: va=0x%llx size=%llu is_wc=%d pat_index=%u\n",
+			(unsigned long long)address, (unsigned long long)size, (int)bo->is_wc, pat_index);
 	}
 
-	/* Track DMA address range across all pages of the BO. For a compressed
-	 * BO on flat-CCS-enabled platforms, HW writes CCS metadata at
+	/* Track DMA address range across all pages of the GPUVM. For a compressed
+	 * GPUVM on flat-CCS-enabled platforms, HW writes CCS metadata at
 	 * (base + DPA/512); any
 	 * page whose DPA falls outside the BIOS-provisioned CCS coverage region
 	 * silently bypasses compression. Log min/max so we can correlate a
@@ -693,12 +717,12 @@ static bool bind_commit(struct page_table_root *root, struct iegd_buffer *buffer
 		.address = address,
 		.total_pages = ALIGN(size, PAGE_SIZE) / PAGE_SIZE,
 		.pat_index = pat_index,
-		.is_compressed = buffer->is_compressed,
+		.is_compressed = bo->is_compressed,
 		.dbg_dma_min = (oal_dma_addr_t)~0ULL,
 	};
 	int ret = 0;
 
-	ret = oal_sg_table_for_each_dma_segment(buffer->sg_table, ppgtt_bind_segment, &context);
+	ret = oal_sg_table_for_each_dma_segment(bo->sg_table, ppgtt_bind_segment, &context);
 	if (ret) {
 		return false;
 	}
@@ -706,8 +730,8 @@ static bool bind_commit(struct page_table_root *root, struct iegd_buffer *buffer
 		return false;
 	}
 
-	if (buffer->is_compressed) {
-		DBG("iegd: compressed BO DPA range: min=0x%llx max=0x%llx (max %s 4GB)\n",
+	if (bo->is_compressed) {
+		DBG("iegd: compressed GPUVM DPA range: min=0x%llx max=0x%llx (max %s 4GB)\n",
 			(unsigned long long)context.dbg_dma_min, (unsigned long long)context.dbg_dma_max,
 			(context.dbg_dma_max >= 0x100000000ULL) ? ">=" : "<");
 	}
@@ -786,8 +810,10 @@ static void unbind_in_range(struct iegd_ppgtt *ppgtt, u64 address, u64 size)
 /**
  * @brief Bind a buffer to the PPGTT
  * @param ppgtt Pointer to the PPGTT structure
- * @param buffer Pointer to the buffer to bind
+ * @param bo Pointer to the buffer to bind
  * @param ppgtt_vam_node VAM node containing the allocated GPU virtual address range
+ * @param pat_index_override Per-binding PPGTT leaf-PTE PAT index, or -1 to
+ *                            derive from bo->is_wc + bo->is_compressed
  *
  * Binds a buffer to the PPGTT by mapping its DMA addresses to GPU virtual
  * addresses. Allocates any needed page table structures via bind_alloc(),
@@ -796,16 +822,17 @@ static void unbind_in_range(struct iegd_ppgtt *ppgtt, u64 address, u64 size)
  *
  * Caller must ensure the buffer has a valid DMA-mapped SG table.
  */
-bool ppgtt_bind(struct iegd_ppgtt *ppgtt, struct iegd_buffer *buffer, struct vam_node *ppgtt_vam_node)
+bool ppgtt_bind(struct iegd_ppgtt *ppgtt, struct iegd_buffer_object *bo, struct vam_node *ppgtt_vam_node,
+				int pat_index_override)
 {
 	u64 addr = ppgtt_vam_node->addr;
 	oal_mutex_lock(&ppgtt->lock);
-	if (!bind_alloc(ppgtt, addr, buffer->size)) {
-		unbind_in_range(ppgtt, addr, buffer->size);
+	if (!bind_alloc(ppgtt, addr, bo->size)) {
+		unbind_in_range(ppgtt, addr, bo->size);
 		goto error_unlock;
 	}
-	if (!bind_commit(&ppgtt->pt_root, buffer, addr, buffer->size)) {
-		unbind_in_range(ppgtt, addr, buffer->size);
+	if (!bind_commit(&ppgtt->pt_root, bo, addr, bo->size, pat_index_override, ppgtt->dev->platform)) {
+		unbind_in_range(ppgtt, addr, bo->size);
 		goto error_unlock;
 	}
 	oal_atomic_set(&ppgtt->tlb_invalidation, 1);
@@ -819,7 +846,7 @@ error_unlock:
 /**
  * @brief Unbind a buffer from the PPGTT
  * @param ppgtt Pointer to the PPGTT structure
- * @param buffer Pointer to the buffer to unbind
+ * @param bo Pointer to the buffer to unbind
  * @param ppgtt_vam_node VAM node containing the GPU virtual address used for binding
  *
  * This function unbinds a buffer from the PPGTT by clearing its page table
@@ -827,11 +854,11 @@ error_unlock:
  * for freeing the VAM node after this call. After unbinding, the GPU cannot access
  * the buffer through this PPGTT.
  */
-void ppgtt_unbind(struct iegd_ppgtt *ppgtt, struct iegd_buffer *buffer, struct vam_node *ppgtt_vam_node)
+void ppgtt_unbind(struct iegd_ppgtt *ppgtt, struct iegd_buffer_object *bo, struct vam_node *ppgtt_vam_node)
 {
 	u64 addr = ppgtt_vam_node->addr;
 	oal_mutex_lock(&ppgtt->lock);
-	unbind_in_range(ppgtt, addr, buffer->size);
+	unbind_in_range(ppgtt, addr, bo->size);
 	oal_atomic_set(&ppgtt->tlb_invalidation, 1);
 	oal_mutex_unlock(&ppgtt->lock);
 }
@@ -844,7 +871,6 @@ void ppgtt_unbind(struct iegd_ppgtt *ppgtt, struct iegd_buffer *buffer, struct v
  *
  * This function initializes a PPGTT with a 256TB (48-bit) virtual address space.
  * It sets up the VAM (Virtual Address Manager) for address allocation and
- * initializes the IDR (ID to pointer mapper) for handle management.
  * The PPGTT provides per-process GPU memory isolation.
  */
 bool ppgtt_init(struct iegd_device *dev, struct iegd_ppgtt *ppgtt)
@@ -853,7 +879,6 @@ bool ppgtt_init(struct iegd_device *dev, struct iegd_ppgtt *ppgtt)
 	OAL_BUG_ON(!dev || !ppgtt);
 	ppgtt->size = 1ULL << 48; /* 256TB PPGTT size */
 
-	iegd_idr_init(&ppgtt->idr);
 	vam_init(&ppgtt->vam, 0, ppgtt->size);
 	ppgtt->dev = dev;
 	ppgtt->dma_dev = oal_pci_dev_to_device(dev->pdev);
@@ -861,7 +886,6 @@ bool ppgtt_init(struct iegd_device *dev, struct iegd_ppgtt *ppgtt)
 	if (!pt_root_init(ppgtt)) {
 		DBG("iegd ppgtt_init: page table root initialization failed\n");
 		vam_fini(&ppgtt->vam);
-		iegd_idr_fini(&ppgtt->idr);
 		return false;
 	}
 
@@ -874,34 +898,15 @@ bool ppgtt_init(struct iegd_device *dev, struct iegd_ppgtt *ppgtt)
  * @brief Clean up and destroy a PPGTT
  * @param ppgtt Pointer to the PPGTT structure to clean up
  *
- * This function tears down a PPGTT by releasing any leftover buffer objects
- * still in the IDR (freeing their VAM nodes and dropping buffer references),
- * then destroying the page tables, VAM, and IDR itself.
+ * This function tears down a PPGTT by destroying the page tables and VAM.
  */
 void ppgtt_fini(struct iegd_ppgtt *ppgtt)
 {
-	struct iegd_idr *pos = NULL;
-	struct iegd_idr *n = NULL;
-
 	DBG("iegd ppgtt_fini: Exiting PPGTT\n");
 	OAL_BUG_ON(!ppgtt);
 
-	/* Release any leftover buffer objects still in the IDR.
-	 * Must happen before vam_fini() since iegd_buffer_object_put()
-	 * calls vam_free() on the PPGTT VAM. */
-	oal_rbtree_postorder_for_each_entry_safe(pos, n, (const struct rb_root *)&ppgtt->idr.root, rbnode)
-	{
-		if (pos->ptr) {
-			struct iegd_buffer_object *bo = pos->ptr;
-
-			iegd_buffer_object_put(bo);
-			pos->ptr = NULL;
-		}
-	}
-
 	pt_root_fini(ppgtt);
 	vam_fini(&ppgtt->vam);
-	iegd_idr_fini(&ppgtt->idr);
 }
 
 /**
@@ -917,7 +922,10 @@ void ppgtt_fini(struct iegd_ppgtt *ppgtt)
  * write path used by root_page_init(). Hardware checks the PRESENT bit
  * (bit 0) to validate the pointer.
  */
-u64 ppgtt_get_descriptor(struct iegd_ppgtt *ppgtt) { return encode_pte(ppgtt->pt_root.root_dma_addr, true); }
+u64 ppgtt_get_descriptor(struct iegd_ppgtt *ppgtt)
+{
+	return encode_pte(ppgtt->pt_root.root_dma_addr, true, ppgtt->dev->platform);
+}
 
 /**
  * @brief Check and clear the PPGTT TLB invalidation pending flag

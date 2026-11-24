@@ -5,13 +5,13 @@
 
 /**
  * @file sec_resource_limits.c
- * @brief Security resource-limit enforcement (exec queue, BO bytes).
+ * @brief Security resource-limit enforcement (exec queue, GPUVM bytes).
  *
  * @par Subtest Inventory
  * | ## | Pri | Subtest Function Name                                        | Verifies                               |
  * |----|-----|--------------------------------------------------------------|----------------------------------------|
- * | 01 | P3  | subtest_exec_queue_limit                                     | exec_queue create limit                |
- * | 02 | P3  | subtest_bo_limit                                             | BO bytes per ctx limit                 |
+ * | 01 | P3  | subtest_01_exec_queue_limit                                  | exec_queue create limit                |
+ * | 02 | P3  | subtest_02_gpuvm_limit                                       | GPUVM bytes per ctx limit              |
  */
 
 #include "iegd_igt_core.h"
@@ -31,12 +31,12 @@
  * The driver should enforce limits well below this value.
  */
 #define EXEC_QUEUE_HARD_LIMIT 4096U
-#define BO_HARD_LIMIT 4096U
+#define GPUVM_HARD_LIMIT 4096U
 
-/* Allocation size per BO in the BO limit test: 1 MiB — large enough to
- * hit IEGD_MAX_BO_BYTES_PER_CONTEXT (1 GiB) in 1024 iterations rather
+/* Allocation size per GPUVM in the GPUVM limit test: 1 MiB — large enough to
+ * hit IEGD_MAX_GPUVM_BYTES_PER_CONTEXT (1 GiB) in 1024 iterations rather
  * than tens of thousands, keeping the test fast. */
-#define BO_LIMIT_TEST_SIZE (1U * 1024U * 1024U)
+#define GPUVM_LIMIT_TEST_SIZE (1U * 1024U * 1024U)
 
 /* ------------------------------------------------------------------ */
 /* TC-SEC-08: exec queue per-context limit                              */
@@ -53,7 +53,7 @@
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_exec_queue_limit(void)
+static int subtest_01_exec_queue_limit(void)
 {
 	int fd = -1;
 	unsigned int created = 0;
@@ -138,20 +138,20 @@ static int subtest_exec_queue_limit(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* TC-SEC-09: BO per-context limit                                      */
+/* TC-SEC-09: GPUVM per-context limit                                      */
 /* ------------------------------------------------------------------ */
 
 /**
- * @brief TC-SEC-09: Per-context BO committed-memory limit must be enforced.
+ * @brief TC-SEC-09: Per-context GPUVM committed-memory limit must be enforced.
  *
- * Allocates BOs of BO_LIMIT_TEST_SIZE in a loop using a single persistent fd.
+ * Allocates GPUVMs of GPUVM_LIMIT_TEST_SIZE in a loop using a single persistent fd.
  * The driver must return EMFILE when total committed bytes reach
- * IEGD_MAX_BO_BYTES_PER_CONTEXT.  After the loop, frees all BOs, then verifies
+ * IEGD_MAX_GPUVM_BYTES_PER_CONTEXT.  After the loop, frees all GPUVMs, then verifies
  * a fresh open and GET_INFO succeeds.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_bo_limit(void)
+static int subtest_02_gpuvm_limit(void)
 {
 	int fd = -1;
 	unsigned int created = 0;
@@ -166,21 +166,21 @@ static int subtest_bo_limit(void)
 		return req_ret;
 	}
 
-	handles = (u32 *)__builtin_alloca(BO_HARD_LIMIT * sizeof(u32));
+	handles = (u32 *)__builtin_alloca(GPUVM_HARD_LIMIT * sizeof(u32));
 
-	for (i = 0; i < BO_HARD_LIMIT; i++) {
-		struct iegd_alloc_bo alloc = {
-			.size = BO_LIMIT_TEST_SIZE,
+	for (i = 0; i < GPUVM_HARD_LIMIT; i++) {
+		struct iegd_alloc_gpuvm alloc = {
+			.size = GPUVM_LIMIT_TEST_SIZE,
 			.vma_alignment = 0,
 			.flags = 0,
 		};
 		int ret = 0;
-		ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc);
+		ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc);
 		if (ret < 0) {
 			limit_errno = errno;
 			if (limit_errno == ENOTTY) {
 				iegd_igt_close_device(fd);
-				IEGD_IGT_SKIP("IEGD_IOCTL_ALLOC_BO not available");
+				IEGD_IGT_SKIP("IEGD_IOCTL_ALLOC_GPUVM not available");
 			}
 			created = i;
 			break;
@@ -189,26 +189,26 @@ static int subtest_bo_limit(void)
 		created = i + 1;
 	}
 
-	iegd_igt_info("BO allocation stopped after %u BOs (%llu bytes committed), errno=%d (%s)", created,
-				  (unsigned long long)created * (unsigned long long)BO_LIMIT_TEST_SIZE, limit_errno,
+	iegd_igt_info("GPUVM allocation stopped after %u GPUVMs (%llu bytes committed), errno=%d (%s)", created,
+				  (unsigned long long)created * (unsigned long long)GPUVM_LIMIT_TEST_SIZE, limit_errno,
 				  IEGD_STRERR(limit_errno));
 
-	/* Free all BOs we created */
+	/* Free all GPUVMs we created */
 	for (i = 0; i < created; i++) {
-		struct iegd_bo_handle fh = {.handle = handles[i], .reserved = 0};
-		(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+		struct iegd_close_gpuvm fh = {.handle = handles[i], .reserved = 0};
+		(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 	}
 
 	iegd_igt_close_device(fd);
 
 	if (limit_errno == 0) {
-		IEGD_IGT_FAIL("TC-SEC-09 FAIL: no BO memory limit enforced after %u allocations (%llu bytes) — "
+		IEGD_IGT_FAIL("TC-SEC-09 FAIL: no GPUVM memory limit enforced after %u allocations (%llu bytes) — "
 					  "add a per-context committed-bytes cap to the driver",
-					  BO_HARD_LIMIT, (unsigned long long)BO_HARD_LIMIT * (unsigned long long)BO_LIMIT_TEST_SIZE);
+					  GPUVM_HARD_LIMIT, (unsigned long long)GPUVM_HARD_LIMIT * (unsigned long long)GPUVM_LIMIT_TEST_SIZE);
 	}
 
 	if (limit_errno == ENOMEM) {
-		IEGD_IGT_SKIP("TC-SEC-09: got ENOMEM after %u BOs — cannot distinguish cap from "
+		IEGD_IGT_SKIP("TC-SEC-09: got ENOMEM after %u GPUVMs — cannot distinguish cap from "
 					  "memory pressure; re-run on a less loaded system",
 					  created);
 	}
@@ -217,24 +217,24 @@ static int subtest_bo_limit(void)
 					   limit_errno, IEGD_STRERR(limit_errno));
 
 	{
-		u64 expected_count = (u64)IEGD_MAX_BO_BYTES_PER_CONTEXT / (u64)BO_LIMIT_TEST_SIZE;
+		u64 expected_count = (u64)IEGD_MAX_GPUVM_BYTES_PER_CONTEXT / (u64)GPUVM_LIMIT_TEST_SIZE;
 		if ((u64)created != expected_count) {
-			IEGD_IGT_FAIL("TC-SEC-09 FAIL: limit enforced at %u BOs (%llu bytes), "
-						  "expected exactly %llu BOs (%llu bytes) — "
+			IEGD_IGT_FAIL("TC-SEC-09 FAIL: limit enforced at %u GPUVMs (%llu bytes), "
+						  "expected exactly %llu GPUVMs (%llu bytes) — "
 						  "driver cap may be misconfigured",
-						  created, (unsigned long long)created * (unsigned long long)BO_LIMIT_TEST_SIZE,
-						  (unsigned long long)expected_count, (unsigned long long)IEGD_MAX_BO_BYTES_PER_CONTEXT);
+						  created, (unsigned long long)created * (unsigned long long)GPUVM_LIMIT_TEST_SIZE,
+						  (unsigned long long)expected_count, (unsigned long long)IEGD_MAX_GPUVM_BYTES_PER_CONTEXT);
 		}
 	}
 
 	req_ret = iegd_igt_get_info(&info);
 	if (req_ret != IEGD_IGT_RESULT_SUCCESS) {
-		IEGD_IGT_FAIL("TC-SEC-09: device not responsive after BO exhaustion "
+		IEGD_IGT_FAIL("TC-SEC-09: device not responsive after GPUVM exhaustion "
 					  "(GET_INFO failed) — context cleanup may have left the device in a bad state");
 	}
 
-	iegd_igt_info("TC-SEC-09 PASS: limit enforced at %u BOs (%llu bytes); device remains responsive", created,
-				  (unsigned long long)created * (unsigned long long)BO_LIMIT_TEST_SIZE);
+	iegd_igt_info("TC-SEC-09 PASS: limit enforced at %u GPUVMs (%llu bytes); device remains responsive", created,
+				  (unsigned long long)created * (unsigned long long)GPUVM_LIMIT_TEST_SIZE);
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
@@ -246,14 +246,14 @@ int main(int argc, char **argv)
 {
 	static const struct iegd_igt_subtest subtests[2] = {
 		{
-			.name = "exec-queue-limit",
+			.name = "subtest_01_exec_queue_limit",
 			.description = "TC-SEC-08: Per-context exec queue limit must be enforced",
-			.run = subtest_exec_queue_limit,
+			.run = subtest_01_exec_queue_limit,
 		},
 		{
-			.name = "bo-limit",
-			.description = "TC-SEC-09: Per-context BO committed-memory limit must be enforced",
-			.run = subtest_bo_limit,
+			.name = "subtest_02_gpuvm_limit",
+			.description = "TC-SEC-09: Per-context GPUVM committed-memory limit must be enforced",
+			.run = subtest_02_gpuvm_limit,
 		},
 	};
 

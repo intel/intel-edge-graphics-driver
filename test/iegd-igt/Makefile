@@ -21,7 +21,7 @@ LIB_OBJS := $(OBJDIR)/lib/iegd_igt_core.o $(OBJDIR)/lib/iegd_igt_lib.o $(OBJDIR)
 # The narrow iegd_igt_image.h wrapper it exposes is still built strictly.
 # Derive from the global CFLAGS (keeping user-supplied flags like -g and all
 # include paths) and only drop the strict-warning flags for this one TU.
-$(OBJDIR)/lib/iegd_igt_image.o: CFLAGS := $(filter-out -Wextra -Werror,$(CFLAGS))
+$(OBJDIR)/lib/iegd_igt_image.o: override CFLAGS := $(filter-out -Wextra -Werror,$(CFLAGS))
 TOOL_OBJS := $(OBJDIR)/tools/iegd_igt_gettime.o
 OBJS := $(LIB_OBJS) $(TESTCASE_OBJS) $(TOOL_OBJS)
 DEPS := $(OBJS:.o=.d)
@@ -87,7 +87,7 @@ install:
 #
 # testcases/get_info_api.c contains a hand-copied table of PCI IDs
 # sourced from hal/pciids.h.  Run 'make check-pci-ids-sync' (run in CI) to
-# verify the two are in sync.  Update the table manually
+# verify the three are in sync.  Update the table manually
 # when hal/pciids.h gains or removes IDs.
 # ---------------------------------------------------------------------------
 PCIIDS_H := ../../hal/pciids.h
@@ -96,7 +96,9 @@ check-pci-ids-sync:
 	@if [ ! -f "$(PCIIDS_H)" ]; then \
 		echo "SKIP: $(PCIIDS_H) not found — standalone build, skipping PCI ID sync check"; \
 	else \
-		driver_ids=$$( { awk '/^#define INTEL_PTL_IDS/,!/\\$$/' "$(PCIIDS_H)"; \
+		driver_ids=$$( { awk '/^#define INTEL_TGL_GT1_IDS/,!/\\$$/' "$(PCIIDS_H)"; \
+			           awk '/^#define INTEL_TGL_GT2_IDS/,!/\\$$/' "$(PCIIDS_H)"; \
+			           awk '/^#define INTEL_PTL_IDS/,!/\\$$/' "$(PCIIDS_H)"; \
 			           awk '/^#define INTEL_WCL_IDS/,!/\\$$/' "$(PCIIDS_H)"; } | grep -oE '0x[0-9A-F]{4}' | sort); \
 		test_ids=$$(awk '/^static const unsigned int known_device_ids/,/^\};/' testcases/get_info_api.c | grep -oE '0x[0-9A-F]{4}' | sort); \
 		if [ "$$driver_ids" != "$$test_ids" ]; then \
@@ -105,7 +107,7 @@ check-pci-ids-sync:
 			echo "  Test IDs:   $$test_ids"; \
 			exit 1; \
 		fi; \
-		echo "OK: PCI IDs in get_info_api.c are in sync with $(PCIIDS_H)"; \
+		echo "OK: TGL/PTL/WCL PCI IDs in get_info_api.c are in sync with $(PCIIDS_H)"; \
 	fi
 
 -include $(DEPS)

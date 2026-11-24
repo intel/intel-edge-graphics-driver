@@ -139,7 +139,7 @@ int iegd_igt_scn_flip_storm(int fd, unsigned int iters);
 int iegd_igt_scn_flip_pending(int fd);
 
 /**
- * @brief Allocate scanout BOs until failure (or @p cap), free them, and recover.
+ * @brief Allocate scanout GPUVMs until failure (or @p cap), free them, and recover.
  *
  * Confirms scanout-buffer exhaustion fails gracefully (sane errno) and that a
  * fresh allocation succeeds afterwards, proving no leak/wedge under pressure.
@@ -153,9 +153,9 @@ int iegd_igt_scn_buf_exhaustion(int fd, unsigned int cap);
 /**
  * @brief Free a buffer while it is the live scanout — must not use-after-free.
  *
- * Flips to a scanout BO, waits for the vblank latch (so the BO is the live
+ * Flips to a scanout GPUVM, waits for the vblank latch (so the GPUVM is the live
  * scanout framebuffer), then frees its handle. The driver's internal scanout
- * reference must keep the buffer alive (FREE_BO returns 0) or defensively
+ * reference must keep the buffer alive (CLOSE_GPUVM returns 0) or defensively
  * refuse (EBUSY); either way the pipeline must stay responsive and a subsequent
  * flip must still work.
  *

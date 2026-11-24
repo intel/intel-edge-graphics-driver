@@ -8,22 +8,24 @@
  * @brief API contract tests for IEGD_IOCTL_PAGE_FLIP.
  *
  * @par Subtest Inventory
- * | ## | Pri | Subtest Function Name                                        | Verifies                               |
- * |----|-----|--------------------------------------------------------------|----------------------------------------|
- * | 01 | P2  | subtest_01_page_flip_null_user_buf                           | NULL ioctl buf -> EFAULT               |
- * | 02 | P3  | subtest_02_page_flip_pad_nonzero                             | pad != 0 -> EINVAL                     |
- * | 03 | P1  | subtest_03_page_flip_scanout_functional                      | render 'IEGD INTEL DRIVER'+camera verify|
- * | 04 | P2  | subtest_04_page_flip_invalid_target                          | non-scanout BO & unknown handle->EINVAL|
- * | 05 | P2  | subtest_05_page_flip_non_owner                               | non-scanout-owner fd -> EACCES         |
- * | 06 | P1  | subtest_06_page_flip_render_verify                           | sweep all res, colour each+camera verify|
- * | 07 | P2  | subtest_07_page_flip_double_buffer                           | shapes in A/B, flip A->B->A displaces  |
- * | 08 | P3  | subtest_08_page_flip_shape_cycle                             | shape-cycle animation, camera-verified|
- * | 09 | P2  | subtest_09_page_flip_multi_fd_shared                         | fd1 label + fd2 JPEG rotated (X-fd)|
+ * | ## | Pri | Subtest Function Name                       | Verifies                                            |
+ * |----|-----|---------------------------------------------|-----------------------------------------------------|
+ * | 01 | P2  | subtest_01_page_flip_null_user_buf          | NULL ioctl buf -> EFAULT                            |
+ * | 02 | P3  | subtest_02_page_flip_pad_nonzero            | pad != 0 -> EINVAL                                  |
+ * | 03 | P1  | subtest_03_page_flip_scanout_functional     | render 'IEGD INTEL DRIVER'+camera verify            |
+ * | 04 | P2  | subtest_04_page_flip_invalid_target         | non-scanout GPUVM & unknown handle->EINVAL          |
+ * | 05 | P2  | subtest_05_page_flip_non_owner              | non-scanout-owner fd -> EACCES                      |
+ * | 06 | P1  | subtest_06_page_flip_render_verify          | sweep all res, colour each+camera verify            |
+ * | 07 | P2  | subtest_07_page_flip_double_buffer          | shapes in A/B, flip A->B->A displaces               |
+ * | 08 | P3  | subtest_08_page_flip_shape_cycle            | shape-cycle animation, camera-verified              |
+ * | 09 | P2  | subtest_09_page_flip_multi_fd_shared        | fd1 label + fd2 JPEG rotated (X-fd)                 |
+ * | 10 | P2  | subtest_10_page_flip_async_concurrent       | N pipes flip async concurrently; same pipe -> EBUSY |
  */
 
 #include "../lib/iegd_igt_display.h"
 #include "iegd_igt_core.h"
 #include "iegd_igt_image.h"
+#include "iegd_igt_kmod.h"
 #include "iegd_igt_lib.h"
 #include "iegd_igt_modes.h"
 #include "iegd_igt_time.h"
@@ -33,6 +35,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -148,8 +151,8 @@ struct mfd_ctx
 {
 	int fd1;		/**< scanout owner / flipper (>=0 once open) */
 	int fd2;		/**< image producer, non-owner (>=0 once open) */
-	u32 bo_scan[2]; /**< fd1's two scanout BOs, ping-ponged (0 if none) */
-	u32 bo_share;	/**< fd2's GLOBAL shareable producer buffer (0 if none) */
+	u32 gpuvm_scan[2]; /**< fd1's two scanout GPUVMs, ping-ponged (0 if none) */
+	u32 gpuvm_share;   /**< fd2's GLOBAL shareable producer buffer (0 if none) */
 };
 
 /* ==========================================================================
@@ -441,7 +444,7 @@ static uint32_t shape_pixel_colour(uint32_t x, uint32_t y, uint32_t width, uint3
  *
  * @p kind selects the centre figure (IEGD_SHAPE_RECT / IEGD_SHAPE_TRIANGLE).
  * Every pixel is written through put_pixel() so the scanout @p tiling (linear /
- * X-tile / Tile-4) is honoured — a plain memset would scramble on a tiled BO.
+ * X-tile / Tile-4) is honoured — a plain memset would scramble on a tiled GPUVM.
  */
 static void iegd_draw_shapes(uint8_t *fb, uint32_t stride, uint32_t width, uint32_t height, uint32_t tiling, int kind,
 							 uint32_t bg, uint32_t frame, uint32_t centre)
@@ -553,7 +556,7 @@ static uint32_t image_dst_colour(uint32_t x, uint32_t y, uint32_t width, uint32_
  * @brief Blit the decoded image, centred on black at rotation @p rot, into the scanout.
  *
  * Every pixel is written through put_pixel() so the scanout @p tiling (linear /
- * X-tile / Tile-4) is honoured — a plain memcpy would scramble on a tiled BO.
+ * X-tile / Tile-4) is honoured — a plain memcpy would scramble on a tiled GPUVM.
  * @p rot is one of IEGD_ROT_0/90/180/270 (clockwise).
  */
 static void iegd_draw_image(uint8_t *fb, uint32_t stride, uint32_t width, uint32_t height, uint32_t tiling,
@@ -603,7 +606,7 @@ static unsigned long image_verify_readback(const uint8_t *fb, uint32_t stride, u
  * @brief Copy a linear XRGB source buffer into a (possibly tiled) scanout buffer.
  *
  * The cross-fd sharing path: fd2's produced content lives in a plain linear
- * shared buffer, but the scanout BO fd1 flips may be X-tiled / Tile-4. Reading
+ * shared buffer, but the scanout GPUVM fd1 flips may be X-tiled / Tile-4. Reading
  * the source through get_pixel(LINEAR) and writing through put_pixel(@p dtiling)
  * moves the exact bytes fd2 produced onto the display surface with the right
  * swizzle — the content on the glass is what the other fd rendered, not a
@@ -623,7 +626,7 @@ static void image_copy_linear_to_scanout(uint8_t *dst, uint32_t dstride, uint32_
 	}
 }
 
-/** Cleanup hook for iegd_igt_alloc_scanout_bo(): tear down a load-time bring-up fd. */
+/** Cleanup hook for iegd_igt_alloc_scanout_gpuvm(): tear down a load-time bring-up fd. */
 static void cleanup_teardown_fd(void *ctx) { iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, *(const int *)ctx); }
 
 /** Context for cleanup_free_then_teardown(). */
@@ -633,19 +636,19 @@ struct free_then_teardown_ctx
 	u32 handle;
 };
 
-/** Cleanup hook for iegd_igt_alloc_scanout_bo(): free one BO, then tear down @p ctx->fd. */
+/** Cleanup hook for iegd_igt_alloc_scanout_gpuvm(): free one GPUVM, then tear down @p ctx->fd. */
 static void cleanup_free_then_teardown(void *ctx)
 {
 	const struct free_then_teardown_ctx *c = ctx;
 
-	(void)iegd_igt_free_bo(c->fd, c->handle);
+	(void)iegd_igt_free_gpuvm(c->fd, c->handle);
 	iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, c->fd);
 }
 
 /**
  * @brief Render "INTEL" on one resolution in one colour and camera-verify it.
  *
- * INIT_DISPLAY(w x h) on the given display, ALLOC_BO(SCANOUT), draw white "INTEL"
+ * INIT_DISPLAY(w x h) on the given display, ALLOC_GPUVM(SCANOUT), draw white "INTEL"
  * centred on a full-screen @p colour fill (tiling-aware), readback self-verify,
  * PAGE_FLIP + hold, then confirm the dominant colour on glass via the camera.
  *
@@ -670,7 +673,7 @@ static int render_verify_one_mode(const struct iegd_igt_display *d, u32 width, u
 	 * settle after INIT_DISPLAY, on top of the per-stage dwell. Env override:
 	 * IEGD_MODESET_SETTLE seconds (default 2.5). */
 	double settle = iegd_igt_env_seconds("IEGD_MODESET_SETTLE", 2.5);
-	struct iegd_alloc_bo bo = {
+	struct iegd_alloc_gpuvm gpuvm = {
 		.flags = IEGD_ALLOC_SCANOUT,
 	};
 	struct iegd_display_info info = {0};
@@ -701,7 +704,7 @@ static int render_verify_one_mode(const struct iegd_igt_display *d, u32 width, u
 		(void)nanosleep(&ts, NULL);
 	}
 
-	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info) < 0) {
+	if (iegd_igt_get_first_display(fd, &info) < 0) {
 		saved_errno = errno;
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		IEGD_IGT_SKIP("%s port %u: GET_DISPLAY_INFO unavailable at %ux%u (errno=%d)", d->name, d->port, width, height,
@@ -741,19 +744,19 @@ static int render_verify_one_mode(const struct iegd_igt_display *d, u32 width, u
 
 		// NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
 		(void)snprintf(label, sizeof(label), " on %s port %u at %ux%u", d->name, d->port, width, height);
-		ar = iegd_igt_alloc_scanout_bo(fd, &bo, label, cleanup_teardown_fd, &fd);
+		ar = iegd_igt_alloc_scanout_gpuvm(fd, &gpuvm, label, cleanup_teardown_fd, &fd);
 		if (ar != IEGD_IGT_RESULT_SUCCESS) {
 			return ar;
 		}
 	}
-	IEGD_IGT_ASSERT(bo.size != 0, "scanout BO size is zero");
+	IEGD_IGT_ASSERT(gpuvm.size != 0, "scanout GPUVM size is zero");
 
-	map = mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)bo.handle);
+	map = mmap(NULL, gpuvm.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)gpuvm.handle);
 	if (map == MAP_FAILED) {
 		saved_errno = errno;
-		(void)iegd_igt_free_bo(fd, bo.handle);
+		(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
-		IEGD_IGT_SKIP("cannot mmap scanout BO to paint it (errno=%d)", saved_errno);
+		IEGD_IGT_SKIP("cannot mmap scanout GPUVM to paint it (errno=%d)", saved_errno);
 	}
 
 	/* Largest integer scale keeping "INTEL" within ~90% width and half height. */
@@ -773,19 +776,19 @@ static int render_verify_one_mode(const struct iegd_igt_display *d, u32 width, u
 	mismatch = banner_verify_readback(map, info.stride, info.width, info.height, info.tiling, text, scale, 0x00FFFFFFU,
 									  colour->xrgb);
 	if (mismatch != 0) {
-		munmap(map, bo.size);
-		(void)iegd_igt_free_bo(fd, bo.handle);
+		munmap(map, gpuvm.size);
+		(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		IEGD_IGT_FAIL("%s port %u %ux%u %s: readback mismatched in %lu pixel(s) — tiling=%u blit is wrong", d->name,
 					  d->port, width, height, colour->name, mismatch, info.tiling);
 	}
 
-	flip.handle = bo.handle;
+	flip.handle = gpuvm.handle;
 	ret = ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip);
 	if (ret < 0 && errno != EBUSY) {
 		saved_errno = errno;
-		munmap(map, bo.size);
-		(void)iegd_igt_free_bo(fd, bo.handle);
+		munmap(map, gpuvm.size);
+		(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		IEGD_IGT_FAIL("PAGE_FLIP failed on %s port %u at %ux%u %s: errno=%d (%s)", d->name, d->port, width, height,
 					  colour->name, saved_errno, iegd_igt_strerr(saved_errno));
@@ -815,8 +818,8 @@ static int render_verify_one_mode(const struct iegd_igt_display *d, u32 width, u
 		verdict = IEGD_IGT_RESULT_SUCCESS;
 	}
 
-	munmap(map, bo.size);
-	(void)iegd_igt_free_bo(fd, bo.handle);
+	munmap(map, gpuvm.size);
+	(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 	iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 	return verdict;
 }
@@ -853,7 +856,7 @@ static int render_verify_on_display(const struct iegd_igt_display *d)
 /**
  * @brief Render the banner progressively on one display, one character at a time.
  *
- * INIT_DISPLAY + ALLOC_BO(SCANOUT), mmap it once, then for n = 1..len redraw the
+ * INIT_DISPLAY + ALLOC_GPUVM(SCANOUT), mmap it once, then for n = 1..len redraw the
  * first n characters (white on Intel blue), PAGE_FLIP, and hold for the dwell so
  * the build-up is visible. Flip errno EBUSY / wait timeouts are tolerated (the
  * in-place write to the active scanout is still visible). SKIPs with no display
@@ -865,7 +868,7 @@ static int page_flip_text_on_display(const struct iegd_igt_display *d)
 	int fd = 0;
 	int ret = 0;
 	int saved_errno = 0;
-	struct iegd_alloc_bo bo = {
+	struct iegd_alloc_gpuvm gpuvm = {
 		.flags = IEGD_ALLOC_SCANOUT,
 	};
 	struct iegd_display_info info = {0};
@@ -899,7 +902,7 @@ static int page_flip_text_on_display(const struct iegd_igt_display *d)
 		return bret;
 	}
 
-	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info) < 0) {
+	if (iegd_igt_get_first_display(fd, &info) < 0) {
 		saved_errno = errno;
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		IEGD_IGT_SKIP("GET_DISPLAY_INFO unavailable after init on %s port %u (errno=%d)", d->name, d->port,
@@ -912,19 +915,19 @@ static int page_flip_text_on_display(const struct iegd_igt_display *d)
 
 		// NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
 		(void)snprintf(label, sizeof(label), " on %s port %u", d->name, d->port);
-		ar = iegd_igt_alloc_scanout_bo(fd, &bo, label, cleanup_teardown_fd, &fd);
+		ar = iegd_igt_alloc_scanout_gpuvm(fd, &gpuvm, label, cleanup_teardown_fd, &fd);
 		if (ar != IEGD_IGT_RESULT_SUCCESS) {
 			return ar;
 		}
 	}
-	IEGD_IGT_ASSERT(bo.size != 0, "scanout BO size is zero");
+	IEGD_IGT_ASSERT(gpuvm.size != 0, "scanout GPUVM size is zero");
 
-	map = mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)bo.handle);
+	map = mmap(NULL, gpuvm.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)gpuvm.handle);
 	if (map == MAP_FAILED) {
 		saved_errno = errno;
-		(void)iegd_igt_free_bo(fd, bo.handle);
+		(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
-		IEGD_IGT_SKIP("cannot mmap scanout BO to draw text (errno=%d)", saved_errno);
+		IEGD_IGT_SKIP("cannot mmap scanout GPUVM to draw text (errno=%d)", saved_errno);
 	}
 
 	/* Largest integer scale that keeps the full banner within ~90% width and
@@ -959,19 +962,19 @@ static int page_flip_text_on_display(const struct iegd_igt_display *d)
 		mismatch = banner_verify_readback(map, info.stride, info.width, info.height, info.tiling, stage, scale,
 										  0x00FFFFFFU, 0x000071C5U);
 		if (mismatch != 0) {
-			munmap(map, bo.size);
-			(void)iegd_igt_free_bo(fd, bo.handle);
+			munmap(map, gpuvm.size);
+			(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 			iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 			IEGD_IGT_FAIL("%s port %u: readback of stage '%s' mismatched in %lu pixel(s) — tiling=%u blit is wrong",
 						  d->name, d->port, stage, mismatch, info.tiling);
 		}
 
-		flip.handle = bo.handle;
+		flip.handle = gpuvm.handle;
 		ret = ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip);
 		if (ret < 0 && errno != EBUSY) {
 			saved_errno = errno;
-			munmap(map, bo.size);
-			(void)iegd_igt_free_bo(fd, bo.handle);
+			munmap(map, gpuvm.size);
+			(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 			iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 			IEGD_IGT_FAIL("PAGE_FLIP at stage '%s' failed on %s port %u: errno=%d (%s)", stage, d->name, d->port,
 						  saved_errno, iegd_igt_strerr(saved_errno));
@@ -1005,7 +1008,7 @@ static int page_flip_text_on_display(const struct iegd_igt_display *d)
 	verdict = iegd_igt_verify_snapshot(snapname, "BLUE");
 
 	/* No camera on the bench (verify returned SKIP) is a PASS, not a SKIP: the
-	 * functional path (INIT + scanout BO + flip + wait) all succeeded and the
+	 * functional path (INIT + scanout GPUVM + flip + wait) all succeeded and the
 	 * tiling-aware readback already proved the exact banner content landed in the
 	 * scanout. Only the photons-on-glass confirmation is missing, so report PASS
 	 * and print that the display output must be eyeballed by hand. A reachable
@@ -1015,19 +1018,19 @@ static int page_flip_text_on_display(const struct iegd_igt_display *d)
 		verdict = IEGD_IGT_RESULT_SUCCESS;
 	}
 
-	munmap(map, bo.size);
-	(void)iegd_igt_free_bo(fd, bo.handle);
+	munmap(map, gpuvm.size);
+	(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 	iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 	return verdict;
 }
 
-/** Free every BO and close both fds; safe with zero handles / negative fds. */
+/** Free every GPUVM and close both fds; safe with zero handles / negative fds. */
 static void mfd_cleanup(struct mfd_ctx *c)
 {
 	if (c->fd2 >= 0) {
-		if (c->bo_share != 0) {
-			(void)iegd_igt_free_bo(c->fd2, c->bo_share);
-			c->bo_share = 0;
+		if (c->gpuvm_share != 0) {
+			(void)iegd_igt_free_gpuvm(c->fd2, c->gpuvm_share);
+			c->gpuvm_share = 0;
 		}
 		iegd_igt_close_device(c->fd2);
 		c->fd2 = -1;
@@ -1035,10 +1038,10 @@ static void mfd_cleanup(struct mfd_ctx *c)
 	if (c->fd1 >= 0) {
 		size_t i = 0;
 
-		for (i = 0; i < sizeof(c->bo_scan) / sizeof(c->bo_scan[0]); i++) {
-			if (c->bo_scan[i] != 0) {
-				(void)iegd_igt_free_bo(c->fd1, c->bo_scan[i]);
-				c->bo_scan[i] = 0;
+		for (i = 0; i < sizeof(c->gpuvm_scan) / sizeof(c->gpuvm_scan[0]); i++) {
+			if (c->gpuvm_scan[i] != 0) {
+				(void)iegd_igt_free_gpuvm(c->fd1, c->gpuvm_scan[i]);
+				c->gpuvm_scan[i] = 0;
 			}
 		}
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, c->fd1);
@@ -1046,7 +1049,7 @@ static void mfd_cleanup(struct mfd_ctx *c)
 	}
 }
 
-/** iegd_igt_alloc_scanout_bo() cleanup adapter for mfd_cleanup(). */
+/** iegd_igt_alloc_scanout_gpuvm() cleanup adapter for mfd_cleanup(). */
 static void mfd_cleanup_adapter(void *ctx) { mfd_cleanup((struct mfd_ctx *)ctx); }
 
 /** mfd_flip_hold() sentinel: a reachable camera saw the wrong colour on glass. */
@@ -1091,7 +1094,7 @@ static int mfd_flip_hold(int fd, u32 handle, const char *label, const char *snap
 }
 
 /**
- * @brief Paint a centred @p fg text label on a @p bg field into a scanout BO and
+ * @brief Paint a centred @p fg text label on a @p bg field into a scanout GPUVM and
  *        self-verify by readback.
  *
  * fd1 uses this for its own render frames (the resolution label before each
@@ -1132,11 +1135,11 @@ static long mfd_paint_text(int fd, u32 handle, size_t size, const struct iegd_di
  *
  * On a first flip both scanout_fb and prev_fb are NULL, so the role-shift
  * (prev_fb <- scanout_fb <- new) and the inline free_buffer() of the buffer
- * displaced two flips ago never run. Flipping A -> B -> A across two scanout BOs
+ * displaced two flips ago never run. Flipping A -> B -> A across two scanout GPUVMs
  * exercises those paths; each PAGE_FLIP must return 0. Pending flips are drained
  * with WAIT_PAGE_FLIP between flips; a wait timeout (panel not scanning) SKIPs.
  *
- * Each BO is painted with distinct solid-colour shapes (a bordered frame + a
+ * Each GPUVM is painted with distinct solid-colour shapes (a bordered frame + a
  * centred rectangle over a background) before the flips, so the displacement is
  * visible on the glass and each blit is proven by a tiling-aware readback.
  *
@@ -1149,10 +1152,10 @@ static int double_buffer_on_display(const struct iegd_igt_display *d)
 	int saved_errno = 0;
 	u32 port = d->port;
 	const char *dname = d->name;
-	struct iegd_alloc_bo bo_a = {
+	struct iegd_alloc_gpuvm gpuvm_a = {
 		.flags = IEGD_ALLOC_SCANOUT,
 	};
-	struct iegd_alloc_bo bo_b = {
+	struct iegd_alloc_gpuvm gpuvm_b = {
 		.flags = IEGD_ALLOC_SCANOUT,
 	};
 	struct iegd_page_flip flip = {0};
@@ -1199,9 +1202,9 @@ static int double_buffer_on_display(const struct iegd_igt_display *d)
 		(void)nanosleep(&ts, NULL);
 	}
 
-	/* Two scanout BOs; size is derived from the active display geometry. */
+	/* Two scanout GPUVMs; size is derived from the active display geometry. */
 	{
-		int ar = iegd_igt_alloc_scanout_bo(fd, &bo_a, " A", cleanup_teardown_fd, &fd);
+		int ar = iegd_igt_alloc_scanout_gpuvm(fd, &gpuvm_a, " A", cleanup_teardown_fd, &fd);
 
 		if (ar != IEGD_IGT_RESULT_SUCCESS) {
 			return ar;
@@ -1209,8 +1212,8 @@ static int double_buffer_on_display(const struct iegd_igt_display *d)
 	}
 
 	{
-		struct free_then_teardown_ctx cctx = {.fd = fd, .handle = bo_a.handle};
-		int ar = iegd_igt_alloc_scanout_bo(fd, &bo_b, " B", cleanup_free_then_teardown, &cctx);
+		struct free_then_teardown_ctx cctx = {.fd = fd, .handle = gpuvm_a.handle};
+		int ar = iegd_igt_alloc_scanout_gpuvm(fd, &gpuvm_b, " B", cleanup_free_then_teardown, &cctx);
 
 		if (ar != IEGD_IGT_RESULT_SUCCESS) {
 			return ar;
@@ -1218,7 +1221,7 @@ static int double_buffer_on_display(const struct iegd_igt_display *d)
 	}
 
 	/* Paint distinct solid-colour shapes into each buffer so the A->B->A flip is
-	 * visible on the glass (empty BOs would show nothing), and give each buffer a
+	 * visible on the glass (empty GPUVMs would show nothing), and give each buffer a
 	 * DIFFERENT centre figure so the swap morphs shape as well as colour: A is a
 	 * red RECTANGLE on green; B is a white TRIANGLE on blue. Colours are the strong
 	 * saturated primaries/secondaries, two per buffer only. Each paint
@@ -1231,57 +1234,58 @@ static int double_buffer_on_display(const struct iegd_igt_display *d)
 		size_t b = 0;
 		struct
 		{
-			struct iegd_alloc_bo *bo;
+			struct iegd_alloc_gpuvm *gpuvm;
 			const char *name;
 			int kind;
 			uint32_t bg;
 			uint32_t frame;
 			uint32_t centre;
 		} paint[2] = {
-			{&bo_a, "A", IEGD_SHAPE_RECT, 0x0000FF00U, 0x00FF0000U,
+			{&gpuvm_a, "A", IEGD_SHAPE_RECT, 0x0000FF00U, 0x00FF0000U,
 			 0x00FF0000U}, /* green bg, red rectangle (frame = fill) */
-			{&bo_b, "B", IEGD_SHAPE_TRIANGLE, 0x000000FFU, 0x00FFFFFFU,
+			{&gpuvm_b, "B", IEGD_SHAPE_TRIANGLE, 0x000000FFU, 0x00FFFFFFU,
 			 0x00FFFFFFU}, /* blue bg, white triangle (frame = fill) */
 		};
 
-		if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info) < 0) {
+		if (iegd_igt_get_first_display(fd, &info) < 0) {
 			saved_errno = errno;
-			(void)iegd_igt_free_bo(fd, bo_a.handle);
-			(void)iegd_igt_free_bo(fd, bo_b.handle);
+			(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+			(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 			iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 			IEGD_IGT_SKIP("GET_DISPLAY_INFO unavailable, cannot paint shapes (errno=%d)", saved_errno);
 		}
 
 		for (b = 0; b < sizeof(paint) / sizeof(paint[0]); b++) {
-			map = mmap(NULL, paint[b].bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)paint[b].bo->handle);
+			map =
+				mmap(NULL, paint[b].gpuvm->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)paint[b].gpuvm->handle);
 			if (map == MAP_FAILED) {
 				saved_errno = errno;
-				(void)iegd_igt_free_bo(fd, bo_a.handle);
-				(void)iegd_igt_free_bo(fd, bo_b.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 				iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
-				IEGD_IGT_SKIP("cannot mmap scanout BO %s to paint shapes (errno=%d)", paint[b].name, saved_errno);
+				IEGD_IGT_SKIP("cannot mmap scanout GPUVM %s to paint shapes (errno=%d)", paint[b].name, saved_errno);
 			}
 
 			iegd_draw_shapes(map, info.stride, info.width, info.height, info.tiling, paint[b].kind, paint[b].bg,
 							 paint[b].frame, paint[b].centre);
 			mismatch = shapes_verify_readback(map, info.stride, info.width, info.height, info.tiling, paint[b].kind,
 											  paint[b].bg, paint[b].frame, paint[b].centre);
-			munmap(map, paint[b].bo->size);
+			munmap(map, paint[b].gpuvm->size);
 			if (mismatch != 0) {
-				(void)iegd_igt_free_bo(fd, bo_a.handle);
-				(void)iegd_igt_free_bo(fd, bo_b.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 				iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
-				IEGD_IGT_FAIL("BO %s: shape readback mismatched in %lu pixel(s) — tiling=%u blit is wrong",
+				IEGD_IGT_FAIL("GPUVM %s: shape readback mismatched in %lu pixel(s) — tiling=%u blit is wrong",
 							  paint[b].name, mismatch, info.tiling);
 			}
-			iegd_igt_info("BO %s painted with %s (bg=0x%06X frame=0x%06X centre=0x%06X), readback clean", paint[b].name,
-						  shape_kind_name(paint[b].kind), paint[b].bg, paint[b].frame, paint[b].centre);
+			iegd_igt_info("GPUVM %s painted with %s (bg=0x%06X frame=0x%06X centre=0x%06X), readback clean",
+						  paint[b].name, shape_kind_name(paint[b].kind), paint[b].bg, paint[b].frame, paint[b].centre);
 		}
 	}
 
-	seq[0] = bo_a.handle;
-	seq[1] = bo_b.handle;
-	seq[2] = bo_a.handle;
+	seq[0] = gpuvm_a.handle;
+	seq[1] = gpuvm_b.handle;
+	seq[2] = gpuvm_a.handle;
 
 	/* Flip A -> B -> A. Drain each pending flip with a blocking WAIT_PAGE_FLIP
 	 * before the next, else the follow-up hits the pending branch (EBUSY). The
@@ -1305,13 +1309,13 @@ static int double_buffer_on_display(const struct iegd_igt_display *d)
 		ret = ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip);
 		if (ret < 0) {
 			saved_errno = errno;
-			(void)iegd_igt_free_bo(fd, bo_a.handle);
-			(void)iegd_igt_free_bo(fd, bo_b.handle);
+			(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+			(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 			iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
-			IEGD_IGT_FAIL("flip %zu (BO %s handle=%u) failed: errno=%d (%s)", i + 1, label[i], seq[i], saved_errno,
+			IEGD_IGT_FAIL("flip %zu (GPUVM %s handle=%u) failed: errno=%d (%s)", i + 1, label[i], seq[i], saved_errno,
 						  iegd_igt_strerr(saved_errno));
 		}
-		iegd_igt_info("flip %zu to BO %s handle=%u succeeded; holding %.2fs", i + 1, label[i], seq[i], fdwell);
+		iegd_igt_info("flip %zu to GPUVM %s handle=%u succeeded; holding %.2fs", i + 1, label[i], seq[i], fdwell);
 
 		/* Hold this frame on screen so the swap is visible before the next flip. */
 		if (fdwell > 0.0) {
@@ -1336,16 +1340,16 @@ static int double_buffer_on_display(const struct iegd_igt_display *d)
 						   label[i]);
 			cap = iegd_igt_verify_snapshot(snapname, bgpat[i]);
 			if (cap == IEGD_IGT_RESULT_SUCCESS) {
-				iegd_igt_info("flip %zu (BO %s): camera confirms %s field on glass", i + 1, label[i], bgpat[i]);
+				iegd_igt_info("flip %zu (GPUVM %s): camera confirms %s field on glass", i + 1, label[i], bgpat[i]);
 			} else if (cap == IEGD_IGT_RESULT_FAIL) {
-				(void)iegd_igt_free_bo(fd, bo_a.handle);
-				(void)iegd_igt_free_bo(fd, bo_b.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 				iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
-				IEGD_IGT_FAIL("flip %zu (BO %s): camera did not see %s dominant — inspect snapshot %s.jpg", i + 1,
+				IEGD_IGT_FAIL("flip %zu (GPUVM %s): camera did not see %s dominant — inspect snapshot %s.jpg", i + 1,
 							  label[i], bgpat[i], snapname);
 			} else {
 				iegd_igt_info(
-					"flip %zu (BO %s): no camera - VERIFY SCREEN OUTPUT MANUALLY (%s field) reason=MANUAL_VERIFY",
+					"flip %zu (GPUVM %s): no camera - VERIFY SCREEN OUTPUT MANUALLY (%s field) reason=MANUAL_VERIFY",
 					i + 1, label[i], bgpat[i]);
 			}
 		}
@@ -1357,8 +1361,8 @@ static int double_buffer_on_display(const struct iegd_igt_display *d)
 			ret = ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wait);
 			if (ret < 0) {
 				saved_errno = errno;
-				(void)iegd_igt_free_bo(fd, bo_a.handle);
-				(void)iegd_igt_free_bo(fd, bo_b.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 				iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 				IEGD_IGT_SKIP("flip %zu did not complete (errno=%d); panel not scanning, "
 							  "cannot exercise buffer displacement",
@@ -1367,8 +1371,8 @@ static int double_buffer_on_display(const struct iegd_igt_display *d)
 		}
 	}
 
-	(void)iegd_igt_free_bo(fd, bo_a.handle);
-	(void)iegd_igt_free_bo(fd, bo_b.handle);
+	(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+	(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 	iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 	iegd_igt_info("double-buffer flip sequence A->B->A completed; buffer displacement exercised");
 	return IEGD_IGT_RESULT_SUCCESS;
@@ -1378,7 +1382,7 @@ static int double_buffer_on_display(const struct iegd_igt_display *d)
  * @brief Double-buffered shape-cycle animation, content- and camera-verified.
  *
  * Ping-pongs six distinct shapes (circle, triangle, square, rectangle, cone,
- * cylinder) across two scanout BOs, each drawn via iegd_draw_shapes(), proven
+ * cylinder) across two scanout GPUVMs, each drawn via iegd_draw_shapes(), proven
  * by a tiling-aware readback before it is flipped, and camera-checked once
  * held on glass. Exercises the driver's role-shift/displacement path
  * (ial/iegd_ioctl.c prev_fb tracking, same as subtest_07) across six flips
@@ -1400,10 +1404,10 @@ static int shape_cycle_on_display(const struct iegd_igt_display *d)
 	int saved_errno = 0;
 	u32 port = d->port;
 	const char *dname = d->name;
-	struct iegd_alloc_bo bo_a = {
+	struct iegd_alloc_gpuvm gpuvm_a = {
 		.flags = IEGD_ALLOC_SCANOUT,
 	};
-	struct iegd_alloc_bo bo_b = {
+	struct iegd_alloc_gpuvm gpuvm_b = {
 		.flags = IEGD_ALLOC_SCANOUT,
 	};
 	struct iegd_page_flip flip = {0};
@@ -1439,9 +1443,9 @@ static int shape_cycle_on_display(const struct iegd_igt_display *d)
 		(void)nanosleep(&ts, NULL);
 	}
 
-	/* Two scanout BOs; size is derived from the active display geometry. */
+	/* Two scanout GPUVMs; size is derived from the active display geometry. */
 	{
-		int ar = iegd_igt_alloc_scanout_bo(fd, &bo_a, " A", cleanup_teardown_fd, &fd);
+		int ar = iegd_igt_alloc_scanout_gpuvm(fd, &gpuvm_a, " A", cleanup_teardown_fd, &fd);
 
 		if (ar != IEGD_IGT_RESULT_SUCCESS) {
 			return ar;
@@ -1449,15 +1453,15 @@ static int shape_cycle_on_display(const struct iegd_igt_display *d)
 	}
 
 	{
-		struct free_then_teardown_ctx cctx = {.fd = fd, .handle = bo_a.handle};
-		int ar = iegd_igt_alloc_scanout_bo(fd, &bo_b, " B", cleanup_free_then_teardown, &cctx);
+		struct free_then_teardown_ctx cctx = {.fd = fd, .handle = gpuvm_a.handle};
+		int ar = iegd_igt_alloc_scanout_gpuvm(fd, &gpuvm_b, " B", cleanup_free_then_teardown, &cctx);
 
 		if (ar != IEGD_IGT_RESULT_SUCCESS) {
 			return ar;
 		}
 	}
 
-	/* Shape-cycle animation, DOUBLE-BUFFERED across bo_a/bo_b so each shape appears
+	/* Shape-cycle animation, DOUBLE-BUFFERED across gpuvm_a/gpuvm_b so each shape appears
 	 * atomically at the flip instead of being painted onto the live front buffer.
 	 * Painting the next figure into the buffer currently being scanned out would let
 	 * the monitor show the half-written frame — the previous colour bleeding into the
@@ -1473,7 +1477,7 @@ static int shape_cycle_on_display(const struct iegd_igt_display *d)
 	{
 		double sdwell = iegd_igt_env_seconds("IEGD_SHAPE_DWELL", 1.5);
 		struct iegd_display_info info = {0};
-		struct iegd_alloc_bo *ring[2] = {&bo_a, &bo_b};
+		struct iegd_alloc_gpuvm *ring[2] = {&gpuvm_a, &gpuvm_b};
 		size_t cur = 0; /* off-screen buffer to paint+flip this iteration */
 		size_t s = 0;
 		static const struct
@@ -1490,16 +1494,16 @@ static int shape_cycle_on_display(const struct iegd_igt_display *d)
 			{"MAGENTA", IEGD_SHAPE_CYLINDER, 0x00FF00FFU}, /* cylinder  */
 		};
 
-		if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info) < 0) {
+		if (iegd_igt_get_first_display(fd, &info) < 0) {
 			saved_errno = errno;
-			(void)iegd_igt_free_bo(fd, bo_a.handle);
-			(void)iegd_igt_free_bo(fd, bo_b.handle);
+			(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+			(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 			iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 			IEGD_IGT_SKIP("GET_DISPLAY_INFO unavailable, cannot render shape cycle (errno=%d)", saved_errno);
 		}
 
 		for (s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
-			struct iegd_alloc_bo *back = ring[cur]; /* off-screen: safe to paint */
+			struct iegd_alloc_gpuvm *back = ring[cur]; /* off-screen: safe to paint */
 			struct iegd_page_flip_wait wait = {.pipe = 0, .flags = 0, .sequence = 0};
 			uint8_t *map = NULL;
 			unsigned long mismatch = 0;
@@ -1508,10 +1512,10 @@ static int shape_cycle_on_display(const struct iegd_igt_display *d)
 			map = mmap(NULL, back->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)back->handle);
 			if (map == MAP_FAILED) {
 				saved_errno = errno;
-				(void)iegd_igt_free_bo(fd, bo_a.handle);
-				(void)iegd_igt_free_bo(fd, bo_b.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 				iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
-				IEGD_IGT_SKIP("cannot mmap scanout BO to render shape cycle (errno=%d)", saved_errno);
+				IEGD_IGT_SKIP("cannot mmap scanout GPUVM to render shape cycle (errno=%d)", saved_errno);
 			}
 
 			/* Solid figure in its colour on a black field (frame == bg == black so
@@ -1522,8 +1526,8 @@ static int shape_cycle_on_display(const struct iegd_igt_display *d)
 											  0x00000000U, 0x00000000U, shapes[s].centre);
 			munmap(map, back->size);
 			if (mismatch != 0) {
-				(void)iegd_igt_free_bo(fd, bo_a.handle);
-				(void)iegd_igt_free_bo(fd, bo_b.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 				iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 				IEGD_IGT_FAIL("shape %s readback mismatched in %lu pixel(s) — tiling=%u blit is wrong", shapes[s].name,
 							  mismatch, info.tiling);
@@ -1537,8 +1541,8 @@ static int shape_cycle_on_display(const struct iegd_igt_display *d)
 			ret = ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip);
 			if (ret < 0 && errno != EBUSY) {
 				saved_errno = errno;
-				(void)iegd_igt_free_bo(fd, bo_a.handle);
-				(void)iegd_igt_free_bo(fd, bo_b.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+				(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 				iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 				IEGD_IGT_FAIL("shape-cycle flip of %s failed: errno=%d (%s)", shapes[s].name, saved_errno,
 							  iegd_igt_strerr(saved_errno));
@@ -1570,8 +1574,8 @@ static int shape_cycle_on_display(const struct iegd_igt_display *d)
 					iegd_igt_info("shape %s: no camera - VERIFY SCREEN OUTPUT MANUALLY reason=MANUAL_VERIFY",
 								  shapes[s].name);
 				} else if (cap == IEGD_IGT_RESULT_FAIL) {
-					(void)iegd_igt_free_bo(fd, bo_a.handle);
-					(void)iegd_igt_free_bo(fd, bo_b.handle);
+					(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+					(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 					iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 					IEGD_IGT_FAIL("shape %s: camera did not see it on glass — inspect snapshot %s.jpg", shapes[s].name,
 								  snapname);
@@ -1583,8 +1587,8 @@ static int shape_cycle_on_display(const struct iegd_igt_display *d)
 		iegd_igt_info("shape cycle complete (circle->triangle->square->rectangle->cone->cylinder)");
 	}
 
-	(void)iegd_igt_free_bo(fd, bo_a.handle);
-	(void)iegd_igt_free_bo(fd, bo_b.handle);
+	(void)iegd_igt_free_gpuvm(fd, gpuvm_a.handle);
+	(void)iegd_igt_free_gpuvm(fd, gpuvm_b.handle);
 	iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 	return IEGD_IGT_RESULT_SUCCESS;
 }
@@ -1594,22 +1598,22 @@ static int shape_cycle_on_display(const struct iegd_igt_display *d)
  *
  * Complements subtest_05 (non-owner PAGE_FLIP is denied): here content *produced
  * by a different fd* reaches the panel via the owner, using IEGD_ALLOC_GLOBAL +
- * IEGD_IOCTL_IMPORT_BO. Because SCANOUT and GLOBAL are mutually exclusive and only
- * a SCANOUT BO may be flipped, the flow is producer/consumer:
+ * IEGD_IOCTL_IMPORT_GPUVM. Because SCANOUT and GLOBAL are mutually exclusive and only
+ * a SCANOUT GPUVM may be flipped, the flow is producer/consumer:
  *
  *   1. fd1 (first opener) owns scanout: it brings up the largest supported mode
- *      the panel accepts and allocs two SCANOUT BOs to ping-pong (tear-free).
+ *      the panel accepts and allocs two SCANOUT GPUVMs to ping-pong (tear-free).
  *   2. fd2 (non-owner) allocs a GLOBAL linear buffer and blits each real JPEG
  *      (decoded via stb_image), turned to each rotation, centred on black.
- *   3. fd1 IMPORT_BOs it and reads it back byte-for-byte against the same decoded
+ *   3. fd1 IMPORT_GPUVMs it and reads it back byte-for-byte against the same decoded
  *      array — the cross-fd sharing check (0 mismatches).
- *   4. fd1 copies the shared content into its next SCANOUT BO (tiling-aware) and
+ *   4. fd1 copies the shared content into its next SCANOUT GPUVM (tiling-aware) and
  *      flips it. Each image is shown in all four rotations. A white-on-saturated
  *      text label (fd1's own render) precedes each image and a "DONE" label closes;
  *      those label frames are camera-verified on glass (their background cycles the
  *      keyable colours), while the photographic image frames are not colour-keyed.
  *
- * SKIPs when the device lacks IMPORT_BO/GLOBAL, no second fd opens, the display
+ * SKIPs when the device lacks IMPORT_GPUVM/GLOBAL, no second fd opens, the display
  * cannot be brought up, or no JPEG decodes. Env: IEGD_FLIP_DWELL /
  * IEGD_MODESET_SETTLE (shared), IEGD_IMAGE_DIR (asset directory).
  *
@@ -1617,7 +1621,7 @@ static int shape_cycle_on_display(const struct iegd_igt_display *d)
  */
 static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 {
-	struct mfd_ctx ctx = {.fd1 = -1, .fd2 = -1, .bo_scan = {0, 0}, .bo_share = 0};
+	struct mfd_ctx ctx = {.fd1 = -1, .fd2 = -1, .gpuvm_scan = {0, 0}, .gpuvm_share = 0};
 	int ret = 0;
 	int saved_errno = 0;
 	u32 port = d->port;
@@ -1629,16 +1633,16 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 	 * the glass (best-effort; the photographic image frames cannot be colour-keyed). */
 	double fdwell = iegd_igt_env_seconds("IEGD_FLIP_DWELL", 1.5);
 	double settle = iegd_igt_env_seconds("IEGD_MODESET_SETTLE", 2.5);
-	struct iegd_alloc_bo bo_scan[2] = {{.flags = IEGD_ALLOC_SCANOUT}, {.flags = IEGD_ALLOC_SCANOUT}};
-	struct iegd_alloc_bo bo_share = {.flags = IEGD_ALLOC_GLOBAL, .vma_alignment = 4096};
-	struct iegd_import_bo imp = {0};
+	struct iegd_alloc_gpuvm gpuvm_scan[2] = {{.flags = IEGD_ALLOC_SCANOUT}, {.flags = IEGD_ALLOC_SCANOUT}};
+	struct iegd_alloc_gpuvm gpuvm_share = {.flags = IEGD_ALLOC_GLOBAL, .vma_alignment = 4096};
+	struct iegd_import_gpuvm imp = {0};
 	struct iegd_display_info info = {0};
 	uint32_t lin_stride = 0;
 	size_t share_size = 0;
 	long paint = 0;
 	char imgdir[PATH_MAX];
 	size_t images_shown = 0;
-	size_t cur = 0; /* index of the scanout BO currently on the glass */
+	size_t cur = 0; /* index of the scanout GPUVM currently on the glass */
 	size_t i = 0;
 	size_t r = 0; /* rotation index within IEGD_MFD_ROTATIONS */
 
@@ -1670,7 +1674,7 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 		(void)nanosleep(&ts, NULL);
 	}
 
-	if (ioctl(ctx.fd1, IEGD_IOCTL_GET_DISPLAY_INFO, &info) < 0) {
+	if (iegd_igt_get_first_display(ctx.fd1, &info) < 0) {
 		saved_errno = errno;
 		mfd_cleanup(&ctx);
 		IEGD_IGT_SKIP("GET_DISPLAY_INFO unavailable (errno=%d)", saved_errno);
@@ -1686,11 +1690,11 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 
 		// NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
 		(void)snprintf(label, sizeof(label), " #%zu", i + 1);
-		ar = iegd_igt_alloc_scanout_bo(ctx.fd1, &bo_scan[i], label, mfd_cleanup_adapter, &ctx);
+		ar = iegd_igt_alloc_scanout_gpuvm(ctx.fd1, &gpuvm_scan[i], label, mfd_cleanup_adapter, &ctx);
 		if (ar != IEGD_IGT_RESULT_SUCCESS) {
 			return ar;
 		}
-		ctx.bo_scan[i] = bo_scan[i].handle;
+		ctx.gpuvm_scan[i] = gpuvm_scan[i].handle;
 	}
 
 	/* Open a second fd — the image producer. It is NOT the scanout owner. */
@@ -1707,8 +1711,8 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 	 * the stride. A zero global_handle means sharing is unavailable on this build. */
 	lin_stride = info.width * 4U;
 	share_size = (size_t)lin_stride * info.height;
-	bo_share.size = (u32)share_size;
-	ret = ioctl(ctx.fd2, IEGD_IOCTL_ALLOC_BO, &bo_share);
+	gpuvm_share.size = (u32)share_size;
+	ret = ioctl(ctx.fd2, IEGD_IOCTL_ALLOC_GPUVM, &gpuvm_share);
 	if (ret < 0) {
 		saved_errno = errno;
 		mfd_cleanup(&ctx);
@@ -1716,31 +1720,31 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 			IEGD_IGT_SKIP("device does not support IEGD_ALLOC_GLOBAL (errno=%d); cannot share a buffer cross-fd",
 						  saved_errno);
 		}
-		IEGD_IGT_FAIL("fd2 ALLOC_BO(GLOBAL) for producer buffer failed: errno=%d", saved_errno);
+		IEGD_IGT_FAIL("fd2 ALLOC_GPUVM(GLOBAL) for producer buffer failed: errno=%d", saved_errno);
 	}
-	IEGD_IGT_ASSERT(bo_share.handle != 0, "shared producer BO handle is zero");
-	ctx.bo_share = bo_share.handle;
-	if (bo_share.global_handle == 0) {
+	IEGD_IGT_ASSERT(gpuvm_share.handle != 0, "shared producer GPUVM handle is zero");
+	ctx.gpuvm_share = gpuvm_share.handle;
+	if (gpuvm_share.global_handle == 0) {
 		mfd_cleanup(&ctx);
 		IEGD_IGT_SKIP("GLOBAL alloc returned global_handle=0; buffer sharing unavailable");
 	}
-	if (bo_share.size < share_size) {
+	if (gpuvm_share.size < share_size) {
 		mfd_cleanup(&ctx);
-		IEGD_IGT_SKIP("shared buffer too small (alloc=%u need=%zu); cannot hold a full frame", bo_share.size,
+		IEGD_IGT_SKIP("shared buffer too small (alloc=%u need=%zu); cannot hold a full frame", gpuvm_share.size,
 					  share_size);
 	}
 
 	/* fd1 imports fd2's buffer so the owner can read what the producer rendered. */
-	imp.global_handle = bo_share.global_handle;
-	ret = ioctl(ctx.fd1, IEGD_IOCTL_IMPORT_BO, &imp);
+	imp.global_handle = gpuvm_share.global_handle;
+	ret = ioctl(ctx.fd1, IEGD_IOCTL_IMPORT_GPUVM, &imp);
 	if (ret < 0) {
 		saved_errno = errno;
 		mfd_cleanup(&ctx);
 		if (saved_errno == ENOTTY) {
-			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_IMPORT_BO; cannot share cross-fd");
+			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_IMPORT_GPUVM; cannot share cross-fd");
 		}
-		IEGD_IGT_FAIL("fd1 IMPORT_BO(global_handle=0x%x) failed: errno=%d (%s)", bo_share.global_handle, saved_errno,
-					  iegd_igt_strerr(saved_errno));
+		IEGD_IGT_FAIL("fd1 IMPORT_GPUVM(global_handle=0x%x) failed: errno=%d (%s)", gpuvm_share.global_handle,
+					  saved_errno, iegd_igt_strerr(saved_errno));
 	}
 	IEGD_IGT_ASSERT(imp.handle != 0, "fd1 imported handle is zero");
 
@@ -1751,7 +1755,7 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 	 * (upright -> right -> 180° -> left) fd2 (non-owner) blits the image turned
 	 * that far into its shared buffer; fd1 (owner) reads that buffer back to prove
 	 * the exact pixels crossed the fd boundary, copies them into its off-screen
-	 * scanout BO (tiling-aware), and flips it onto the panel — producing
+	 * scanout GPUVM (tiling-aware), and flips it onto the panel — producing
 	 * label -> image×4-rotations -> label -> image×4-rotations ... A decode miss on
 	 * one image is tolerated; a readback mismatch is a real cross-fd sharing bug
 	 * -> FAIL. */
@@ -1788,7 +1792,8 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 		bg = &IEGD_RENDER_COLOURS[i % (sizeof(IEGD_RENDER_COLOURS) / sizeof(IEGD_RENDER_COLOURS[0]))];
 		// NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
 		(void)snprintf(label, sizeof(label), "%uX%u", img.width, img.height);
-		paint = mfd_paint_text(ctx.fd1, bo_scan[next].handle, bo_scan[next].size, &info, label, 0x00FFFFFFU, bg->xrgb);
+		paint = mfd_paint_text(ctx.fd1, gpuvm_scan[next].handle, gpuvm_scan[next].size, &info, label, 0x00FFFFFFU,
+							   bg->xrgb);
 		if (paint < 0) {
 			saved_errno = errno;
 			iegd_igt_free_image(&img);
@@ -1804,17 +1809,17 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 		// NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
 		(void)snprintf(snapname, sizeof(snapname), "subtest_09_page_flip_multi_fd_shared_%s_label%zu_%s", dname, i + 1,
 					   bg->name);
-		ret = mfd_flip_hold(ctx.fd1, bo_scan[next].handle, label, snapname, bg->name, fdwell);
+		ret = mfd_flip_hold(ctx.fd1, gpuvm_scan[next].handle, label, snapname, bg->name, fdwell);
 		if (ret == MFD_FLIP_HOLD_CAMERA_MISS) {
 			iegd_igt_free_image(&img);
 			mfd_cleanup(&ctx);
 			IEGD_IGT_FAIL("camera did not see %s dominant for label \"%s\" (handle=%u) — inspect snapshot %s.jpg",
-						  bg->name, label, bo_scan[next].handle, snapname);
+						  bg->name, label, gpuvm_scan[next].handle, snapname);
 		}
 		if (ret != 0) {
 			iegd_igt_free_image(&img);
 			mfd_cleanup(&ctx);
-			IEGD_IGT_FAIL("flip to label \"%s\" (handle=%u) failed: errno=%d (%s)", label, bo_scan[next].handle, ret,
+			IEGD_IGT_FAIL("flip to label \"%s\" (handle=%u) failed: errno=%d (%s)", label, gpuvm_scan[next].handle, ret,
 						  iegd_igt_strerr(ret));
 		}
 		iegd_igt_info("fd1 (owner) rendered label \"%s\" (%s field) and flipped it on ahead of the image", label,
@@ -1825,7 +1830,7 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 		 * upright -> right -> 180° -> left. Each orientation is a full cross-fd
 		 * round trip — fd2 re-blits the image turned that far into its shared
 		 * buffer, fd1 verifies the exact pixels crossed the boundary, copies them
-		 * onto its off-screen scanout BO (tiling-aware), and flips it. */
+		 * onto its off-screen scanout GPUVM (tiling-aware), and flips it. */
 		for (r = 0; r < sizeof(IEGD_MFD_ROTATIONS) / sizeof(IEGD_MFD_ROTATIONS[0]); r++) {
 			int rot = IEGD_MFD_ROTATIONS[r].rot;
 			const char *tag = IEGD_MFD_ROTATIONS[r].tag;
@@ -1833,7 +1838,7 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 			next = cur ^ 1U;
 
 			/* fd2 renders the image (at this rotation) into its shareable buffer. */
-			smap = mmap(NULL, bo_share.size, PROT_READ | PROT_WRITE, MAP_SHARED, ctx.fd2, (off_t)bo_share.handle);
+			smap = mmap(NULL, gpuvm_share.size, PROT_READ | PROT_WRITE, MAP_SHARED, ctx.fd2, (off_t)gpuvm_share.handle);
 			if (smap == MAP_FAILED) {
 				saved_errno = errno;
 				iegd_igt_free_image(&img);
@@ -1841,13 +1846,13 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 				IEGD_IGT_SKIP("fd2 cannot mmap its shared buffer to render the image (errno=%d)", saved_errno);
 			}
 			iegd_draw_image(smap, lin_stride, info.width, info.height, IEGD_TILING_LINEAR, &img, rot);
-			munmap(smap, bo_share.size);
+			munmap(smap, gpuvm_share.size);
 			smap = NULL;
 
-			/* fd1 maps the imported buffer (RO) and its off-screen scanout BO (RW):
+			/* fd1 maps the imported buffer (RO) and its off-screen scanout GPUVM (RW):
 			 * verify fd2's exact pixels arrived, then copy them onto the scanout
 			 * surface with the display's tiling. */
-			smap = mmap(NULL, bo_share.size, PROT_READ, MAP_SHARED, ctx.fd1, (off_t)imp.handle);
+			smap = mmap(NULL, gpuvm_share.size, PROT_READ, MAP_SHARED, ctx.fd1, (off_t)imp.handle);
 			if (smap == MAP_FAILED) {
 				saved_errno = errno;
 				iegd_igt_free_image(&img);
@@ -1856,7 +1861,7 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 			}
 			mismatch = image_verify_readback(smap, lin_stride, info.width, info.height, IEGD_TILING_LINEAR, &img, rot);
 			if (mismatch != 0) {
-				munmap(smap, bo_share.size);
+				munmap(smap, gpuvm_share.size);
 				iegd_igt_free_image(&img);
 				mfd_cleanup(&ctx);
 				IEGD_IGT_FAIL("fd1 sees %lu mismatching pixel(s) in fd2's %s image %s (%s) — cross-fd share did not "
@@ -1866,18 +1871,18 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 			iegd_igt_info("fd1 (owner) confirms fd2's %s (%s) is byte-exact across the fd boundary", IEGD_MFD_IMAGES[i],
 						  tag);
 
-			dmap = mmap(NULL, bo_scan[next].size, PROT_READ | PROT_WRITE, MAP_SHARED, ctx.fd1,
-						(off_t)bo_scan[next].handle);
+			dmap = mmap(NULL, gpuvm_scan[next].size, PROT_READ | PROT_WRITE, MAP_SHARED, ctx.fd1,
+						(off_t)gpuvm_scan[next].handle);
 			if (dmap == MAP_FAILED) {
 				saved_errno = errno;
-				munmap(smap, bo_share.size);
+				munmap(smap, gpuvm_share.size);
 				iegd_igt_free_image(&img);
 				mfd_cleanup(&ctx);
 				IEGD_IGT_SKIP("fd1 cannot mmap its off-screen scanout buffer (errno=%d)", saved_errno);
 			}
 			image_copy_linear_to_scanout(dmap, info.stride, info.tiling, smap, lin_stride, info.width, info.height);
-			munmap(dmap, bo_scan[next].size);
-			munmap(smap, bo_share.size);
+			munmap(dmap, gpuvm_scan[next].size);
+			munmap(smap, gpuvm_share.size);
 			dmap = NULL;
 			smap = NULL;
 
@@ -1885,12 +1890,12 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 			// NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
 			(void)snprintf(snapname, sizeof(snapname), "subtest_09_page_flip_multi_fd_shared_%s_image%zu_%s", dname,
 						   i + 1, tag);
-			ret = mfd_flip_hold(ctx.fd1, bo_scan[next].handle, IEGD_MFD_IMAGES[i], snapname, NULL, fdwell);
+			ret = mfd_flip_hold(ctx.fd1, gpuvm_scan[next].handle, IEGD_MFD_IMAGES[i], snapname, NULL, fdwell);
 			if (ret != 0) {
 				iegd_igt_free_image(&img);
 				mfd_cleanup(&ctx);
 				IEGD_IGT_FAIL("flip to image %s (%s, handle=%u) failed: errno=%d (%s)", IEGD_MFD_IMAGES[i], tag,
-							  bo_scan[next].handle, ret, iegd_igt_strerr(ret));
+							  gpuvm_scan[next].handle, ret, iegd_igt_strerr(ret));
 			}
 			cur = next;
 		}
@@ -1909,8 +1914,8 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 		size_t next = cur ^ 1U;
 		char snapname[96];
 
-		paint =
-			mfd_paint_text(ctx.fd1, bo_scan[next].handle, bo_scan[next].size, &info, "DONE", 0x00FFFFFFU, 0x0000FF00U);
+		paint = mfd_paint_text(ctx.fd1, gpuvm_scan[next].handle, gpuvm_scan[next].size, &info, "DONE", 0x00FFFFFFU,
+							   0x0000FF00U);
 		if (paint < 0) {
 			saved_errno = errno;
 			mfd_cleanup(&ctx);
@@ -1922,16 +1927,16 @@ static int multi_fd_shared_on_display(const struct iegd_igt_display *d)
 		}
 		// NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
 		(void)snprintf(snapname, sizeof(snapname), "subtest_09_page_flip_multi_fd_shared_%s_label_end", dname);
-		ret = mfd_flip_hold(ctx.fd1, bo_scan[next].handle, "DONE(fd1)", snapname, "GREEN", fdwell);
+		ret = mfd_flip_hold(ctx.fd1, gpuvm_scan[next].handle, "DONE(fd1)", snapname, "GREEN", fdwell);
 		if (ret == MFD_FLIP_HOLD_CAMERA_MISS) {
 			mfd_cleanup(&ctx);
 			IEGD_IGT_FAIL("camera did not see GREEN dominant for the closing \"DONE\" frame (handle=%u) — inspect "
 						  "snapshot %s.jpg",
-						  bo_scan[next].handle, snapname);
+						  gpuvm_scan[next].handle, snapname);
 		}
 		if (ret != 0) {
 			mfd_cleanup(&ctx);
-			IEGD_IGT_FAIL("final flip to closing label (handle=%u) failed: errno=%d (%s)", bo_scan[next].handle, ret,
+			IEGD_IGT_FAIL("final flip to closing label (handle=%u) failed: errno=%d (%s)", gpuvm_scan[next].handle, ret,
 						  iegd_igt_strerr(ret));
 		}
 	}
@@ -1976,10 +1981,11 @@ static int subtest_01_page_flip_null_user_buf(void)
 }
 
 /**
- * @brief Reserved pad field != 0 must be rejected with EINVAL.
+ * @brief Reserved/invalid flags bits must be rejected with EINVAL.
  *
- * pad is MBZ and validated right after copy_from_user, before the scanout-owner
- * check, so the rejection is deterministic regardless of display state.
+ * flags is validated against IEGD_PAGE_FLIP_ASYNC right after copy_from_user,
+ * before the scanout-owner check, so the rejection is deterministic
+ * regardless of display state.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
@@ -1990,7 +1996,7 @@ static int subtest_02_page_flip_pad_nonzero(void)
 	int saved_errno = 0;
 	struct iegd_page_flip flip = {
 		.handle = 0,
-		.pad = 1,
+		.flags = ~IEGD_PAGE_FLIP_ASYNC,
 	};
 
 	IEGD_IGT_REQUIRE_DEVICE(fd);
@@ -2001,17 +2007,17 @@ static int subtest_02_page_flip_pad_nonzero(void)
 	if (ret < 0 && saved_errno == ENOTTY) {
 		IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_PAGE_FLIP");
 	}
-	IEGD_IGT_ASSERT(ret < 0, "expected PAGE_FLIP to fail with pad=1, got ret=%d", ret);
-	IEGD_IGT_ASSERT_EQ(saved_errno, EINVAL, "expected EINVAL for pad=1, got errno=%d", saved_errno);
+	IEGD_IGT_ASSERT(ret < 0, "expected PAGE_FLIP to fail with invalid flags, got ret=%d", ret);
+	IEGD_IGT_ASSERT_EQ(saved_errno, EINVAL, "expected EINVAL for invalid flags, got errno=%d", saved_errno);
 
-	iegd_igt_info("pad=1 correctly rejected with EINVAL");
+	iegd_igt_info("invalid flags correctly rejected with EINVAL");
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
 /**
  * @brief End-to-end functional scanout flip: render the "IEGD INTEL DRIVER" banner.
  *
- * The P1 functional path — INIT_DISPLAY + GET_DISPLAY_INFO + ALLOC_BO(SCANOUT) +
+ * The P1 functional path — INIT_DISPLAY + GET_DISPLAY_INFO + ALLOC_GPUVM(SCANOUT) +
  * PAGE_FLIP + WAIT_PAGE_FLIP — driven with real content: the banner grows one
  * character at a time ("I", "IE", ... "IEGD INTEL DRIVER"), each stage verified
  * by tiling-aware readback, and the final frame confirmed on the panel by camera.
@@ -2045,7 +2051,7 @@ static int subtest_03_page_flip_scanout_functional(void)
  * @brief PAGE_FLIP rejects invalid targets with EINVAL (as scanout owner).
  *
  * Covers the handler's two EINVAL target-validation branches:
- *   - a normal (non-scanout) BO: no scanout mapping/stride, fails the scanout
+ *   - a normal (non-scanout) GPUVM: no scanout mapping/stride, fails the scanout
  *     check;
  *   - an unknown handle: misses the per-context IDR lookup.
  * Neither needs an active display. SKIPs if this fd is not the scanout owner
@@ -2058,7 +2064,7 @@ static int subtest_04_page_flip_invalid_target(void)
 	int fd = 0;
 	int ret = 0;
 	int saved_errno = 0;
-	struct iegd_alloc_bo bo = {
+	struct iegd_alloc_gpuvm gpuvm = {
 		.size = 4096,
 		.vma_alignment = 4096,
 		.flags = IEGD_ALLOC_WB,
@@ -2067,17 +2073,17 @@ static int subtest_04_page_flip_invalid_target(void)
 
 	IEGD_IGT_REQUIRE_DEVICE(fd);
 
-	/* Case 1: a normal (non-scanout) BO — fails the scanout-BO check. */
-	ret = iegd_igt_alloc_bo(fd, &bo);
+	/* Case 1: a normal (non-scanout) GPUVM — fails the scanout-GPUVM check. */
+	ret = iegd_igt_alloc_gpuvm(fd, &gpuvm);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
 		iegd_igt_close_device(fd);
 		return ret;
 	}
 
-	flip.handle = bo.handle;
+	flip.handle = gpuvm.handle;
 	ret = ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip);
 	saved_errno = errno;
-	(void)iegd_igt_free_bo(fd, bo.handle);
+	(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 
 	if (ret < 0 && saved_errno == ENOTTY) {
 		iegd_igt_close_device(fd);
@@ -2089,11 +2095,11 @@ static int subtest_04_page_flip_invalid_target(void)
 	}
 	if (ret == 0) {
 		iegd_igt_close_device(fd);
-		IEGD_IGT_FAIL("PAGE_FLIP accepted a non-scanout BO handle=%u — expected EINVAL", bo.handle);
+		IEGD_IGT_FAIL("PAGE_FLIP accepted a non-scanout GPUVM handle=%u — expected EINVAL", gpuvm.handle);
 	}
-	IEGD_IGT_ASSERT_EQ(saved_errno, EINVAL, "expected EINVAL for non-scanout BO, got errno=%d (%s)", saved_errno,
+	IEGD_IGT_ASSERT_EQ(saved_errno, EINVAL, "expected EINVAL for non-scanout GPUVM, got errno=%d (%s)", saved_errno,
 					   iegd_igt_strerr(saved_errno));
-	iegd_igt_info("non-scanout BO handle=%u correctly rejected with EINVAL", bo.handle);
+	iegd_igt_info("non-scanout GPUVM handle=%u correctly rejected with EINVAL", gpuvm.handle);
 
 	/* Case 2: an unknown handle — fails the per-context IDR lookup. */
 	// NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
@@ -2277,6 +2283,417 @@ static int subtest_09_page_flip_multi_fd_shared(void)
 	return overall;
 }
 
+/* ==========================================================================
+ * subtest_10: per-pipe concurrent async page flips
+ * ======================================================================== */
+
+/** Format a load-time displayN= token "NAME-port,pipe,0,0,60" (EDID auto mode). */
+static int async_fmt_display_param(char *buf, size_t size, u32 proto, u32 port, u32 pipe)
+{
+	const char *prefix = NULL;
+
+	switch (proto) {
+	case IEGD_PROTO_HDMI:
+		prefix = "HDMI";
+		break;
+	case IEGD_PROTO_DP:
+		prefix = "DP";
+		break;
+	case IEGD_PROTO_DP_USBC:
+		prefix = "DP_USBC";
+		break;
+	default:
+		return -1;
+	}
+	return snprintf(buf, size, "%s-%u,%u,0,0,60", prefix, port, pipe);
+}
+
+/** Restore the default single-display module after a multi-pipe bring-up. */
+static void async_restore_default_module(void)
+{
+	if (geteuid() != 0) {
+		return;
+	}
+	if (iegd_igt_module_is_loaded() && iegd_igt_module_unload() != IEGD_IGT_RESULT_SUCCESS) {
+		iegd_igt_warn("multi-pipe async teardown: could not unload module; default state not restored");
+		return;
+	}
+	if (iegd_igt_module_load() != IEGD_IGT_RESULT_SUCCESS) {
+		iegd_igt_warn("multi-pipe async teardown: could not reload the default module");
+	}
+}
+
+/** Allocate a scanout GPUVM for @display_name on @fd; 0 on failure. */
+static u32 async_alloc_scanout(int fd, const char *display_name)
+{
+	struct iegd_alloc_gpuvm alloc = {.vma_alignment = 1, .flags = IEGD_ALLOC_SCANOUT};
+
+	snprintf(alloc.display_name, sizeof(alloc.display_name), "%s", display_name);
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc) < 0) {
+		iegd_igt_warn("ALLOC_GPUVM(SCANOUT) for %s failed: %s", display_name, iegd_igt_strerr(errno));
+		return 0;
+	}
+	return alloc.handle;
+}
+
+/** Queue one async flip of @handle to @display_name tagged with @user_data. */
+static int async_queue_flip(int fd, u32 handle, const char *display_name, u64 user_data)
+{
+	struct iegd_page_flip flip = {.handle = handle, .flags = IEGD_PAGE_FLIP_ASYNC, .user_data = user_data};
+
+	snprintf(flip.display_name, sizeof(flip.display_name), "%s", display_name);
+	if (ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
+		return -errno;
+	}
+	return 0;
+}
+
+/** Read and discard @count async completion events (poll-bounded); -1 on timeout. */
+static int async_drain_discard(int fd, int count)
+{
+	int got = 0;
+
+	while (got < count) {
+		struct pollfd pfd = {.fd = fd, .events = POLLIN};
+		struct iegd_flip_complete_event evs[8] = {0};
+		ssize_t n = 0;
+		int pr = poll(&pfd, 1, 3000);
+
+		if (pr < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return -1;
+		}
+		if (pr == 0) {
+			return -1; /* timeout */
+		}
+		n = read(fd, evs, sizeof(evs));
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return -1;
+		}
+		got += (int)((size_t)n / sizeof(evs[0]));
+	}
+	return 0;
+}
+
+/**
+ * @brief Per-pipe async flips are independent: a busy pipe does not block another.
+ *
+ * Brings up every declared display on its own pipe (two or more) and proves the
+ * async-flip slots are per-pipe, not device-wide, with a deterministic busy
+ * window:
+ *   1. Open a window with an async flip on pipe 0, then confirm it with a
+ *      same-pipe probe that must return EBUSY — retried until observed, since a
+ *      race can let pipe 0 latch before the probe.
+ *   2. While pipe 0 is provably still busy, a flip on every other pipe must be
+ *      ACCEPTED; a single device-wide slot would reject these with EBUSY.
+ *   3. Exactly one completion event is delivered per accepted flip, each echoing
+ *      its pipe and user_data with no INCOMPLETE flag, and all report distinct
+ *      pipes.
+ *
+ * Needs root (module reload) and at least two connected displays; SKIPs
+ * otherwise. Scales to as many pipes as there are declared displays, up to the
+ * testbed's IEGD_IGT_MAX_DISPLAYS.
+ *
+ * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
+ */
+static int subtest_10_page_flip_async_concurrent(void)
+{
+	struct iegd_igt_display declared[IEGD_MAX_DISPLAYS];
+	struct iegd_display_list list = {0};
+	char names[IEGD_MAX_DISPLAYS][IEGD_DISPLAY_NAME_LEN] = {0};
+	u32 handles[IEGD_MAX_DISPLAYS] = {0};
+	u32 pipes[IEGD_MAX_DISPLAYS] = {0};
+	int seen[IEGD_MAX_DISPLAYS] = {0};
+	char params[256] = {0};
+	const u64 ud_base = 0xA5A50000ULL;	/* per-display tag = ud_base + index + 1 */
+	const u64 ud_probe = 0xA5A5FFFFULL; /* same-pipe EBUSY probe */
+	size_t off = 0;
+	int ndecl = 0;
+	int ndisp = 0;
+	int fd = -1;
+	int result = IEGD_IGT_RESULT_SUCCESS;
+	int accepted = 0;
+	int got = 0;
+	int tries = 0;
+	int i = 0;
+	int rc = 0;
+	int attempt = 0;
+	int barrier_ok = 0;
+
+	ndecl = iegd_igt_enumerate_displays_all(declared, IEGD_MAX_DISPLAYS);
+	if (ndecl < 2) {
+		IEGD_IGT_SKIP("per-pipe concurrency needs at least two displays declared in IEGD_DISPLAY (e.g. \"DP:0,DP:1\")");
+	}
+	if (geteuid() != 0) {
+		IEGD_IGT_SKIP("CAP_SYS_MODULE required to configure multiple pipes (run as root)");
+	}
+
+	/* One declared display per pipe: display<i>=NAME-port,<pipe i>,... */
+	for (i = 0; i < ndecl; i++) {
+		char tok[64] = {0};
+
+		if (async_fmt_display_param(tok, sizeof(tok), declared[i].proto, declared[i].port, (u32)i) < 0) {
+			IEGD_IGT_SKIP("unsupported display protocol for a multi-pipe async config");
+		}
+		off += (size_t)snprintf(params + off, sizeof(params) - off, "%sdisplay%d=%s", i ? " " : "", i, tok);
+		if (off >= sizeof(params)) {
+			IEGD_IGT_SKIP("too many displays to fit the module parameter line");
+		}
+	}
+
+	/* Bring up each display on its own pipe via a load-time reload. */
+	if (iegd_igt_module_is_loaded()) {
+		int r = iegd_igt_module_unload();
+
+		if (r != IEGD_IGT_RESULT_SUCCESS) {
+			return r; /* SKIP (no root) / FAIL already logged */
+		}
+	}
+	if (iegd_igt_module_load_with_params(params) != IEGD_IGT_RESULT_SUCCESS) {
+		async_restore_default_module();
+		IEGD_IGT_FAIL("module load with multi-display params failed (params='%s')", params);
+	}
+	for (tries = 0; tries < 20; tries++) {
+		if (access(iegd_igt_device_path(), F_OK) == 0) {
+			break;
+		}
+		usleep(100000); /* 100 ms */
+	}
+	fd = iegd_igt_open_device();
+	if (fd < 0) {
+		async_restore_default_module();
+		IEGD_IGT_FAIL("could not open device after multi-pipe async bring-up (errno=%d)", errno);
+	}
+
+	/* At least two pipes must have initialized to demonstrate concurrency. */
+	if (iegd_igt_get_display_list(fd, &list) < 0 || list.count < 2) {
+		iegd_igt_close_device(fd);
+		async_restore_default_module();
+		IEGD_IGT_SKIP_REASON("MULTI_DISPLAYS_DOWN", "declared %d displays but fewer than two initialized (count=%u)",
+							 ndecl, list.count);
+	}
+	ndisp = (int)list.count;
+	if (ndisp > IEGD_MAX_DISPLAYS) {
+		ndisp = IEGD_MAX_DISPLAYS;
+	}
+
+	/* One scanout GPUVM per initialized display. */
+	for (i = 0; i < ndisp; i++) {
+		snprintf(names[i], sizeof(names[i]), "%s", list.displays[i].display_name);
+		handles[i] = async_alloc_scanout(fd, names[i]);
+		if (!handles[i]) {
+			result = IEGD_IGT_RESULT_FAIL;
+			goto cleanup;
+		}
+	}
+
+	/* Prove the slots are per-pipe, not device-wide, with a deterministic busy
+	 * window bracketed by same-pipe EBUSY checks. Each attempt: open a window on
+	 * pipe 0, confirm it busy (EBUSY), submit a flip on every other pipe (which a
+	 * device-wide slot would reject with EBUSY), then re-confirm pipe 0 is still
+	 * busy so the cross-pipe acceptances provably happened inside the window. Retry
+	 * if pipe 0 opens or closes its window at the wrong moment (a race the worker
+	 * can lose by latching early). The driver releases a pipe's slot before
+	 * publishing its completion, so draining an attempt's events frees its pipes
+	 * for the next attempt. */
+	for (attempt = 0; attempt < 16 && !barrier_ok; attempt++) {
+		int queued = 0;
+
+		rc = async_queue_flip(fd, handles[0], names[0], ud_base + 1U);
+		if (rc < 0) {
+			iegd_igt_warn("flip on %s rejected opening the busy window: %s", names[0], iegd_igt_strerr(-rc));
+			result = IEGD_IGT_RESULT_FAIL;
+			goto cleanup;
+		}
+		queued = 1;
+
+		/* Pre-check: the window must be open (a same-pipe flip is busy). */
+		rc = async_queue_flip(fd, handles[0], names[0], ud_probe);
+		if (rc == 0) {
+			/* pipe 0 latched before the probe: drain both flips and retry. */
+			if (async_drain_discard(fd, queued + 1) < 0) {
+				iegd_igt_warn("draining a raced barrier attempt timed out");
+				result = IEGD_IGT_RESULT_FAIL;
+				goto cleanup;
+			}
+			continue;
+		}
+		if (rc != -EBUSY) {
+			iegd_igt_warn("same-pipe pre-probe returned %s, expected EBUSY or success", iegd_igt_strerr(-rc));
+			(void)async_drain_discard(fd, queued);
+			result = IEGD_IGT_RESULT_FAIL;
+			goto cleanup;
+		}
+
+		/* Inside the window, a flip on every other pipe must be accepted. A
+		 * device-wide slot would reject these with EBUSY (pipe 0 is busy). */
+		for (i = 1; i < ndisp; i++) {
+			rc = async_queue_flip(fd, handles[i], names[i], ud_base + (u64)i + 1U);
+			if (rc == -EBUSY) {
+				iegd_igt_warn("%s rejected with EBUSY while %s is busy — slots are device-wide, not per-pipe", names[i],
+							  names[0]);
+				result = IEGD_IGT_RESULT_FAIL;
+				accepted = queued;
+				goto drain;
+			}
+			if (rc < 0) {
+				iegd_igt_warn("%s async flip failed: %s", names[i], iegd_igt_strerr(-rc));
+				result = IEGD_IGT_RESULT_FAIL;
+				accepted = queued;
+				goto drain;
+			}
+			queued++;
+		}
+
+		/* Post-check: pipe 0 must still be busy, so the cross-pipe flips were
+		 * accepted strictly inside the window. If it closed, drain and retry. */
+		rc = async_queue_flip(fd, handles[0], names[0], ud_probe);
+		if (rc == -EBUSY) {
+			barrier_ok = 1;
+			accepted = queued;
+			break;
+		}
+		if (rc == 0) {
+			if (async_drain_discard(fd, queued + 1) < 0) {
+				iegd_igt_warn("draining a closed-window attempt timed out");
+				result = IEGD_IGT_RESULT_FAIL;
+				goto cleanup;
+			}
+			continue;
+		}
+		iegd_igt_warn("same-pipe post-probe returned %s, expected EBUSY or success", iegd_igt_strerr(-rc));
+		(void)async_drain_discard(fd, queued);
+		result = IEGD_IGT_RESULT_FAIL;
+		goto cleanup;
+	}
+
+	if (!barrier_ok) {
+		iegd_igt_info("could not hold a same-pipe busy window across %d attempts (host too slow); skipping", attempt);
+		result = IEGD_IGT_RESULT_SKIP;
+		goto cleanup;
+	}
+	iegd_igt_info("pipe-0 busy window held across cross-pipe submissions (bracketed by EBUSY)");
+
+drain:
+	/* Expect exactly one completion per accepted flip (ud_base+1..ud_base+accepted).
+	 * Count each expected tag exactly once; a duplicate, unknown, or wrong-type
+	 * event is a failure. */
+	while (got < accepted) {
+		struct pollfd pfd = {.fd = fd, .events = POLLIN};
+		struct iegd_flip_complete_event evs[8] = {0};
+		ssize_t n = 0;
+		size_t recs = 0;
+		size_t k = 0;
+		int pr = poll(&pfd, 1, 3000);
+
+		if (pr < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			iegd_igt_warn("poll() for async completion events failed: %s", iegd_igt_strerr(errno));
+			result = IEGD_IGT_RESULT_FAIL;
+			break;
+		}
+		if (pr == 0) {
+			iegd_igt_warn("timed out waiting for async completion events (got %d/%d)", got, accepted);
+			result = IEGD_IGT_RESULT_FAIL;
+			break;
+		}
+		n = read(fd, evs, sizeof(evs));
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			iegd_igt_warn("read() of async completion events failed: %s", iegd_igt_strerr(errno));
+			result = IEGD_IGT_RESULT_FAIL;
+			break;
+		}
+		recs = (size_t)n / sizeof(evs[0]);
+		for (k = 0; k < recs; k++) {
+			const struct iegd_flip_complete_event *ev = &evs[k];
+			u64 tag = ev->user_data;
+
+			if (ev->base.type != IEGD_EVENT_FLIP_COMPLETE) {
+				iegd_igt_warn("unexpected event type %u in async completion stream", ev->base.type);
+				result = IEGD_IGT_RESULT_FAIL;
+				continue;
+			}
+			if (tag > ud_base && tag <= ud_base + (u64)ndisp) {
+				int idx = (int)(tag - ud_base - 1U);
+
+				if (seen[idx]) {
+					iegd_igt_warn("duplicate completion for %s (tag=0x%llx)", names[idx], (unsigned long long)tag);
+					result = IEGD_IGT_RESULT_FAIL;
+					continue;
+				}
+				seen[idx] = 1;
+				pipes[idx] = ev->pipe;
+				got++;
+				if (ev->flags & IEGD_FLIP_EVENT_INCOMPLETE) {
+					iegd_igt_warn("concurrent async flip on %s reported INCOMPLETE", names[idx]);
+					result = IEGD_IGT_RESULT_FAIL;
+				}
+			} else {
+				iegd_igt_warn("unexpected completion tag=0x%llx (dup or unknown)", (unsigned long long)tag);
+				result = IEGD_IGT_RESULT_FAIL;
+			}
+		}
+	}
+
+	if (result == IEGD_IGT_RESULT_SUCCESS) {
+		int all_seen = 1;
+
+		for (i = 0; i < ndisp; i++) {
+			if (!seen[i]) {
+				all_seen = 0;
+				iegd_igt_warn("missing completion event for %s", names[i]);
+			}
+		}
+		if (!all_seen) {
+			result = IEGD_IGT_RESULT_FAIL;
+		} else {
+			int distinct = 1;
+
+			for (i = 0; i < ndisp && distinct; i++) {
+				int j = 0;
+
+				for (j = i + 1; j < ndisp; j++) {
+					if (pipes[i] == pipes[j]) {
+						iegd_igt_warn("%s and %s both reported pipe=%u; per-pipe concurrency not observed", names[i],
+									  names[j], pipes[i]);
+						distinct = 0;
+						break;
+					}
+				}
+			}
+			if (!distinct) {
+				result = IEGD_IGT_RESULT_FAIL;
+			} else {
+				iegd_igt_info("%d async flips completed concurrently on distinct pipes", ndisp);
+			}
+		}
+	}
+
+cleanup:
+	for (i = 0; i < IEGD_MAX_DISPLAYS; i++) {
+		if (handles[i]) {
+			struct iegd_close_gpuvm fh = {.handle = handles[i]};
+
+			if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh) < 0) {
+				iegd_igt_warn("CLOSE_GPUVM handle=%u failed: %s", handles[i], iegd_igt_strerr(errno));
+			}
+		}
+	}
+	iegd_igt_close_device(fd);
+	async_restore_default_module();
+	return result;
+}
+
 int main(int argc, char **argv)
 {
 	static const struct iegd_igt_subtest subtests[] = {
@@ -2292,12 +2709,12 @@ int main(int argc, char **argv)
 		},
 		{
 			.name = "subtest_03_page_flip_scanout_functional",
-			.description = "init+scanout BO+flip: progressively render 'IEGD INTEL DRIVER' and camera-verify",
+			.description = "init+scanout GPUVM+flip: progressively render 'IEGD INTEL DRIVER' and camera-verify",
 			.run = subtest_03_page_flip_scanout_functional,
 		},
 		{
 			.name = "subtest_04_page_flip_invalid_target",
-			.description = "PAGE_FLIP with a non-scanout BO or an unknown handle must return EINVAL",
+			.description = "PAGE_FLIP with a non-scanout GPUVM or an unknown handle must return EINVAL",
 			.run = subtest_04_page_flip_invalid_target,
 		},
 		{
@@ -2312,7 +2729,7 @@ int main(int argc, char **argv)
 		},
 		{
 			.name = "subtest_07_page_flip_double_buffer",
-			.description = "paint distinct solid-colour shapes into two scanout BOs, flip A->B->A to exercise "
+			.description = "paint distinct solid-colour shapes into two scanout GPUVMs, flip A->B->A to exercise "
 						   "buffer displacement",
 			.run = subtest_07_page_flip_double_buffer,
 		},
@@ -2326,6 +2743,13 @@ int main(int argc, char **argv)
 			.description = "fd1 (owner) paints a text label and fd2 (non-owner) renders a JPEG (cycled through all "
 						   "four rotations) into a shared buffer; fd1 flips them — cross-fd producer/consumer scanout",
 			.run = subtest_09_page_flip_multi_fd_shared,
+		},
+		{
+			.name = "subtest_10_page_flip_async_concurrent",
+			.description =
+				"every declared display flips IEGD_PAGE_FLIP_ASYNC concurrently on its own pipe (independent "
+				"per-pipe slots); a second flip on a busy pipe returns EBUSY",
+			.run = subtest_10_page_flip_async_concurrent,
 		},
 	};
 

@@ -1,0 +1,4288 @@
+From 2defffb04c3374f452b37ee510977c302f518731 Mon Sep 17 00:00:00 2001
+From: Intel Edge Graphics Driver <intel-edge-graphics-driver@intel.com>
+Date: Tue, 25 Aug 2026 21:32:15 -0700
+Subject: [PATCH] iris/gbm/egl/wayland: add IEGD (/dev/iegd) OpenGL ES + Weston
+ support
+
+GPU-direct OpenGL ES on the IEGD kernel driver through the iris Gallium driver,
+plus a Wayland zero-copy buffer sharing protocol (wl_iegd) for a Weston IEGD
+compositor backend.
+
+Applies on top of the INTEL_KMD_TYPE_IEGD groundwork, which carries the KMD
+probe, the shared intel/common switches and the Tile-64-Xe2 modifier. This
+patch is independent of the anv IEGD backend: either, or both, can be applied.
+
+* loader/egl: IEGD device discovery for OpenGL ES; mark IEGD render-capable
+  and skip the DRM render-node check
+* iris/iegd: an INTEL_KMD_TYPE_IEGD backend wired into the iris dispatch
+  tables - BO alloc (ALLOC_BO plus softpin-style PPGTT via IMPORT_BO at a
+  fixed GPU VA from iris's VMA heap), BO free, batch submission, seqno-based
+  sync (WAIT_SEQNO) in place of syncobj, context stubs, device probing
+* iris/iegd: the exec queue's seqno page is mmapped so a busy check is a load
+  rather than an ioctl, validated against the queue's global handle so a BO
+  outliving its queue reports idle instead of busy forever
+* iris/iegd: import scanout BOs as UNCACHED/WC, otherwise stale CPU cache
+  lines show up as intermittent display glitches
+* iris/iegd: disable BO reuse for CPU-written memory pools; recycling from
+  the free list there caused intermittent freezes
+
+* gbm/dri: IEGD scanout allocation - detect /dev/iegd by GET_INFO, and on
+  GBM_BO_USE_SCANOUT or the IEGD modifier query display geometry, allocate a
+  SCANOUT|GLOBAL BO and import it into iris via
+  dri_create_image_from_iegd_global(). Compressed is attempted first and
+  falls back to uncompressed where flat CCS is unavailable.
+* iris_resource.c (WINSYS_HANDLE_TYPE_IEGD_GLOBAL): size the BO as
+  stride * ALIGN(height0, 128) to satisfy ISL's surf.size_B assertion
+* gbm/dri: use the logical height for the iris image so GL Y=0 lands on ISL
+  row (height-1), keeping the scene at display row 0
+
+* src/egl/wayland/wayland-iegd/: the wl_iegd protocol - create_buffer with a
+  global handle and geometry, plus device and format events - and its
+  server-side implementation
+* egl/dri2: the server-side EGL extension for wl_iegd, and iegd fields in
+  dri2_egl_display and the color buffer entries
+* egl/wayland: initialise against a wl_iegd compositor, allocate back buffers
+  at surface size rather than display size, and carry per-buffer stride,
+  aligned height and the queried DRM format modifier into create_wl_buffer,
+  so the compositor imports the BO with the layout it was rendered with
+  instead of assuming Tile64/XE2
+* egl/wayland: destroy the dmabuf, presentation and fixes proxies when
+  falling back from the IEGD path to the DRM one; leaving them bound to a
+  destroyed queue aborted libwayland on the next event
+
+Note that the GBM IEGD path is built on the iris DRI image path, so it comes
+with this patch rather than the groundwork: an anv-only build has no GBM IEGD
+support.
+---
+ src/egl/drivers/dri2/egl_dri2.c               | 275 ++++++++-
+ src/egl/drivers/dri2/egl_dri2.h               |  48 +-
+ src/egl/drivers/dri2/platform_drm.c           |  11 +
+ src/egl/drivers/dri2/platform_surfaceless.c   |  40 ++
+ src/egl/drivers/dri2/platform_wayland.c       | 542 ++++++++++++++++-
+ src/egl/egl-glvnd.sym                         |  14 +-
+ src/egl/meson.build                           |  16 +-
+ src/egl/wayland/wayland-iegd/meson.build      |  19 +
+ src/egl/wayland/wayland-iegd/wayland-iegd.c   | 270 +++++++++
+ src/egl/wayland/wayland-iegd/wayland-iegd.h   | 141 +++++
+ src/egl/wayland/wayland-iegd/wayland-iegd.xml | 166 +++++
+ src/gallium/drivers/iris/iegd/iris_batch.c    | 170 ++++++
+ src/gallium/drivers/iris/iegd/iris_batch.h    |  18 +
+ src/gallium/drivers/iris/iegd/iris_bufmgr.h   |  18 +
+ .../drivers/iris/iegd/iris_kmd_backend.c      | 559 ++++++++++++++++++
+ src/gallium/drivers/iris/iris_batch.c         |   9 +
+ src/gallium/drivers/iris/iris_batch.h         |  10 +
+ src/gallium/drivers/iris/iris_bufmgr.c        | 237 +++++++-
+ src/gallium/drivers/iris/iris_bufmgr.h        |  57 ++
+ src/gallium/drivers/iris/iris_fence.c         |  89 ++-
+ src/gallium/drivers/iris/iris_fence.h         |   4 +
+ src/gallium/drivers/iris/iris_kmd_backend.c   |   2 +
+ src/gallium/drivers/iris/iris_kmd_backend.h   |  39 ++
+ src/gallium/drivers/iris/iris_resource.c      |  66 +++
+ src/gallium/drivers/iris/iris_screen.c        |  13 +
+ src/gallium/drivers/iris/meson.build          |   5 +
+ src/gallium/frontends/dri/dri2.c              |  94 +++
+ src/gallium/frontends/dri/dri_util.h          |  13 +
+ src/gallium/include/frontend/winsys_handle.h  |  14 +
+ src/gallium/include/pipe/p_defines.h          |   5 +
+ src/gallium/include/pipe/p_screen.h           |  10 +
+ src/gallium/targets/dri/dri.sym.in            |   2 +
+ src/gbm/backends/dri/gbm_dri.c                | 136 ++++-
+ src/gbm/backends/dri/gbm_driint.h             |   6 +
+ src/gbm/backends/dri/meson.build              |   1 +
+ src/loader/loader.c                           |  16 +
+ src/loader/meson.build                        |   3 +-
+ src/meson.build                               |   5 +
+ 38 files changed, 3081 insertions(+), 62 deletions(-)
+ create mode 100644 src/egl/wayland/wayland-iegd/meson.build
+ create mode 100644 src/egl/wayland/wayland-iegd/wayland-iegd.c
+ create mode 100644 src/egl/wayland/wayland-iegd/wayland-iegd.h
+ create mode 100644 src/egl/wayland/wayland-iegd/wayland-iegd.xml
+ create mode 100644 src/gallium/drivers/iris/iegd/iris_batch.c
+ create mode 100644 src/gallium/drivers/iris/iegd/iris_batch.h
+ create mode 100644 src/gallium/drivers/iris/iegd/iris_bufmgr.h
+ create mode 100644 src/gallium/drivers/iris/iegd/iris_kmd_backend.c
+
+diff --git a/src/egl/drivers/dri2/egl_dri2.c b/src/egl/drivers/dri2/egl_dri2.c
+index 89c31fb08b9..6aa193de2a7 100644
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -34,9 +34,11 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/ioctl.h>
+ #include <time.h>
+ #include <unistd.h>
+ #include <c11/threads.h>
++#include "iegd_ioctl.h"
+ #ifdef HAVE_LIBDRM
+ #include <xf86drm.h>
+ #include "drm-uapi/drm_fourcc.h"
+@@ -49,10 +51,14 @@
+ 
+ #ifdef HAVE_WAYLAND_PLATFORM
+ #include "linux-dmabuf-unstable-v1-client-protocol.h"
+-#if HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+ #include "wayland-drm-client-protocol.h"
+ #include "wayland-drm.h"
+ #endif
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++#include "wayland-iegd-client-protocol.h"
++#include "wayland-iegd.h"
++#endif
+ #include <wayland-client.h>
+ #endif
+ 
+@@ -79,6 +85,24 @@
+ #include "egldefines.h"
+ #include "dispatch.h"
+ 
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++/* Forward declaration for lazy BO import called from
++ * dri2_create_image_wayland_wl_buffer() at eglCreateImageKHR time.
++ * Defined later in this file, after the IEGD display helpers. */
++static void dri2_iegd_reference_buffer(void *user_data,
++                                        struct wl_iegd_buffer *buffer);
++
++/* Helper: returns true if fd_render_gpu is the IEGD /dev/iegd device. */
++bool
++dri2_is_iegd_render_gpu(struct dri2_egl_display *dri2_dpy)
++{
++   if (dri2_dpy->fd_render_gpu < 0)
++      return false;
++   struct iegd_info _i = {0};
++   return ioctl(dri2_dpy->fd_render_gpu, IEGD_IOCTL_GET_INFO, &_i) == 0;
++}
++#endif
++
+ #define NUM_ATTRIBS 16
+ 
+ static const enum pipe_format dri2_pbuffer_visuals[] = {
+@@ -825,6 +849,21 @@ dri2_setup_device(_EGLDisplay *disp, EGLBoolean software)
+    } else if (loader_is_device_render_capable(dri2_dpy->fd_render_gpu)) {
+       render_fd = dri2_dpy->fd_render_gpu;
+    } else {
++      /* IEGD (/dev/iegd) is a render-capable character device that is not a
++       * DRM render node.  loader_is_device_render_capable() returns false for
++       * it; detect it explicitly and use the software EGL device as a
++       * placeholder (EGL_EXT_device_query callers won't see a DRM device, but
++       * rendering works because the GBM screen is reused directly). */
++      {
++         struct iegd_info _i = {0};
++         if (ioctl(dri2_dpy->fd_render_gpu, IEGD_IOCTL_GET_INFO, &_i) == 0) {
++            dev = _eglFindDevice(-1, true); /* software placeholder */
++            if (!dev)
++               return EGL_FALSE;
++            disp->Device = dev;
++            return EGL_TRUE;
++         }
++      }
+       render_fd = dri_query_compatible_render_only_device_fd(
+          dri2_dpy->fd_render_gpu);
+       if (render_fd < 0)
+@@ -1907,31 +1946,64 @@ dri2_create_image_wayland_wl_buffer(_EGLDisplay *disp, _EGLContext *ctx,
+                                     EGLClientBuffer _buffer,
+                                     const EGLint *attr_list)
+ {
+-   struct wl_drm_buffer *buffer;
+    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+    struct dri_image *dri_image;
+    _EGLImageAttribs attrs;
+-   int32_t plane;
+-
+-   buffer = wayland_drm_buffer_get(dri2_dpy->wl_server_drm,
+-                                   (struct wl_resource *)_buffer);
+-   if (!buffer)
+-      return NULL;
+ 
+    if (!_eglParseImageAttribList(&attrs, disp, attr_list))
+       return NULL;
+ 
+-   plane = attrs.PlaneWL;
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++   /* wl_iegd path: client sent a buffer backed by an IEGD global handle. */
++   {
++      struct wl_iegd_buffer *ibuf =
++         wayland_iegd_buffer_get(dri2_dpy->wl_server_iegd,
++                                  (struct wl_resource *)_buffer);
++      if (ibuf) {
++         /* Lazy import: create_buffer defers the BO import to here
++          * (eglCreateImageKHR time ≈ compositor repaint) so the seqno check
++          * happens close to actual GPU usage.  It runs once per persistent
++          * wl_buffer; driver_buffer persists and is dup'd for each composite. */
++         if (!ibuf->driver_buffer)
++            dri2_iegd_reference_buffer((void *)disp, ibuf);
++
++         if (!ibuf->driver_buffer) {
++            _eglError(EGL_BAD_PARAMETER,
++                      "dri2_create_image_wayland_wl_buffer (iegd): BO import failed");
++            return NULL;
++         }
++         dri_image = dri2_dup_image(ibuf->driver_buffer, NULL);
++         if (!dri_image) {
++            _eglError(EGL_BAD_PARAMETER,
++                      "dri2_create_image_wayland_wl_buffer (iegd)");
++            return NULL;
++         }
++         return dri2_create_image_from_dri(disp, dri_image);
++      }
++   }
++#endif
+ 
+-   dri_image = dri2_from_planar(buffer->driver_buffer, plane, NULL);
+-   if (dri_image == NULL && plane == 0)
+-      dri_image = dri2_dup_image(buffer->driver_buffer, NULL);
+-   if (dri_image == NULL) {
+-      _eglError(EGL_BAD_PARAMETER, "dri2_create_image_wayland_wl_buffer");
+-      return NULL;
++#ifdef HAVE_WL_DRM_DISPLAY
++   {
++      int32_t plane = attrs.PlaneWL;
++      struct wl_drm_buffer *buffer;
++      buffer = wayland_drm_buffer_get(dri2_dpy->wl_server_drm,
++                                      (struct wl_resource *)_buffer);
++      if (buffer) {
++         dri_image = dri2_from_planar(buffer->driver_buffer, plane, NULL);
++         if (dri_image == NULL && plane == 0)
++            dri_image = dri2_dup_image(buffer->driver_buffer, NULL);
++         if (dri_image == NULL) {
++            _eglError(EGL_BAD_PARAMETER,
++                      "dri2_create_image_wayland_wl_buffer (drm)");
++            return NULL;
++         }
++         return dri2_create_image_from_dri(disp, dri_image);
++      }
+    }
++#endif
+ 
+-   return dri2_create_image_from_dri(disp, dri_image);
++   return NULL;
+ }
+ #endif
+ 
+@@ -2659,7 +2731,7 @@ dri2_destroy_image_khr(_EGLDisplay *disp, _EGLImage *image)
+    return EGL_TRUE;
+ }
+ 
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+ 
+ static void
+ dri2_wl_reference_buffer(void *user_data, int fd, struct wl_drm_buffer *buffer)
+@@ -2673,6 +2745,82 @@ dri2_wl_reference_buffer(void *user_data, int fd, struct wl_drm_buffer *buffer)
+       buffer->offset, 0, 0, 0, 0, 0, NULL, NULL);
+ }
+ 
++#endif /* HAVE_WL_DRM_DISPLAY */
++
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++
++/* wl_iegd server callbacks ------------------------------------------------*/
++
++static void
++dri2_iegd_reference_buffer(void *user_data, struct wl_iegd_buffer *buffer)
++{
++   _EGLDisplay *disp = user_data;
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
++   struct wl_iegd_client *ctx = buffer->client;
++
++   /* Producer GPU in-fence for THIS frame.  Prefer the per-buffer seqno page
++    * handle (correct when the client rotates buffers across exec queues);
++    * fall back to the client's bound page.  seqno_value == 0 means no wait. */
++   uint32_t seqno_page = (ctx && buffer->seqno_page_handle)
++                            ? buffer->seqno_page_handle
++                            : (ctx ? ctx->seqno_import_handle : 0);
++   uint32_t wait_handle = (buffer->seqno_value) ? seqno_page : 0;
++   uint32_t wait_value  = (buffer->seqno_value) ? buffer->seqno_value : 0;
++
++   /* Import the BO once per persistent wl_buffer: IMPORT_BO + PPGTT bind +
++    * dri_image.  buffer->driver_buffer persists for the buffer's lifetime and
++    * dri2_create_image_wayland_wl_buffer() dups it for each composite pass, so
++    * the expensive import is paid once per BO (mirrors the drm/xe wl_drm path).
++    * The per-frame producer seqno is refreshed via dri2_iegd_update_fence(). */
++   uint64_t size = (uint64_t)buffer->stride * (uint32_t)buffer->alloc_height;
++   /* Logical height is the real surface height; alloc_height/stride only size
++    * the tile-padded BO.  Importing at alloc_height samples the padding rows. */
++   buffer->driver_buffer = dri_create_image_from_iegd_global(
++      dri2_dpy->dri_screen_render_gpu,
++      buffer->global_handle,
++      size,
++      buffer->width,
++      buffer->height,
++      buffer->stride,
++      buffer->modifier,
++      wait_handle,
++      wait_value,
++      NULL);
++}
++
++static void
++dri2_iegd_update_fence(void *user_data, void *driver_buffer,
++                       uint32_t seqno_global_handle, uint32_t seqno_value)
++{
++   (void)user_data;
++   if (driver_buffer)
++      dri_image_set_iegd_wait_seqno(driver_buffer,
++                                    seqno_global_handle, seqno_value);
++}
++
++static void
++dri2_iegd_release_buffer(void *user_data, struct wl_iegd_buffer *buffer)
++{
++   (void)user_data;
++   /* driver_buffer is this buffer's own dup of the cached import; the cache
++    * keeps the shared import alive (freed on eviction or client teardown), so
++    * just drop the per-buffer dup here. */
++   if (buffer->driver_buffer)
++      dri2_destroy_image(buffer->driver_buffer);
++}
++
++static bool
++dri2_iegd_is_format_supported(void *user_data, uint32_t format)
++{
++   /* Support XRGB8888 and ARGB8888 — the only formats IEGD clients use. */
++   return format == 0x34325258 /* XRGB8888 */ ||
++          format == 0x34325241 /* ARGB8888 */;
++}
++
++#endif /* HAVE_BIND_WL_IEGD_DISPLAY */
++
++#ifdef HAVE_WL_DRM_DISPLAY
++
+ static void
+ dri2_wl_release_buffer(void *user_data, struct wl_drm_buffer *buffer)
+ {
+@@ -2766,7 +2914,90 @@ dri2_query_wayland_buffer_wl(_EGLDisplay *disp,
+ 
+    return EGL_FALSE;
+ }
+-#endif
++#endif /* HAVE_WL_DRM_DISPLAY */
++
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++
++/* wl_iegd server bind/unbind/query — parallel to wl_drm above. --------*/
++
++static EGLBoolean
++dri2_bind_wayland_iegd_display_wl(_EGLDisplay *disp, struct wl_display *wl_dpy)
++{
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display_lock(disp);
++   const struct wayland_iegd_callbacks cbs = {
++      .reference_buffer   = dri2_iegd_reference_buffer,
++      .release_buffer     = dri2_iegd_release_buffer,
++      .is_format_supported = dri2_iegd_is_format_supported,
++      .update_fence       = dri2_iegd_update_fence,
++   };
++
++   if (dri2_dpy->wl_server_iegd)
++      goto fail;
++
++   /* Check this is an IEGD render GPU by probing /dev/iegd. */
++   {
++      struct iegd_info _i = {0};
++      if (dri2_dpy->fd_render_gpu < 0 ||
++          ioctl(dri2_dpy->fd_render_gpu, IEGD_IOCTL_GET_INFO, &_i) != 0)
++         goto fail;
++   }
++
++   dri2_dpy->wl_server_iegd =
++      wayland_iegd_init(wl_dpy, &cbs, disp);
++
++   if (!dri2_dpy->wl_server_iegd)
++      goto fail;
++
++   mtx_unlock(&dri2_dpy->lock);
++   return EGL_TRUE;
++
++fail:
++   mtx_unlock(&dri2_dpy->lock);
++   return EGL_FALSE;
++}
++
++static EGLBoolean
++dri2_unbind_wayland_iegd_display_wl(_EGLDisplay *disp, struct wl_display *wl_dpy)
++{
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
++
++   if (!dri2_dpy->wl_server_iegd)
++      return EGL_FALSE;
++
++   wayland_iegd_uninit(dri2_dpy->wl_server_iegd);
++   dri2_dpy->wl_server_iegd = NULL;
++
++   return EGL_TRUE;
++}
++
++static EGLBoolean
++dri2_query_wayland_iegd_buffer_wl(_EGLDisplay *disp,
++                                   struct wl_resource *buffer_resource,
++                                   EGLint attribute, EGLint *value)
++{
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
++   struct wl_iegd_buffer *buf =
++      wayland_iegd_buffer_get(dri2_dpy->wl_server_iegd, buffer_resource);
++
++   if (!buf)
++      return EGL_FALSE;
++
++   switch (attribute) {
++   case EGL_TEXTURE_FORMAT:
++      *value = buf->egl_components;
++      return EGL_TRUE;
++   case EGL_WIDTH:
++      *value = buf->width;
++      return EGL_TRUE;
++   case EGL_HEIGHT:
++      *value = buf->height;
++      return EGL_TRUE;
++   }
++
++   return EGL_FALSE;
++}
++
++#endif /* HAVE_BIND_WL_IEGD_DISPLAY */
+ 
+ static void
+ dri2_egl_ref_sync(struct dri2_egl_sync *sync)
+@@ -3185,10 +3416,18 @@ const _EGLDriver _eglDriver = {
+    .QueryDmaBufModifiersEXT = dri2_query_dma_buf_modifiers,
+ #endif
+ #ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+    .BindWaylandDisplayWL = dri2_bind_wayland_display_wl,
+    .UnbindWaylandDisplayWL = dri2_unbind_wayland_display_wl,
+    .QueryWaylandBufferWL = dri2_query_wayland_buffer_wl,
+    .CreateWaylandBufferFromImageWL = dri2_create_wayland_buffer_from_image,
++#else
++   /* wl_iegd-only path: no wl_drm library, use IEGD bind/query. */
++   .BindWaylandDisplayWL   = dri2_bind_wayland_iegd_display_wl,
++   .UnbindWaylandDisplayWL = dri2_unbind_wayland_iegd_display_wl,
++   .QueryWaylandBufferWL   = dri2_query_wayland_iegd_buffer_wl,
++   .CreateWaylandBufferFromImageWL = dri2_create_wayland_buffer_from_image,
++#endif
+ #endif
+    .GetSyncValuesCHROMIUM = dri2_get_sync_values_chromium,
+    .GetMscRateANGLE = dri2_get_msc_rate_angle,
+diff --git a/src/egl/drivers/dri2/egl_dri2.h b/src/egl/drivers/dri2/egl_dri2.h
+index aa5692ab1ae..974754b7c42 100644
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -52,6 +52,7 @@ struct wl_event_queue;
+ struct wl_callback;
+ struct wl_display;
+ struct wl_drm;
++struct wl_iegd;
+ struct wl_registry;
+ struct wl_shm;
+ struct wl_surface;
+@@ -277,6 +278,21 @@ struct dri2_egl_display {
+    uint32_t wl_drm_version, wl_drm_name;
+    bool authenticated;
+    uint32_t capabilities;
++#endif
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++   struct wl_iegd *wl_server_iegd;  /**< server-side wl_iegd global */
++   struct wl_iegd *wl_iegd;         /**< client-side wl_iegd binding */
++   /* iegd_fd: /dev/iegd fd for client back-BO allocation;
++    * -1 when not on an IEGD Wayland session. */
++   int fd_iegd;
++   /* Set once wl_iegd.bind_seqno_page has been sent to the compositor so it
++    * can poll GPU completion for our render queue's seqno page. */
++   bool wl_iegd_seqno_bound;
++   /** Device-global handle of the seqno page last sent via bind_seqno_page;
++    * 0 until first bind.  Re-bound whenever the client's render queue (and
++    * thus its seqno page) changes, so the compositor never waits on a stale
++    * page. */
++   uint32_t wl_iegd_bound_sgh;
+ #endif
+    struct wl_shm *wl_shm;
+    struct wl_event_queue *wl_queue;
+@@ -354,6 +370,20 @@ struct dri2_egl_surface {
+       /* for swrast */
+       void *data;
+       int data_size;
++      /* wl_iegd: device-global handle for zero-copy sharing; 0 when unused */
++      uint32_t iegd_global_handle;
++      /* wl_iegd: per-context BO handle for FREE_BO on destroy */
++      uint32_t iegd_per_ctx_handle;
++      /* wl_iegd: tile-aligned BO dimensions for wl_iegd.create_buffer */
++      int32_t  iegd_stride;
++      int32_t  iegd_alloc_height;
++      /* wl_iegd: seqno from last EXEC_BATCHBUFFER that wrote to this BO */
++      uint32_t iegd_seqno;
++      /* wl_iegd: exec_queue_id paired with iegd_seqno for WAIT_SEQNO */
++      uint32_t iegd_exec_queue_id;
++      /* wl_iegd: device-global handle of the seqno page for the queue that
++       * rendered this BO (paired with iegd_seqno; may differ per buffer) */
++      uint32_t iegd_seqno_global;
+ #endif
+ #ifdef HAVE_DRM_PLATFORM
+       struct gbm_bo *bo;
+@@ -591,15 +621,31 @@ const struct dri_config *
+ dri2_get_dri_config(struct dri2_egl_config *conf, EGLint surface_type,
+                     EGLenum colorspace);
+ #include "dri_util.h"
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++/* Declared here (before dri2_set_WL_bind_wayland_display uses it) to avoid
++ * pulling sys/ioctl.h into the header. */
++bool dri2_is_iegd_render_gpu(struct dri2_egl_display *dri2_dpy);
++#endif
++
+ static inline void
+ dri2_set_WL_bind_wayland_display(_EGLDisplay *disp)
+ {
+ #ifdef HAVE_BIND_WL_DISPLAY
+    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+ 
+-   disp->Extensions.WL_bind_wayland_display =
++   /* Standard path: requires dmabuf import/export. */
++   bool has_wl_bind =
+       dri2_dpy->fd_render_gpu >= 0 &&
+       dri2_dpy->has_dmabuf_import && dri2_dpy->has_dmabuf_export;
++
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++   /* IEGD path: no dmabuf; wl_iegd provides zero-copy via global handles.
++    * Check done by the IEGD-specific helper to avoid ioctl in header. */
++   if (!has_wl_bind)
++      has_wl_bind = dri2_is_iegd_render_gpu(dri2_dpy);
++#endif
++
++   disp->Extensions.WL_bind_wayland_display = has_wl_bind;
+ #endif
+ }
+ 
+diff --git a/src/egl/drivers/dri2/platform_drm.c b/src/egl/drivers/dri2/platform_drm.c
+index d9b194ad4e8..61069d30d74 100644
+--- a/src/egl/drivers/dri2/platform_drm.c
++++ b/src/egl/drivers/dri2/platform_drm.c
+@@ -31,10 +31,12 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/ioctl.h>
+ #include <unistd.h>
+ #include <xf86drm.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
++#include "iegd_ioctl.h"
+ 
+ #include "util/os_file.h"
+ 
+@@ -593,6 +595,15 @@ get_fd_render_gpu_drm(struct gbm_dri_device *gbm_dri, int fd_display_gpu)
+    /* This doesn't make sense for the software case. */
+    assert(!gbm_dri->software);
+ 
++   /* IEGD (/dev/iegd) is a character device that supports rendering but is
++    * not a DRM node.  loader_is_device_render_capable() would return false
++    * for it; check for IEGD explicitly and return the same fd directly. */
++   {
++      struct iegd_info _i = {0};
++      if (ioctl(fd_display_gpu, IEGD_IOCTL_GET_INFO, &_i) == 0)
++         return fd_display_gpu;
++   }
++
+    /* Render-capable device, so just return the same fd. */
+    if (loader_is_device_render_capable(fd_display_gpu))
+       return fd_display_gpu;
+diff --git a/src/egl/drivers/dri2/platform_surfaceless.c b/src/egl/drivers/dri2/platform_surfaceless.c
+index 8fbb9a60ed4..965c1a28e69 100644
+--- a/src/egl/drivers/dri2/platform_surfaceless.c
++++ b/src/egl/drivers/dri2/platform_surfaceless.c
+@@ -29,8 +29,10 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <sys/ioctl.h>
+ #include "pipe/p_screen.h"
+ #include "util/libdrm.h"
++#include "iegd_ioctl.h"
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ 
+@@ -228,6 +230,44 @@ surfaceless_probe_device(_EGLDisplay *disp, bool swrast, bool zink)
+    _EGLDevice *dev_list = _eglGlobal.DeviceList;
+    drmDevicePtr device;
+ 
++   /* IEGD probe: /dev/iegd is a character device not enumerated by the DRM
++    * device list.  Try it before the DRM loop when running surfaceless and
++    * no specific EGL device was requested. */
++   if (!swrast && !zink && !_eglHasAttrib(disp, EGL_DEVICE_EXT) && !getenv("IEGD_NO_WL_IEGD")) {
++      int iegd_fd = open("/dev/iegd", O_RDWR | O_CLOEXEC);
++      if (iegd_fd >= 0) {
++         struct iegd_info _i = {0};
++         if (ioctl(iegd_fd, IEGD_IOCTL_GET_INFO, &_i) == 0) {
++            /* IEGD is present; try to initialize iris with this fd. */
++            dri2_dpy->fd_render_gpu  = iegd_fd;
++            dri2_dpy->fd_display_gpu = iegd_fd;
++            dri2_dpy->is_render_node = true;
++            dri2_dpy->driver_name = strdup("iris");
++            dri2_dpy->loader_extensions = image_loader_extensions;
++
++            if (dri2_create_screen(disp)) {
++               if (dri2_dpy->dri_screen_render_gpu &&
++                   dri2_dpy->dri_screen_render_gpu->base.screen->caps.graphics) {
++                  /* Success — IEGD iris is up. */
++                  return true;
++               }
++               /* Screen created but no graphics support (shouldn't happen). */
++               if (dri2_dpy->dri_screen_render_gpu)
++                  driDestroyScreen(dri2_dpy->dri_screen_render_gpu);
++               dri2_dpy->dri_screen_render_gpu  = NULL;
++               dri2_dpy->dri_screen_display_gpu = NULL;
++               dri2_dpy->own_dri_screen = false;
++            }
++            free(dri2_dpy->driver_name);
++            dri2_dpy->driver_name = NULL;
++         }
++         close(iegd_fd);
++         dri2_dpy->fd_render_gpu  = -1;
++         dri2_dpy->fd_display_gpu = -1;
++         /* Fall through to try standard DRM devices. */
++      }
++   }
++
+    while (dev_list) {
+       if (!_eglDeviceSupports(dev_list, _EGL_DEVICE_DRM))
+          goto next;
+diff --git a/src/egl/drivers/dri2/platform_wayland.c b/src/egl/drivers/dri2/platform_wayland.c
+index 5316b7002a2..8901339b148 100644
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -34,9 +34,11 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/ioctl.h>
+ #include <unistd.h>
+ #include "util/libdrm.h"
+ #include "drm-uapi/drm_fourcc.h"
++#include "iegd_ioctl.h"
+ #include <sys/mman.h>
+ #include <vulkan/vulkan_core.h>
+ #include <vulkan/vulkan_wayland.h>
+@@ -57,9 +59,12 @@
+ #include <loader_wayland_helper.h>
+ 
+ #include "linux-dmabuf-unstable-v1-client-protocol.h"
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+ #include "wayland-drm-client-protocol.h"
+ #endif
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++#include "wayland-iegd-client-protocol.h"
++#endif
+ #include <wayland-client.h>
+ #include <wayland-egl-backend.h>
+ 
+@@ -737,8 +742,11 @@ dri2_wl_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
+    assert(dri2_wl_visuals[visual_idx].pipe_format != PIPE_FORMAT_NONE);
+ 
+    if (dri2_dpy->wl_dmabuf
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+    || dri2_dpy->wl_drm
++#endif
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++   || dri2_dpy->wl_iegd
+ #endif
+    ) {
+       dri2_surf->format = dri2_wl_visuals[visual_idx].wl_drm_format;
+@@ -768,7 +776,7 @@ dri2_wl_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
+       goto cleanup_surf;
+    }
+ 
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+    if (dri2_dpy->wl_drm) {
+       dri2_surf->wl_drm_wrapper = wl_proxy_create_wrapper(dri2_dpy->wl_drm);
+       if (!dri2_surf->wl_drm_wrapper) {
+@@ -858,7 +866,7 @@ cleanup_surf_wrapper:
+ cleanup_dpy_wrapper:
+    wl_proxy_wrapper_destroy(dri2_surf->wl_dpy_wrapper);
+ cleanup_drm:
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+    if (dri2_surf->wl_drm_wrapper)
+       wl_proxy_wrapper_destroy(dri2_surf->wl_drm_wrapper);
+ cleanup_queue:
+@@ -978,7 +986,7 @@ dri2_wl_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+ 
+    loader_wayland_surface_destroy(&dri2_surf->wayland_surface);
+    wl_proxy_wrapper_destroy(dri2_surf->wl_dpy_wrapper);
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+    if (dri2_surf->wl_drm_wrapper)
+       wl_proxy_wrapper_destroy(dri2_surf->wl_drm_wrapper);
+ #endif
+@@ -1005,6 +1013,37 @@ dri2_wl_swap_interval(_EGLDisplay *disp, _EGLSurface *surf, EGLint interval)
+    return EGL_TRUE;
+ }
+ 
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++/* Release an IEGD color buffer's kernel BO and clear its handle so a later
++ * get_back_bo re-allocates a fresh BO.  Leaving iegd_global_handle set after
++ * the dri_image is destroyed makes get_back_bo skip re-allocation and the
++ * compositor scan out a detached handle (stale-content freeze).  The BO object
++ * survives via the compositor's own import ref until it drops its EGLImage. */
++static void
++iegd_free_color_buffer(struct dri2_egl_surface *dri2_surf, int i)
++{
++   struct dri2_egl_display *dri2_dpy =
++      dri2_egl_display(dri2_surf->base.Resource.Display);
++
++   if (!dri2_surf->color_buffers[i].iegd_global_handle)
++      return;
++
++   if (dri2_dpy->fd_iegd >= 0 &&
++       dri2_surf->color_buffers[i].iegd_per_ctx_handle) {
++      struct iegd_close_gpuvm freearg = {
++         .handle = dri2_surf->color_buffers[i].iegd_per_ctx_handle,
++         .reserved = 0,
++      };
++      ioctl(dri2_dpy->fd_iegd, IEGD_IOCTL_CLOSE_GPUVM, &freearg);
++   }
++
++   dri2_surf->color_buffers[i].iegd_global_handle  = 0;
++   dri2_surf->color_buffers[i].iegd_per_ctx_handle = 0;
++   dri2_surf->color_buffers[i].iegd_stride         = 0;
++   dri2_surf->color_buffers[i].iegd_alloc_height   = 0;
++}
++#endif
++
+ static void
+ dri2_wl_release_buffers(struct dri2_egl_surface *dri2_surf)
+ {
+@@ -1028,6 +1067,9 @@ dri2_wl_release_buffers(struct dri2_egl_surface *dri2_surf)
+       dri2_surf->color_buffers[i].linear_copy = NULL;
+       dri2_surf->color_buffers[i].data = NULL;
+       dri2_surf->color_buffers[i].age = 0;
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++      iegd_free_color_buffer(dri2_surf, i);
++#endif
+    }
+ }
+ 
+@@ -1453,6 +1495,72 @@ get_back_bo(struct dri2_egl_surface *dri2_surf,
+    }
+ 
+    if (dri2_surf->back->dri_image == NULL) {
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++      if (dri2_dpy->wl_iegd && dri2_dpy->fd_iegd >= 0 &&
++          !dri2_surf->back->iegd_global_handle) {
++         /* Allocate a Tile-64-Xe2 BO at surface size, not display size.
++          * The BO must be aligned to Tile-64-Xe2 tile dimensions:
++          *   tile width  = 512 bytes (128 pixels at 32bpp)
++          *   tile height = 128 rows
++          * No SCANOUT flag: this is a compositor texture target, not scanout. */
++         uint32_t surf_w  = (uint32_t)dri2_surf->base.Width;
++         uint32_t surf_h  = (uint32_t)dri2_surf->base.Height;
++         uint32_t stride  = ((surf_w * 4 + 511u) & ~511u);  /* ALIGN(w*4, 512) */
++         uint32_t alloc_h = ((surf_h + 127u) & ~127u);       /* ALIGN(h, 128)   */
++
++         struct iegd_alloc_gpuvm alloc = {0};
++
++         alloc.size  = stride * alloc_h;
++         /* The TILE64_XE2 modifier supports render compression, so allocate the
++          * shared BO compressed (IEGD_ALLOC_COMPRESSED).  The GPU PAT is applied
++          * at bind time: the compositor's IMPORT_BO derives the flat-CCS COMP_EN
++          * PAT from the buffer's compressed+WC attributes.  Flat-CCS needs a
++          * BIOS-carved region, so the driver refuses IEGD_ALLOC_COMPRESSED when
++          * it is absent; fall back to an uncompressed BO rather than failing
++          * the allocation. */
++         alloc.flags = IEGD_ALLOC_GLOBAL | IEGD_ALLOC_COMPRESSED;
++         bool alloc_ok = ioctl(dri2_dpy->fd_iegd, IEGD_IOCTL_ALLOC_GPUVM, &alloc) == 0;
++         if (!alloc_ok) {
++            alloc.flags = IEGD_ALLOC_GLOBAL;
++            alloc_ok = ioctl(dri2_dpy->fd_iegd, IEGD_IOCTL_ALLOC_GPUVM, &alloc) == 0;
++         }
++
++         if (alloc_ok) {
++               uint64_t sz = (uint64_t)stride * alloc_h;
++               /* Only claim the TILE64_XE2 modifier when the compressed
++                * allocation actually succeeded; otherwise the BO is plain
++                * uncompressed memory and iris must not apply the flat-CCS
++                * COMP_EN PAT to it. */
++               uint64_t modifier = (alloc.flags & IEGD_ALLOC_COMPRESSED) ?
++                  IEGD_FORMAT_MOD_TILE64_XE2 : 0;
++               /* Logical image height is the real surface height; alloc_h/stride
++                * only size the (tile-padded) BO.  Passing alloc_h here makes the
++                * compositor sample the padding rows as a bar at the window edge. */
++               struct dri_image *img = dri_create_image_from_iegd_global(
++                  dri2_dpy->dri_screen_render_gpu,
++                  alloc.global_handle,
++                  sz,
++                  (int)surf_w, (int)surf_h,
++                  (int)stride,
++                  modifier,
++                  0, 0,
++                  NULL);
++               if (img) {
++                  dri2_surf->back->dri_image           = img;
++                  dri2_surf->back->iegd_global_handle  = alloc.global_handle;
++                  dri2_surf->back->iegd_per_ctx_handle = alloc.handle;
++                  dri2_surf->back->iegd_stride         = (int32_t)stride;
++                  dri2_surf->back->iegd_alloc_height   = (int32_t)alloc_h;
++               } else {
++                  /* Import failed: free the kernel BO */
++                  struct iegd_close_gpuvm freearg = { .handle = alloc.handle, .reserved = 0 };
++                  ioctl(dri2_dpy->fd_iegd, IEGD_IOCTL_CLOSE_GPUVM, &freearg);
++               }
++         }
++      }
++      if (dri2_surf->back->dri_image == NULL) {
++         /* Fall through to normal dmabuf/format path if IEGD alloc failed. */
++#endif /* HAVE_BIND_WL_IEGD_DISPLAY */
+       int modifiers_count = 0;
+       uint64_t *modifiers =
+          get_surface_specific_modifiers(dri2_surf, &modifiers_count);
+@@ -1468,6 +1576,10 @@ get_back_bo(struct dri2_egl_surface *dri2_surf,
+       dri2_surf->back->age = 0;
+    }
+ 
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++   } /* close the "fall through" if block */
++#endif
++
+    if (dri2_surf->back->dri_image == NULL)
+       return -1;
+ 
+@@ -1549,6 +1661,9 @@ update_buffers(struct dri2_egl_surface *dri2_surf,
+          dri2_surf->color_buffers[i].dri_image = NULL;
+          dri2_surf->color_buffers[i].linear_copy = NULL;
+          dri2_surf->color_buffers[i].age = 0;
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++         iegd_free_color_buffer(dri2_surf, i);
++#endif
+       }
+    }
+ 
+@@ -1652,6 +1767,82 @@ create_wl_buffer(struct dri2_egl_display *dri2_dpy,
+ 
+    MESA_TRACE_FUNC();
+ 
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++   /* wl_iegd zero-copy path: checked FIRST because IEGD images do not carry a
++    * valid DRM FOURCC (created with format=0) so the generic query path below
++    * returns NULL before reaching any dmabuf/wl_drm code.  We identify IEGD
++    * images by matching their dri_image* against color_buffers[].dri_image. */
++   if (dri2_dpy->wl_iegd && dri2_surf) {
++      uint32_t global_handle = 0;
++      for (int _j = 0; _j < (int)ARRAY_SIZE(dri2_surf->color_buffers); _j++) {
++         if (dri2_surf->color_buffers[_j].dri_image == image &&
++             dri2_surf->color_buffers[_j].iegd_global_handle) {
++            global_handle = dri2_surf->color_buffers[_j].iegd_global_handle;
++            break;
++         }
++      }
++      if (global_handle) {
++         /* Query only width and height; IEGD always uses XRGB8888 + 8192 stride. */
++         int iegd_alloc_h = 0, iegd_stride = 0;
++         /* Retrieve tile-aligned dimensions stored at BO allocation time. */
++         for (int _k = 0; _k < (int)ARRAY_SIZE(dri2_surf->color_buffers); _k++) {
++            if (dri2_surf->color_buffers[_k].iegd_global_handle == global_handle) {
++               iegd_alloc_h = dri2_surf->color_buffers[_k].iegd_alloc_height;
++               iegd_stride  = dri2_surf->color_buffers[_k].iegd_stride;
++               break;
++            }
++         }
++
++         struct wl_iegd *wl_iegd = dri2_dpy->wl_iegd;
++         wl_proxy_set_queue((struct wl_proxy *)wl_iegd, dri2_surf->wl_queue);
++
++         /* Retrieve the seqno stamped on this BO at batch-submit time (via the
++          * Gallium flush hook in iris_iegd_batch.c) and create the persistent
++          * wl_buffer carrying it.  The compositor waits for the seqno to retire
++          * before it samples the BO; the client never blocks. */
++         uint32_t seqno_value = 0;
++         uint32_t seqno_global = 0;
++         for (int _s = 0; _s < (int)ARRAY_SIZE(dri2_surf->color_buffers); _s++) {
++            if (dri2_surf->color_buffers[_s].iegd_global_handle == global_handle) {
++               seqno_value  = dri2_surf->color_buffers[_s].iegd_seqno;
++               seqno_global = dri2_surf->color_buffers[_s].iegd_seqno_global;
++               break;
++            }
++         }
++
++         /* The compositor must import the BO with the layout it was rendered
++          * with, so send the image's real modifier instead of assuming one. */
++         query = dri2_query_image(image, __DRI_IMAGE_ATTRIB_MODIFIER_UPPER,
++                                  &mod_hi);
++         query &= dri2_query_image(
++            image, __DRI_IMAGE_ATTRIB_MODIFIER_LOWER, &mod_lo);
++         if (query) {
++            modifier = combine_u32_into_u64(mod_hi, mod_lo);
++         }
++
++         ret = wl_iegd_create_buffer(wl_iegd,
++                                      global_handle,
++                                      dri2_surf->base.Width,
++                                      dri2_surf->base.Height,
++                                      iegd_alloc_h,
++                                      iegd_stride,
++                                      DRM_FORMAT_XRGB8888,
++                                      (uint32_t)(modifier >> 32),
++                                      (uint32_t)(modifier & 0xffffffff),
++                                      seqno_global,
++                                      seqno_value);
++         wl_proxy_set_queue((struct wl_proxy *)wl_iegd, dri2_dpy->wl_queue);
++
++         return ret;
++      }
++   }
++#endif /* HAVE_BIND_WL_IEGD_DISPLAY */
++
++   /* Defensive: a NULL image here (e.g. a back buffer whose dri_image was
++    * never allocated) must fail the wl_buffer creation, not segfault. */
++   if (!image)
++      return NULL;
++
+    query = dri2_query_image(image, __DRI_IMAGE_ATTRIB_WIDTH, &width);
+    query &=
+       dri2_query_image(image, __DRI_IMAGE_ATTRIB_HEIGHT, &height);
+@@ -1748,10 +1939,8 @@ create_wl_buffer(struct dri2_egl_display *dri2_dpy,
+                                                     fourcc, 0);
+       zwp_linux_buffer_params_v1_destroy(params);
+    }
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+    else if (dri2_dpy->wl_drm) {
+-      struct wl_drm *wl_drm =
+-         dri2_surf ? dri2_surf->wl_drm_wrapper : dri2_dpy->wl_drm;
+       int fd = -1, stride;
+ 
+       /* wl_drm doesn't support explicit modifiers, so ideally we should bail
+@@ -1874,6 +2063,54 @@ dri2_wl_swap_buffers_with_damage(_EGLDisplay *disp, _EGLSurface *draw,
+    dri2_surf->current = dri2_surf->back;
+    dri2_surf->back = NULL;
+ 
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++   /* Stamp the GPU seqno on the colour buffer entry AFTER the batch flush so
++    * create_wl_buffer can use it for seqno-based synchronisation.  The flush
++    * above (dri2_flush_drawable_for_swapbuffers) calls iris_batch_flush which
++    * stamps iegd_seqno/iegd_exec_queue_id on the backing iris_bo.  Query them
++    * here via the DRI image resource_get_param path. */
++   if (dri2_dpy->wl_iegd && dri2_surf->current->dri_image) {
++#  define __DRI_IMAGE_ATTRIB_IEGD_SEQNO         0x2100
++#  define __DRI_IMAGE_ATTRIB_IEGD_EXEC_QUEUE_ID 0x2101
++#  define __DRI_IMAGE_ATTRIB_IEGD_SEQNO_GLOBAL  0x2102
++      int iseqno = 0, ieqid = 0;
++      dri2_query_image(dri2_surf->current->dri_image,
++                       __DRI_IMAGE_ATTRIB_IEGD_SEQNO, &iseqno);
++      dri2_query_image(dri2_surf->current->dri_image,
++                       __DRI_IMAGE_ATTRIB_IEGD_EXEC_QUEUE_ID, &ieqid);
++      dri2_surf->current->iegd_seqno          = (uint32_t)iseqno;
++      dri2_surf->current->iegd_exec_queue_id  = (uint32_t)ieqid;
++
++      /* Record the seqno page handle of the queue that rendered THIS buffer
++       * so create_buffer_with_seqno can tell the compositor exactly which
++       * page to wait on (per-buffer, not a single bound handle). */
++      {
++         int bsgh = 0;
++         dri2_query_image(dri2_surf->current->dri_image,
++                          __DRI_IMAGE_ATTRIB_IEGD_SEQNO_GLOBAL, &bsgh);
++         dri2_surf->current->iegd_seqno_global = (uint32_t)bsgh;
++      }
++
++      /* Send bind_seqno_page whenever our render queue's seqno page changes
++       * (the handle differs from the last one bound).  Binding only once is a
++       * bug: if iris recreates the exec queue, the compositor would keep
++       * polling the old, now-frozen page and time out on every frame. */
++      {
++         int sgh = 0;
++         dri2_query_image(dri2_surf->current->dri_image,
++                          __DRI_IMAGE_ATTRIB_IEGD_SEQNO_GLOBAL, &sgh);
++         if (sgh && (uint32_t)sgh != dri2_dpy->wl_iegd_bound_sgh) {
++            struct wl_iegd *wl_iegd = dri2_dpy->wl_iegd;
++            wl_proxy_set_queue((struct wl_proxy *)wl_iegd, dri2_surf->wl_queue);
++            wl_iegd_bind_seqno_page(wl_iegd, (uint32_t)sgh);
++            wl_proxy_set_queue((struct wl_proxy *)wl_iegd, dri2_dpy->wl_queue);
++            dri2_dpy->wl_iegd_seqno_bound = true;
++            dri2_dpy->wl_iegd_bound_sgh   = (uint32_t)sgh;
++         }
++      }
++   }
++#endif
++
+    if (!dri2_surf->current->wayland_buffer.buffer) {
+       struct dri_image *image;
+       struct wl_buffer *buffer;
+@@ -1888,7 +2125,14 @@ dri2_wl_swap_buffers_with_damage(_EGLDisplay *disp, _EGLSurface *draw,
+          return _eglError(EGL_BAD_ALLOC, "dri2_swap_buffers");
+       loader_wayland_wrap_buffer(&dri2_surf->current->wayland_buffer, buffer);
+ 
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++      /* IEGD buffers are persistent: reuse the wl_buffer across frames and
++       * deliver this frame's producer seqno via set_buffer_seqno below, so the
++       * buffer never needs recreating (mirrors the dmabuf model). */
++      dri2_surf->current->wl_release = false;
++#else
+       dri2_surf->current->wl_release = false;
++#endif
+ 
+       wl_buffer_add_listener(dri2_surf->current->wayland_buffer.buffer,
+                              &wl_buffer_listener,
+@@ -1897,6 +2141,19 @@ dri2_wl_swap_buffers_with_damage(_EGLDisplay *disp, _EGLSurface *draw,
+       loader_wayland_buffer_set_flow(&dri2_surf->current->wayland_buffer, &flow);
+    }
+ 
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++   /* Deliver THIS frame's producer seqno on the persistent wl_buffer so the
++    * compositor waits for the correct render completion even though it imports
++    * the BO only once.  Sent before attach/commit so the server refreshes the
++    * fence in order, ahead of the compositor's composite. */
++   if (dri2_dpy->wl_iegd && dri2_surf->current->wayland_buffer.buffer) {
++      wl_iegd_set_buffer_seqno(dri2_dpy->wl_iegd,
++                               dri2_surf->current->wayland_buffer.buffer,
++                               dri2_surf->current->iegd_seqno_global,
++                               dri2_surf->current->iegd_seqno);
++   }
++#endif
++
+    wl_surface_attach(dri2_surf->wayland_surface.wrapper,
+                      dri2_surf->current->wayland_buffer.buffer,
+                      dri2_surf->dx,
+@@ -1973,7 +2230,7 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw)
+    return dri2_wl_swap_buffers_with_damage(disp, draw, NULL, 0);
+ }
+ 
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+ static struct wl_buffer *
+ dri2_wl_create_wayland_buffer_from_image(_EGLDisplay *disp, _EGLImage *img)
+ {
+@@ -2139,7 +2396,38 @@ static const struct zwp_linux_dmabuf_v1_listener dmabuf_listener = {
+    .modifier = dmabuf_handle_modifier,
+ };
+ 
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++static void
++iegd_handle_device(void *data, struct wl_iegd *iegd, const char *name)
++{
++   /* /dev/iegd path; we already open it directly. */
++   (void)data; (void)iegd; (void)name;
++}
++
++static void
++iegd_handle_format(void *data, struct wl_iegd *iegd, uint32_t format)
++{
++   struct dri2_egl_display *dri2_dpy = data;
++   int visual_idx = dri2_wl_visual_idx_from_fourcc(format);
++
++   if (visual_idx == -1)
++      return;
++
++   BITSET_SET(dri2_dpy->formats.formats_bitmap, visual_idx);
++   /* IEGD always uses Tile-64-Xe2 modifier; add it so surface creation
++    * can find a usable modifier in the formats table. */
++   uint64_t *mod = u_vector_add(&dri2_dpy->formats.modifiers[visual_idx]);
++   if (mod)
++      *mod = (uint64_t)0x02 << 56 | 0x80; /* IEGD_FORMAT_MOD_TILE64_XE2 */
++}
++
++static const struct wl_iegd_listener iegd_listener = {
++   .device = iegd_handle_device,
++   .format = iegd_handle_format,
++};
++#endif /* HAVE_BIND_WL_IEGD_DISPLAY */
++
++#ifdef HAVE_WL_DRM_DISPLAY
+ static void
+ wl_drm_bind(struct dri2_egl_display *dri2_dpy)
+ {
+@@ -2294,11 +2582,24 @@ registry_handle_global_drm(void *data, struct wl_registry *registry,
+ {
+    struct dri2_egl_display *dri2_dpy = data;
+ 
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+    if (strcmp(interface, wl_drm_interface.name) == 0) {
+       dri2_dpy->wl_drm_version = MIN2(version, 2);
+       dri2_dpy->wl_drm_name = name;
+    } else
++#endif
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++   if (strcmp(interface, wl_iegd_interface.name) == 0) {
++      /* Compositor is an IEGD Weston instance: bind wl_iegd for zero-copy.
++       * The protocol is a single version: the client registers its seqno page
++       * (bind_seqno_page), creates a persistent wl_buffer per BO (create_buffer),
++       * and refreshes the producer seqno each frame (set_buffer_seqno). */
++      dri2_dpy->wl_iegd = wl_registry_bind(registry, name,
++                                            &wl_iegd_interface,
++                                            MIN2(version, 1));
++      /* Add listener so format events populate formats_bitmap. */
++      wl_iegd_add_listener(dri2_dpy->wl_iegd, &iegd_listener, dri2_dpy);
++   } else
+ #endif
+    if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 &&
+               version >= 3) {
+@@ -2342,7 +2643,7 @@ dri2_wl_setup_swap_interval(_EGLDisplay *disp)
+ }
+ 
+ static const struct dri2_egl_display_vtbl dri2_wl_display_vtbl = {
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+    .authenticate = dri2_wl_authenticate,
+    .create_wayland_buffer_from_image = dri2_wl_create_wayland_buffer_from_image,
+ #endif
+@@ -2635,7 +2936,7 @@ dri2_initialize_wayland_drm_extensions(struct dri2_egl_display *dri2_dpy)
+       dmabuf_feedback_format_table_fini(&dri2_dpy->format_table);
+    }
+ 
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+    /* We couldn't retrieve a render node from the dma-buf feedback (or the
+     * feedback was not advertised at all), so we must fallback to wl_drm. */
+    if (dri2_dpy->fd_render_gpu == -1) {
+@@ -2697,6 +2998,25 @@ dri2_initialize_wayland_drm(_EGLDisplay *disp)
+    if (!dri2_initialize_wayland_drm_extensions(dri2_dpy))
+       goto cleanup;
+ 
++   /* IEGD (/dev/iegd): the compositor does not advertise wl_drm or
++    * zwp_linux_dmabuf_v1, so fd_render_gpu stays -1 after the Wayland
++    * registry round-trip.  Rather than proceeding into loader_get_driver_for_fd(-1)
++    * which emits spurious "failed to get driver name" warnings, detect IEGD
++    * now and return EGL_FALSE silently.  eglInitialize's retry ladder then
++    * reaches dri2_initialize_wayland_swrast (ForceSoftware=true) which
++    * succeeds via the IEGD surfaceless probe — same GPU-accelerated result,
++    * no warnings. */
++   if (dri2_dpy->fd_render_gpu == -1 && !getenv("IEGD_NO_WL_IEGD")) {
++      int iegd_fd = open("/dev/iegd", O_RDWR | O_CLOEXEC);
++      if (iegd_fd >= 0) {
++         struct iegd_info _i = {0};
++         bool is_iegd = ioctl(iegd_fd, IEGD_IOCTL_GET_INFO, &_i) == 0;
++         close(iegd_fd);
++         if (is_iegd)
++            goto cleanup; /* silent: let ForceSoftware retry handle IEGD */
++      }
++   }
++
+    loader_get_user_preferred_fd(&dri2_dpy->fd_render_gpu,
+                                 &dri2_dpy->fd_display_gpu);
+ 
+@@ -2744,7 +3064,7 @@ dri2_initialize_wayland_drm(_EGLDisplay *disp)
+ 
+    dri2_wl_setup_swap_interval(disp);
+ 
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+    if (dri2_dpy->wl_drm) {
+       /* To use Prime, we must have _DRI_IMAGE v7 at least.
+        * createImageFromDmaBufs support indicates that Prime export/import is
+@@ -3258,7 +3578,7 @@ dri2_initialize_wayland_swrast(_EGLDisplay *disp)
+ 
+    dri2_wl_add_configs_for_visuals(disp);
+ 
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+    if (disp->Options.Zink && dri2_dpy->fd_render_gpu >= 0 &&
+        (dri2_dpy->wl_dmabuf || dri2_dpy->wl_drm))
+       dri2_set_WL_bind_wayland_display(disp);
+@@ -3279,13 +3599,191 @@ cleanup:
+    return EGL_FALSE;
+ }
+ 
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++/*
++ * dri2_initialize_wayland_iegd — wl_iegd zero-copy init path.
++ *
++ * Sets up an iris/IEGD EGL display that shares buffers with the compositor
++ * via the wl_iegd protocol (IEGD global handles, no dmabuf, no CPU copy).
++ *
++ * Flow:
++ *   1. Connect to the Wayland compositor and scan globals via registry_listener_drm
++ *      (which now also binds wl_iegd when advertised).
++ *   2. If the compositor did NOT advertise wl_iegd, fail early — the caller
++ *      will fall back to dri2_initialize_wayland_drm / swrast.
++ *   3. Open /dev/iegd, init iris screen (same as surfaceless does), register
++ *      the image-loader extension.
++ *   4. Use dri2_wl_display_vtbl so all the existing Wayland surface management
++ *      (back-buffer rotation, throttle callback, etc.) is reused unchanged.
++ *      create_wl_buffer detects wl_iegd and calls create_wl_buffer_iegd().
++ */
++static EGLBoolean
++dri2_initialize_wayland_iegd(_EGLDisplay *disp)
++{
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
++
++   if (dri2_wl_formats_init(&dri2_dpy->formats) < 0)
++      goto cleanup;
++
++   if (disp->PlatformDisplay == NULL) {
++      dri2_dpy->wl_dpy = wl_display_connect(NULL);
++      if (!dri2_dpy->wl_dpy)
++         goto cleanup;
++      dri2_dpy->own_device = true;
++   } else {
++      dri2_dpy->wl_dpy = disp->PlatformDisplay;
++   }
++
++   dri2_dpy->wl_queue =
++      wl_display_create_queue_with_name(dri2_dpy->wl_dpy,
++                                        "mesa egl iegd display queue");
++   dri2_dpy->wl_dpy_wrapper = wl_proxy_create_wrapper(dri2_dpy->wl_dpy);
++   if (!dri2_dpy->wl_dpy_wrapper)
++      goto cleanup;
++   wl_proxy_set_queue((struct wl_proxy *)dri2_dpy->wl_dpy_wrapper,
++                      dri2_dpy->wl_queue);
++   if (dri2_dpy->own_device)
++      wl_display_dispatch_pending(dri2_dpy->wl_dpy);
++
++   dri2_dpy->wl_registry =
++      wl_display_get_registry(dri2_dpy->wl_dpy_wrapper);
++   wl_registry_add_listener(dri2_dpy->wl_registry, &registry_listener_drm,
++                             dri2_dpy);
++   if (roundtrip(dri2_dpy) < 0)
++      goto cleanup;
++
++   /* If the compositor did not advertise wl_iegd, bail; the caller will
++    * use dri2_initialize_wayland_drm / swrast as a fallback. */
++   if (!dri2_dpy->wl_iegd)
++      goto cleanup;
++
++   if (roundtrip(dri2_dpy) < 0 ||
++       !BITSET_TEST_RANGE(dri2_dpy->formats.formats_bitmap, 0,
++                          dri2_dpy->formats.num_formats))
++      goto cleanup;
++
++   /* Open /dev/iegd for client-side back-BO allocation. */
++   dri2_dpy->fd_iegd = open("/dev/iegd", O_RDWR | O_CLOEXEC);
++   if (dri2_dpy->fd_iegd < 0)
++      goto cleanup;
++
++   dri2_dpy->fd_render_gpu  = dri2_dpy->fd_iegd;
++   dri2_dpy->fd_display_gpu = dri2_dpy->fd_iegd;
++   dri2_dpy->is_render_node = true;
++   dri2_dpy->driver_name    = strdup("iris");
++   if (!dri2_dpy->driver_name)
++      goto cleanup;
++
++   dri2_detect_swrast_kopper(disp);
++   dri2_dpy->loader_extensions =
++      dri2_dpy->kopper ? kopper_loader_extensions : dri2_loader_extensions;
++
++   if (!dri2_create_screen(disp))
++      goto cleanup;
++
++   /* Use the software EGL device as a placeholder (IEGD has no DRM device). */
++   if (!dri2_setup_device(disp, true)) {
++      _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice (iegd)");
++      goto cleanup;
++   }
++
++   dri2_setup_screen(disp);
++   dri2_wl_setup_swap_interval(disp);
++   dri2_wl_add_configs_for_visuals(disp);
++
++   disp->Extensions.EXT_buffer_age              = EGL_TRUE;
++   disp->Extensions.EXT_swap_buffers_with_damage = EGL_TRUE;
++   disp->Extensions.EXT_present_opaque          = EGL_TRUE;
++
++   /* Reuse the standard DRM Wayland vtbl; create_wl_buffer detects wl_iegd
++    * and takes the IEGD path automatically. */
++   dri2_dpy->vtbl = &dri2_wl_display_vtbl;
++
++   return EGL_TRUE;
++
++cleanup:
++   /* Clean up all Wayland state we allocated so the caller can retry with
++    * dri2_initialize_wayland_drm or dri2_initialize_wayland_swrast.
++    *
++    * IMPORTANT: destroy every proxy that was bound during the registry
++    * roundtrip BEFORE destroying wl_queue.  All proxies inherit the queue
++    * of wl_dpy_wrapper (i.e. wl_queue).  If any proxy outlives wl_queue,
++    * libwayland will abort with "Tried to add event to destroyed queue"
++    * when the next roundtrip dispatches format/modifier events to them. */
++   if (dri2_dpy->wl_iegd) {
++      wl_iegd_destroy(dri2_dpy->wl_iegd);
++      dri2_dpy->wl_iegd = NULL;
++   }
++   if (dri2_dpy->wl_dmabuf) {
++      zwp_linux_dmabuf_v1_destroy(dri2_dpy->wl_dmabuf);
++      dri2_dpy->wl_dmabuf = NULL;
++   }
++   if (dri2_dpy->wp_presentation) {
++      wp_presentation_destroy(dri2_dpy->wp_presentation);
++      dri2_dpy->wp_presentation = NULL;
++   }
++#ifdef WL_FIXES_INTERFACE
++   if (dri2_dpy->wl_fixes && dri2_dpy->wl_registry)
++      wl_fixes_destroy_registry(dri2_dpy->wl_fixes, dri2_dpy->wl_registry);
++   if (dri2_dpy->wl_fixes) {
++      wl_fixes_destroy(dri2_dpy->wl_fixes);
++      dri2_dpy->wl_fixes = NULL;
++   }
++#endif
++   /* wl_drm is bound explicitly in dri2_initialize_wayland_drm, not here.
++    * Reset the name/version so the DRM path re-discovers them cleanly. */
++   dri2_dpy->wl_drm_name    = 0;
++   dri2_dpy->wl_drm_version = 0;
++   if (dri2_dpy->fd_iegd >= 0) {
++      close(dri2_dpy->fd_iegd);
++      dri2_dpy->fd_iegd = -1;
++      dri2_dpy->fd_render_gpu  = -1;
++      dri2_dpy->fd_display_gpu = -1;
++   }
++   free(dri2_dpy->driver_name);
++   dri2_dpy->driver_name = NULL;
++   if (dri2_dpy->wl_registry) {
++      wl_registry_destroy(dri2_dpy->wl_registry);
++      dri2_dpy->wl_registry = NULL;
++   }
++   if (dri2_dpy->wl_dpy_wrapper) {
++      wl_proxy_wrapper_destroy(dri2_dpy->wl_dpy_wrapper);
++      dri2_dpy->wl_dpy_wrapper = NULL;
++   }
++   if (dri2_dpy->wl_queue) {
++      wl_event_queue_destroy(dri2_dpy->wl_queue);
++      dri2_dpy->wl_queue = NULL;
++   }
++   if (dri2_dpy->own_device) {
++      wl_display_disconnect(dri2_dpy->wl_dpy);
++      dri2_dpy->wl_dpy    = NULL;
++      dri2_dpy->own_device = false;
++   }
++   dri2_wl_formats_fini(&dri2_dpy->formats);
++   dri2_wl_formats_init(&dri2_dpy->formats); /* re-init for drm/swrast retry */
++   return EGL_FALSE;
++}
++#endif /* HAVE_BIND_WL_IEGD_DISPLAY */
++
+ EGLBoolean
+ dri2_initialize_wayland(_EGLDisplay *disp)
+ {
+    if (disp->Options.ForceSoftware)
+       return dri2_initialize_wayland_swrast(disp);
+-   else
+-      return dri2_initialize_wayland_drm(disp);
++
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++   /* Try the wl_iegd zero-copy path first.  On success the client renders
++    * into GPU BOs and shares them with the compositor via global handles.
++    * On failure (compositor has no wl_iegd) the state is cleaned up and
++    * dri2_initialize_wayland_drm runs as normal.
++    *
++    * Set IEGD_NO_WL_IEGD=1 to skip this probe entirely (diagnostic / for use
++    * on a standard DRM compositor where the IEGD path is not wanted). */
++   if (!getenv("IEGD_NO_WL_IEGD") && dri2_initialize_wayland_iegd(disp))
++      return EGL_TRUE;
++#endif
++
++   return dri2_initialize_wayland_drm(disp);
+ }
+ 
+ void
+@@ -3294,9 +3792,17 @@ dri2_teardown_wayland(struct dri2_egl_display *dri2_dpy)
+    dri2_wl_formats_fini(&dri2_dpy->formats);
+    if (dri2_dpy->wp_presentation)
+       wp_presentation_destroy(dri2_dpy->wp_presentation);
+-#ifdef HAVE_BIND_WL_DISPLAY
++#ifdef HAVE_WL_DRM_DISPLAY
+    if (dri2_dpy->wl_drm)
+       wl_drm_destroy(dri2_dpy->wl_drm);
++#endif
++#ifdef HAVE_BIND_WL_IEGD_DISPLAY
++   if (dri2_dpy->wl_iegd)
++      wl_iegd_destroy(dri2_dpy->wl_iegd);
++   if (dri2_dpy->fd_iegd >= 0) {
++      close(dri2_dpy->fd_iegd);
++      dri2_dpy->fd_iegd = -1;
++   }
+ #endif
+    if (dri2_dpy->wl_dmabuf)
+       zwp_linux_dmabuf_v1_destroy(dri2_dpy->wl_dmabuf);
+diff --git a/src/egl/egl-glvnd.sym b/src/egl/egl-glvnd.sym
+index dea13b7e8ea..5aaab8775b8 100644
+--- a/src/egl/egl-glvnd.sym
++++ b/src/egl/egl-glvnd.sym
+@@ -1,9 +1,9 @@
+ {
+-	global:
+-		__egl_Main;
+-		MesaGLInteropEGLQueryDeviceInfo;
+-		MesaGLInteropEGLExportObject;
+-		MesaGLInteropEGLFlushObjects;
+-	local:
+-		*;
++        global:
++                __egl_Main;
++                MesaGLInteropEGLQueryDeviceInfo;
++                MesaGLInteropEGLExportObject;
++                MesaGLInteropEGLFlushObjects;
++        local:
++                *;
+ };
+diff --git a/src/egl/meson.build b/src/egl/meson.build
+index 16809846236..b2bb0806386 100644
+--- a/src/egl/meson.build
++++ b/src/egl/meson.build
+@@ -52,7 +52,9 @@ files_egl = files(
+ # Remove the argument parsing from gen_egl_dispatch.py when removing this
+ # option
+ gen_args = []
+-if with_wayland_bind_display
++# Always generate the bind-wl-display stubs when Wayland platform is present
++# since we always define HAVE_BIND_WL_DISPLAY for both wl_drm and wl_iegd.
++if with_wayland_bind_display or with_platform_wayland
+     gen_args += [ '--bind-wl-display' ]
+ endif
+ 
+@@ -98,6 +100,7 @@ if with_dri
+   incs_for_egl += inc_gallium_aux
+   incs_for_egl += inc_mesa
+   incs_for_egl += inc_st_dri
++  incs_for_egl += inc_iegd_uapi
+ 
+   files_egl += files(
+     'drivers/dri2/platform_device.c',
+@@ -124,13 +127,18 @@ if with_dri
+     files_egl += files('drivers/dri2/platform_wayland.c')
+     files_egl += wp_files['linux-dmabuf-unstable-v1']
+     files_egl += wp_files['presentation-time']
++    # wl_iegd zero-copy: always active when Wayland platform is built
++    files_egl += [wayland_iegd_client_protocol_h]
++    link_for_egl += [libwayland_iegd]
++    incs_for_egl += include_directories('wayland/wayland-iegd')
++    # HAVE_BIND_WL_DISPLAY enables the BindWaylandDisplayWL vtbl fields needed
++    # by both wl_drm and wl_iegd; always define it when Wayland is present.
++    c_args_for_egl += ['-DHAVE_BIND_WL_IEGD_DISPLAY', '-DHAVE_BIND_WL_DISPLAY']
+     if with_wayland_bind_display
+       files_egl += [wayland_drm_client_protocol_h]
+       link_for_egl += [libwayland_drm]
+       incs_for_egl += include_directories('wayland/wayland-drm')
+-      c_args_for_egl += [
+-        '-DHAVE_BIND_WL_DISPLAY'
+-      ]
++      c_args_for_egl += ['-DHAVE_WL_DRM_DISPLAY']
+     endif
+   endif
+   if with_platform_android
+diff --git a/src/egl/wayland/wayland-iegd/meson.build b/src/egl/wayland/wayland-iegd/meson.build
+new file mode 100644
+index 00000000000..67e57b5a562
+--- /dev/null
++++ b/src/egl/wayland/wayland-iegd/meson.build
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: MIT
++# Copyright © 2024 Intel Corporation
++
++inc_wayland_iegd = include_directories('.')
++
++_wl_iegd = mod_wl.scan_xml('wayland-iegd.xml', server : true,
++                            include_core_only : false)
++wayland_iegd_protocol_c        = _wl_iegd[0]
++wayland_iegd_client_protocol_h = _wl_iegd[1]
++wayland_iegd_server_protocol_h = _wl_iegd[2]
++
++libwayland_iegd = static_library(
++  'wayland_iegd',
++  ['wayland-iegd.c', wayland_iegd_protocol_c, wayland_iegd_server_protocol_h],
++  gnu_symbol_visibility : 'hidden',
++  dependencies : [dep_wayland_server],
++  include_directories : inc_include,
++  build_by_default : false,
++)
+diff --git a/src/egl/wayland/wayland-iegd/wayland-iegd.c b/src/egl/wayland/wayland-iegd/wayland-iegd.c
+new file mode 100644
+index 00000000000..de742950a4b
+--- /dev/null
++++ b/src/egl/wayland/wayland-iegd/wayland-iegd.c
+@@ -0,0 +1,270 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Copyright © 2024 Intel Corporation
++ *
++ * wayland-iegd.c — server-side implementation of the wl_iegd Wayland protocol.
++ *
++ * Modelled on wayland-drm.c; replaces the fd-based dmabuf import with an
++ * IEGD device-global handle import (dri_create_image_from_iegd_global).
++ */
++
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/mman.h>
++
++#include "EGL/egl.h"
++#include "EGL/eglext.h"
++
++#include "wayland-iegd-server-protocol.h"
++#include "wayland-iegd.h"
++
++#define MIN(a, b) ((a) < (b) ? (a) : (b))
++
++/* -------------------------------------------------------------------------
++ * wl_buffer implementation for IEGD buffers
++ * -------------------------------------------------------------------------*/
++
++static void
++destroy_iegd_buffer(struct wl_resource *resource)
++{
++   struct wl_iegd_buffer *buffer = wl_resource_get_user_data(resource);
++
++   buffer->iegd->callbacks.release_buffer(buffer->iegd->user_data, buffer);
++   free(buffer);
++}
++
++static void
++iegd_buffer_destroy(struct wl_client *client, struct wl_resource *resource)
++{
++   wl_resource_destroy(resource);
++}
++
++/* -------------------------------------------------------------------------
++ * wl_iegd interface request handlers
++ * -------------------------------------------------------------------------*/
++
++/* -------------------------------------------------------------------------
++ * bind_seqno_page — compositor imports seqno BO once for idle polling
++ * -------------------------------------------------------------------------*/
++
++static void
++iegd_bind_seqno_page(struct wl_client   *client,
++                     struct wl_resource *resource,
++                     uint32_t            seqno_global_handle)
++{
++   struct wl_iegd_client *ctx = wl_resource_get_user_data(resource);
++   (void)client;
++
++   /* Store this client's seqno page handle on its own context so concurrent
++    * IEGD clients don't clobber each other.  The compositor lazily imports +
++    * mmaps it in dri2_iegd_reference_buffer() (which has the /dev/iegd fd). */
++   if (ctx->seqno_va) {
++      /* Already registered — unmap the old one first. */
++      munmap((void *)ctx->seqno_va, 4096);
++      ctx->seqno_va = NULL;
++   }
++
++   ctx->seqno_import_handle = seqno_global_handle;
++}
++
++/* -------------------------------------------------------------------------
++ * create_buffer — create a persistent wl_buffer carrying a producer seqno
++ * -------------------------------------------------------------------------*/
++
++static void
++iegd_create_buffer(struct wl_client   *client,
++                               struct wl_resource *resource,
++                               uint32_t            id,
++                               uint32_t            global_handle,
++                               int32_t             width,
++                               int32_t             height,
++                               int32_t             alloc_height,
++                               int32_t             stride,
++                               uint32_t            format,
++                               uint32_t            modifier_hi,
++                               uint32_t            modifier_lo,
++                               uint32_t            seqno_global_handle,
++                               uint32_t            seqno_value)
++{
++   struct wl_iegd_client *ctx  = wl_resource_get_user_data(resource);
++   struct wl_iegd        *iegd = ctx->iegd;
++   struct wl_iegd_buffer *buffer;
++
++   if (!iegd->callbacks.is_format_supported(iegd->user_data, format)) {
++      wl_resource_post_error(resource, WL_IEGD_ERROR_INVALID_FORMAT,
++                             "unsupported format 0x%08x", format);
++      return;
++   }
++
++   buffer = calloc(1, sizeof *buffer);
++   if (!buffer) {
++      wl_resource_post_no_memory(resource);
++      return;
++   }
++
++   buffer->iegd          = iegd;
++   buffer->client        = ctx;
++   buffer->global_handle = global_handle;
++   buffer->width         = width;
++   buffer->height        = height;
++   buffer->alloc_height  = alloc_height;
++   buffer->stride        = stride;
++   buffer->format        = format;
++   buffer->modifier      = ((uint64_t)modifier_hi << 32) | modifier_lo;
++   buffer->seqno_page_handle = seqno_global_handle;
++   buffer->seqno_value   = seqno_value;
++
++   switch (format) {
++   case WL_IEGD_FORMAT_ARGB8888: buffer->egl_components = EGL_TEXTURE_RGBA; break;
++   default:                      buffer->egl_components = EGL_TEXTURE_RGB;  break;
++   }
++
++   /* Defer BO import to eglCreateImageKHR time (repaint) so the seqno check
++    * happens close to actual GPU usage, not on protocol receipt.  The
++    * wl_buffer resource is valid even with driver_buffer = NULL; the lazy
++    * import in dri2_create_image_wayland_wl_buffer() will populate it. */
++
++   buffer->resource = wl_resource_create(client, &wl_buffer_interface, 1, id);
++   if (!buffer->resource) {
++      wl_resource_post_no_memory(resource);
++      iegd->callbacks.release_buffer(iegd->user_data, buffer);
++      free(buffer);
++      return;
++   }
++
++   wl_resource_set_implementation(buffer->resource,
++                                   (void (**)(void)) &iegd->buffer_interface,
++                                   buffer, destroy_iegd_buffer);
++}
++
++/* -------------------------------------------------------------------------
++ * set_buffer_seqno — refresh producer seqno on a persistent reused buffer
++ * -------------------------------------------------------------------------*/
++
++static void
++iegd_set_buffer_seqno(struct wl_client   *client,
++                      struct wl_resource *resource,
++                      struct wl_resource *buffer_resource,
++                      uint32_t            seqno_global_handle,
++                      uint32_t            seqno_value)
++{
++   struct wl_iegd_client *ctx = wl_resource_get_user_data(resource);
++   struct wl_iegd_buffer *buffer =
++      wayland_iegd_buffer_get(ctx->iegd, buffer_resource);
++   (void)client;
++
++   if (!buffer)
++      return;
++
++   buffer->seqno_page_handle = seqno_global_handle;
++   buffer->seqno_value       = seqno_value;
++
++   /* Refresh the import's producer fence so the compositor waits for THIS
++    * frame's render even though it imported the BO only once. */
++   if (buffer->driver_buffer && ctx->iegd->callbacks.update_fence) {
++      uint32_t wait_handle = seqno_value ? seqno_global_handle : 0;
++      ctx->iegd->callbacks.update_fence(ctx->iegd->user_data,
++                                        buffer->driver_buffer,
++                                        wait_handle, seqno_value);
++   }
++}
++
++static const struct wl_iegd_interface iegd_implementation = {
++   .bind_seqno_page  = iegd_bind_seqno_page,
++   .create_buffer    = iegd_create_buffer,
++   .set_buffer_seqno = iegd_set_buffer_seqno,
++};
++
++/* -------------------------------------------------------------------------
++ * wl_iegd global binding
++ * -------------------------------------------------------------------------*/
++
++static void
++iegd_client_destroy(struct wl_resource *resource)
++{
++   struct wl_iegd_client *ctx = wl_resource_get_user_data(resource);
++   if (!ctx)
++      return;
++   if (ctx->seqno_va)
++      munmap((void *)ctx->seqno_va, 4096);
++   free(ctx);
++}
++
++static void
++bind_iegd(struct wl_client *client, void *data,
++          uint32_t version, uint32_t id)
++{
++   struct wl_iegd    *iegd = data;
++   struct wl_resource *resource;
++
++   resource = wl_resource_create(client, &wl_iegd_interface,
++                                  MIN(version, 1), id);
++   if (!resource) {
++      wl_client_post_no_memory(client);
++      return;
++   }
++
++   /* Per-client context: holds this client's seqno page so multiple
++    * concurrent IEGD clients are each synchronised against the correct page. */
++   struct wl_iegd_client *ctx = calloc(1, sizeof *ctx);
++   if (!ctx) {
++      wl_resource_destroy(resource);
++      wl_client_post_no_memory(client);
++      return;
++   }
++   ctx->iegd = iegd;
++
++   wl_resource_set_implementation(resource, &iegd_implementation, ctx,
++                                  iegd_client_destroy);
++
++   /* Announce the device path and supported formats. */
++   wl_resource_post_event(resource, WL_IEGD_DEVICE, "/dev/iegd");
++
++   if (iegd->callbacks.is_format_supported(iegd->user_data,
++                                            WL_IEGD_FORMAT_ARGB8888))
++      wl_resource_post_event(resource, WL_IEGD_FORMAT,
++                              WL_IEGD_FORMAT_ARGB8888);
++
++   wl_resource_post_event(resource, WL_IEGD_FORMAT, WL_IEGD_FORMAT_XRGB8888);
++}
++
++/* -------------------------------------------------------------------------
++ * Public API
++ * -------------------------------------------------------------------------*/
++
++struct wl_iegd *
++wayland_iegd_init(struct wl_display                   *display,
++                  const struct wayland_iegd_callbacks  *callbacks,
++                  void                                 *user_data)
++{
++   struct wl_iegd *iegd = calloc(1, sizeof *iegd);
++   if (!iegd)
++      return NULL;
++
++   iegd->display   = display;
++   iegd->callbacks = *callbacks;
++   iegd->user_data = user_data;
++
++   /* Use the generated wl_buffer_interface impl for resource identity checks. */
++   iegd->buffer_interface.destroy = iegd_buffer_destroy;
++
++   iegd->wl_iegd_global =
++      wl_global_create(display, &wl_iegd_interface, 1, iegd, bind_iegd);
++
++   if (!iegd->wl_iegd_global) {
++      free(iegd);
++      return NULL;
++   }
++
++   return iegd;
++}
++
++void
++wayland_iegd_uninit(struct wl_iegd *iegd)
++{
++   if (!iegd)
++      return;
++   wl_global_destroy(iegd->wl_iegd_global);
++   free(iegd);
++}
+diff --git a/src/egl/wayland/wayland-iegd/wayland-iegd.h b/src/egl/wayland/wayland-iegd/wayland-iegd.h
+new file mode 100644
+index 00000000000..03f7fe8ad5a
+--- /dev/null
++++ b/src/egl/wayland/wayland-iegd/wayland-iegd.h
+@@ -0,0 +1,141 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Copyright © 2024 Intel Corporation
++ *
++ * wayland-iegd.h — server-side API for the wl_iegd zero-copy buffer-sharing
++ * protocol.  Mirrors wayland-drm.h; the key difference is that buffers are
++ * identified by an IEGD device-global uint32 handle rather than a dmabuf fd.
++ */
++
++#pragma once
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <wayland-server.h>
++
++struct wl_iegd_buffer;
++
++/**
++ * Callbacks from the wl_iegd server to the EGL layer.
++ *
++ * @reference_buffer: import a client BO into the compositor's GPU context.
++ *   The EGL layer (egl_dri2.c) calls dri_create_image_from_iegd_global() and
++ *   stores the resulting dri_image in buffer->driver_buffer.
++ * @release_buffer:   called when the wl_buffer resource is destroyed; frees
++ *   buffer->driver_buffer via dri2_destroy_image().
++ * @is_format_supported: returns true if the compositor can consume the format.
++ * @update_fence: refresh the producer GPU in-fence on an already-imported
++ *   dri_image (used by set_buffer_seqno for persistent reused buffers).
++ */
++struct wayland_iegd_callbacks {
++   void (*reference_buffer)(void *user_data, struct wl_iegd_buffer *buffer);
++   void (*release_buffer)(void *user_data, struct wl_iegd_buffer *buffer);
++   bool (*is_format_supported)(void *user_data, uint32_t format);
++   void (*update_fence)(void *user_data, void *driver_buffer,
++                        uint32_t seqno_global_handle, uint32_t seqno_value);
++};
++
++/**
++ * Top-level wl_iegd server object created by wayland_iegd_init().
++ */
++struct wl_iegd {
++   struct wl_display         *display;
++   struct wl_global          *wl_iegd_global;
++
++   void                      *user_data;
++
++   struct wayland_iegd_callbacks callbacks;
++   struct wl_buffer_interface buffer_interface;
++};
++
++/**
++ * Per-client (per wl_iegd bind) context.
++ *
++ * The seqno page is per render exec-queue, so each client that calls
++ * bind_seqno_page has its own page.  Storing it here — rather than on the
++ * single shared struct wl_iegd — lets multiple concurrent IEGD clients each be
++ * synchronised against the correct page.  One of these is allocated per bind
++ * and set as the wl_iegd resource user_data; every buffer created on that
++ * resource references it via wl_iegd_buffer.client.
++ */
++struct wl_iegd_client {
++   struct wl_iegd *iegd;           /**< shared server object (callbacks etc.) */
++
++   /**
++    * @seqno_va: mmap'd VA of THIS client's seqno page BO, imported once via
++    * bind_seqno_page.  NULL until the client sends that request.  The
++    * compositor reads this volatile address to check GPU idle:
++    * (int32_t)(*seqno_va - seqno_value) >= 0.
++    */
++   volatile uint32_t *seqno_va;
++   /** @seqno_import_handle: per-compositor IEGD handle for the imported page. */
++   uint32_t seqno_import_handle;
++};
++
++/**
++ * Per-buffer state, allocated on the heap when a create_buffer request is
++ * received.  driver_buffer is filled in by the reference_buffer callback.
++ */
++struct wl_iegd_buffer {
++   struct wl_resource *resource;   /**< wl_buffer resource */
++   struct wl_iegd     *iegd;       /**< owning wl_iegd server object */
++   struct wl_iegd_client *client;  /**< per-client context (owns seqno page) */
++
++   uint32_t global_handle;         /**< IEGD_ALLOC_GLOBAL handle from client */
++   int32_t  width;                 /**< render viewport width */
++   int32_t  height;                /**< render viewport height */
++   int32_t  alloc_height;          /**< tile-aligned BO height */
++   int32_t  stride;                /**< row stride in bytes */
++   uint32_t format;                /**< DRM fourcc format */
++   uint64_t modifier;              /**< DRM format modifier the client rendered with */
++
++   /**
++    * @seqno_value: seqno stamped on this BO at EXEC_BATCHBUFFER time.  The
++    * compositor waits for
++    *   (int32_t)(*seqno_va - seqno_value) >= 0
++    * before it samples this buffer for composition.  0 = no wait yet.
++    */
++   uint32_t seqno_value;
++
++   /**
++    * @seqno_page_handle: device-global handle of the seqno page for the
++    * queue that actually rendered this BO (sent per-buffer via create_buffer
++    * / set_buffer_seqno).  The compositor waits on THIS page for @seqno_value,
++    * so a client with multiple exec queues (whose pages differ frame-to-frame)
++    * is always matched to the correct namespace.  0 falls back to the client's
++    * last bind_seqno_page handle.
++    */
++   uint32_t seqno_page_handle;
++
++   uint32_t egl_components;        /**< EGL_TEXTURE_RGB / RGBA for QueryBuffer */
++   void    *driver_buffer;         /**< dri_image* imported once per BO, owned
++                                       by this buffer */
++};
++
++/**
++ * Retrieve the wl_iegd_buffer associated with a wl_resource, or NULL if the
++ * resource was not created by this wl_iegd instance.
++ */
++static inline struct wl_iegd_buffer *
++wayland_iegd_buffer_get(struct wl_iegd *iegd, struct wl_resource *resource)
++{
++   if (!iegd || !resource)
++      return NULL;
++
++   if (wl_resource_instance_of(resource, &wl_buffer_interface,
++                               &iegd->buffer_interface))
++      return wl_resource_get_user_data(resource);
++   return NULL;
++}
++
++/**
++ * Create the wl_iegd global and register it with the Wayland display.
++ * Called from egl_dri2.c dri2_bind_wayland_display_wl() when an IEGD
++ * render screen is detected.
++ */
++struct wl_iegd *
++wayland_iegd_init(struct wl_display                     *display,
++                  const struct wayland_iegd_callbacks    *callbacks,
++                  void                                   *user_data);
++
++void wayland_iegd_uninit(struct wl_iegd *iegd);
+diff --git a/src/egl/wayland/wayland-iegd/wayland-iegd.xml b/src/egl/wayland/wayland-iegd/wayland-iegd.xml
+new file mode 100644
+index 00000000000..8e5c76afb9e
+--- /dev/null
++++ b/src/egl/wayland/wayland-iegd/wayland-iegd.xml
+@@ -0,0 +1,166 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="iegd">
++
++  <copyright>
++    Copyright © 2024 Intel Corporation
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
++    OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
++    ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
++    OTHER DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <!--
++    wl_iegd — Zero-copy Wayland buffer sharing for the IEGD (/dev/iegd) kernel
++    display driver.
++
++    IEGD does not support dmabuf FDs or DRM GEM names.  Instead it exposes
++    IEGD_ALLOC_GLOBAL: a device-global uint32 handle (analogous to GEM flink)
++    that any IEGD context can IMPORT_BO to map the same physical pages.
++
++    Protocol usage:
++      1. Compositor advertises wl_iegd and the device path ("/dev/iegd").
++      2. Client opens /dev/iegd, allocates a render BO with IEGD_ALLOC_GLOBAL,
++         registers its render queue's seqno page (bind_seqno_page), and creates
++         a persistent wl_buffer for the BO (create_buffer).
++      3. Each frame the client renders into the BO and, before commit, updates
++         the buffer's producer seqno (set_buffer_seqno).  The compositor waits
++         for that seqno to retire before it samples the BO for composition.
++      4. Compositor IMPORT_BO's the handle into its own IEGD context, wraps it
++         as a GL texture (zero copy — same GPU pages), composites, and flips.
++         After compositing it sends wl_buffer.release; the client reuses the
++         (persistent) BO/wl_buffer for the next frame.
++  -->
++  <interface name="wl_iegd" version="1">
++
++    <description summary="IEGD buffer sharing protocol">
++      Server-side global for sharing GPU buffers between IEGD Wayland clients
++      and an IEGD Weston compositor without any CPU copy.
++    </description>
++
++    <enum name="error">
++      <entry name="invalid_handle" value="0"
++             summary="IEGD global handle is invalid or import failed"/>
++      <entry name="invalid_format" value="1"
++             summary="pixel format not supported"/>
++    </enum>
++
++    <enum name="format">
++      <!-- DRM fourcc format codes.  Only XRGB8888 and ARGB8888 are
++           required; additional formats may be advertised via the format event. -->
++      <entry name="xrgb8888" value="0x34325258" summary="32-bit XRGB packed"/>
++      <entry name="argb8888" value="0x34325241" summary="32-bit ARGB packed"/>
++    </enum>
++
++    <!-- Server → client: path of the IEGD device (always "/dev/iegd"). -->
++    <event name="device">
++      <description summary="announce IEGD device path">
++        The client must open this device to allocate render BOs via
++        IEGD_IOCTL_ALLOC_GPUVM with IEGD_ALLOC_GLOBAL.
++      </description>
++      <arg name="name" type="string" summary="device file path, e.g. /dev/iegd"/>
++    </event>
++
++    <!-- Server → client: announce a supported pixel format. -->
++    <event name="format">
++      <description summary="announce a supported buffer format"/>
++      <arg name="format" type="uint" summary="DRM fourcc format code"/>
++    </event>
++
++    <!--
++      Register the seqno page BO for this client's render exec queue.
++      Sent ONCE after binding wl_iegd, before any create_buffer.
++
++      The compositor imports this BO (via IEGD_IOCTL_IMPORT_GPUVM) and mmaps it
++      read-only once.  It reads *seqno_page and checks
++      (int32_t)(*seqno_page - seqno_value) >= 0 to decide whether the producer
++      render is complete, a zero-syscall check at each repaint cycle.
++    -->
++    <request name="bind_seqno_page">
++      <description summary="register seqno page BO for compositor-side GPU-idle polling">
++        Tell the compositor the device-global handle for the client's seqno
++        page BO.  The compositor imports and mmaps this BO once per connection;
++        subsequent create_buffer_with_seqno calls supply only the seqno_value.
++      </description>
++      <arg name="seqno_global_handle" type="uint"
++           summary="device-global handle for the seqno page BO (ALLOC_GLOBAL)"/>
++    </request>
++
++    <!--
++      Create a persistent wl_buffer for an IEGD global BO handle, wrapping the
++      handle plus the seqno stamped on the BO at the last GPU submit.  Requires
++      a prior bind_seqno_page call.
++
++      The wl_buffer is created ONCE per BO and reused across frames (like
++      dmabuf); each frame's producer seqno is refreshed via set_buffer_seqno.
++      The compositor reads the seqno page and waits for
++        (int32_t)(*seqno_page - seqno_value) >= 0
++      before sampling the BO for composition.
++    -->
++    <request name="create_buffer">
++      <description summary="create a persistent wl_buffer from an IEGD global BO handle">
++        Wrap an IEGD device-global BO handle as a Wayland wl_buffer.  The
++        compositor imports the handle and samples from it with zero copy,
++        gating the composite on the supplied seqno (registered seqno page).
++      </description>
++      <arg name="id"            type="new_id" interface="wl_buffer"
++           summary="new wl_buffer object"/>
++      <arg name="global_handle" type="uint"
++           summary="IEGD per-device global handle"/>
++      <arg name="width"         type="int"  summary="render viewport width"/>
++      <arg name="height"        type="int"  summary="render viewport height"/>
++      <arg name="alloc_height"  type="int"
++           summary="tile-aligned BO height"/>
++      <arg name="stride"        type="int"  summary="row stride in bytes"/>
++      <arg name="format"        type="uint" summary="DRM fourcc pixel format"/>
++      <!-- DRM format modifier, split because Wayland has no 64-bit type. -->
++      <arg name="modifier_hi"   type="uint"
++           summary="high 32 bits of the DRM format modifier of this BO"/>
++      <arg name="modifier_lo"   type="uint"
++           summary="low 32 bits of the DRM format modifier of this BO"/>
++      <arg name="seqno_global_handle" type="uint"
++           summary="device-global handle of the seqno page for the queue that rendered this BO"/>
++      <arg name="seqno_value"   type="uint"
++           summary="seqno stamped on this BO at last EXEC_BATCHBUFFER"/>
++    </request>
++
++    <!--
++      Update the producer seqno on a persistent wl_buffer, sent once per frame
++      right before wl_surface.commit.
++
++      This lets the client create each render BO's wl_buffer ONCE and reuse it
++      across frames (like dmabuf).  The compositor updates the buffer's producer
++      GPU in-fence so it still waits for the correct per-frame render completion
++      even though it imports the BO only once.
++    -->
++    <request name="set_buffer_seqno">
++      <description summary="update producer seqno on a reused wl_buffer">
++        Update the GPU producer seqno associated with a previously-created
++        wl_iegd buffer.  Sent per frame before wl_surface.commit so a persistent
++        wl_buffer carries the current frame's completion value.
++      </description>
++      <arg name="buffer" type="object" interface="wl_buffer"
++           summary="the wl_iegd buffer to update"/>
++      <arg name="seqno_global_handle" type="uint"
++           summary="device-global handle of the seqno page for the rendering queue"/>
++      <arg name="seqno_value"   type="uint"
++           summary="seqno stamped on this BO at last EXEC_BATCHBUFFER"/>
++    </request>
++
++  </interface>
++
++</protocol>
+diff --git a/src/gallium/drivers/iris/iegd/iris_batch.c b/src/gallium/drivers/iris/iegd/iris_batch.c
+new file mode 100644
+index 00000000000..dcc2bfa37d6
+--- /dev/null
++++ b/src/gallium/drivers/iris/iegd/iris_batch.c
+@@ -0,0 +1,170 @@
++/*
++ * Copyright © 2024 Intel Corporation
++ * SPDX-License-Identifier: MIT
++ *
++ * IEGD batch management for the iris Gallium driver.
++ *
++ * Each iris batch (render, compute) gets its own IEGD exec queue, created via
++ * IEGD_IOCTL_EXEC_QUEUE_CREATE and stored in batch->iegd.exec_queue_id.
++ */
++#include "iegd/iris_batch.h"
++
++#include "iris/iris_batch.h"
++#include "iris/iris_bufmgr.h"
++#include "iris/iris_context.h"
++
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <errno.h>
++#include <string.h>
++
++/* Pull in IEGD ioctl definitions from the driver's cmn/ directory.
++ * The meson build adds -I <driver_cmn> to include path. */
++#include "iegd_ioctl.h"
++
++#define FILE_DEBUG_FLAG DEBUG_BATCH
++
++/* engine_class = 0 corresponds to INTEL_ENGINE_CLASS_RENDER (= I915_ENGINE_CLASS_RENDER). */
++#define IEGD_ENGINE_CLASS_RENDER 0
++
++static uint32_t
++iegd_create_exec_queue(struct iris_bufmgr *bufmgr,
++                       volatile uint32_t **seqno_va_out,
++                       uint32_t *seqno_bo_handle_out,
++                       uint32_t *seqno_global_handle_out)
++{
++   int fd = iris_bufmgr_get_fd(bufmgr);
++
++   struct iegd_exec_queue_create args = {
++      .engine_class    = IEGD_ENGINE_CLASS_RENDER,
++      .num_batchbuffers = 1,
++      .priority        = IEGD_EXEC_QUEUE_PRIORITY_NORMAL,
++   };
++
++   if (ioctl(fd, IEGD_IOCTL_EXEC_QUEUE_CREATE, &args) != 0) {
++      DBG("IEGD_IOCTL_EXEC_QUEUE_CREATE failed: %s\n", strerror(errno));
++      return 0;
++   }
++
++   /* mmap the seqno page for zero-syscall busy checking. */
++   *seqno_va_out        = NULL;
++   *seqno_bo_handle_out = args.seqno_bo_handle;
++   if (args.seqno_bo_handle) {
++      void *p = mmap(NULL, 4096, PROT_READ, MAP_SHARED,
++                     fd, (off_t)args.seqno_bo_handle);
++      if (p != MAP_FAILED)
++         *seqno_va_out = (volatile uint32_t *)p;
++      else
++         DBG("IEGD seqno page mmap failed: %s\n", strerror(errno));
++   }
++
++   /* Store the global handle for cross-process compositor access. */
++   *seqno_global_handle_out = args.seqno_global_handle;
++
++   return args.exec_queue_id;
++}
++
++static void
++iegd_destroy_exec_queue(struct iris_bufmgr *bufmgr, uint32_t exec_queue_id,
++                        uint32_t seqno_bo_handle)
++{
++   if (!exec_queue_id && !seqno_bo_handle)
++      return;
++
++   int fd = iris_bufmgr_get_fd(bufmgr);
++   if (exec_queue_id) {
++      struct iegd_exec_queue_destroy args = { .exec_queue_id = exec_queue_id };
++      ioctl(fd, IEGD_IOCTL_EXEC_QUEUE_DESTROY, &args);
++   }
++
++   if (seqno_bo_handle) {
++      struct iegd_close_gpuvm args = { .handle = seqno_bo_handle };
++      if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &args) != 0)
++         DBG("IEGD_IOCTL_CLOSE_GPUVM for seqno handle %u failed: %s\n",
++             seqno_bo_handle, strerror(errno));
++   }
++}
++
++void
++iris_iegd_init_batches(struct iris_context *ice)
++{
++   struct iris_screen *screen = (struct iris_screen *)ice->ctx.screen;
++   struct iris_bufmgr *bufmgr = screen->bufmgr;
++
++   iris_foreach_batch(ice, batch) {
++      volatile uint32_t *seqno_va    = NULL;
++      uint32_t           seqno_bo   = 0;
++      uint32_t           seqno_glob = 0;
++
++      batch->iegd.exec_queue_id = iegd_create_exec_queue(bufmgr,
++                                                         &seqno_va,
++                                                         &seqno_bo,
++                                                         &seqno_glob);
++      if (!batch->iegd.exec_queue_id) {
++         DBG("IEGD: failed to create exec queue for batch %d\n",
++             (int)(batch - &ice->batches[0]));
++         continue;
++      }
++
++      batch->iegd.seqno_page_va      = seqno_va;
++      batch->iegd.seqno_bo_handle    = seqno_bo;
++      batch->iegd.seqno_global_handle = seqno_glob;
++
++      /* Register in bufmgr so iegd_bo_is_busy can find it by exec_queue_id. */
++      if (seqno_va)
++         iris_iegd_register_seqno_page(bufmgr, batch->iegd.exec_queue_id,
++                                       seqno_glob, seqno_va);
++   }
++}
++
++bool
++iris_iegd_replace_batch(struct iris_batch *batch)
++{
++   struct iris_screen *screen = batch->screen;
++   struct iris_bufmgr *bufmgr = screen->bufmgr;
++
++   volatile uint32_t *seqno_va    = NULL;
++   uint32_t           seqno_bo   = 0;
++   uint32_t           seqno_glob = 0;
++
++   uint32_t new_id = iegd_create_exec_queue(bufmgr, &seqno_va, &seqno_bo, &seqno_glob);
++   if (!new_id)
++      return false;
++
++   iegd_destroy_exec_queue(bufmgr, batch->iegd.exec_queue_id,
++                           batch->iegd.seqno_bo_handle);
++   if (batch->iegd.seqno_page_va) {
++      iris_iegd_unregister_seqno_page(bufmgr, batch->iegd.exec_queue_id);
++      munmap((void *)batch->iegd.seqno_page_va, 4096);
++   }
++
++   batch->iegd.exec_queue_id       = new_id;
++   batch->iegd.seqno_page_va       = seqno_va;
++   batch->iegd.seqno_bo_handle     = seqno_bo;
++   batch->iegd.seqno_global_handle = seqno_glob;
++   if (seqno_va)
++      iris_iegd_register_seqno_page(bufmgr, new_id, seqno_glob, seqno_va);
++
++   iris_lost_context_state(batch);
++   return true;
++}
++
++void
++iris_iegd_destroy_batch(struct iris_batch *batch)
++{
++   struct iris_screen *screen = batch->screen;
++   struct iris_bufmgr *bufmgr = screen->bufmgr;
++
++   /* Unregister from bufmgr seqno page table. */
++   if (batch->iegd.seqno_page_va) {
++      iris_iegd_unregister_seqno_page(bufmgr, batch->iegd.exec_queue_id);
++      munmap((void *)batch->iegd.seqno_page_va, 4096);
++      batch->iegd.seqno_page_va = NULL;
++   }
++
++   iegd_destroy_exec_queue(bufmgr, batch->iegd.exec_queue_id,
++                           batch->iegd.seqno_bo_handle);
++   batch->iegd.exec_queue_id = 0;
++   batch->iegd.seqno_bo_handle = 0;
++   batch->iegd.seqno_global_handle = 0;
++}
+diff --git a/src/gallium/drivers/iris/iegd/iris_batch.h b/src/gallium/drivers/iris/iegd/iris_batch.h
+new file mode 100644
+index 00000000000..fbb8c043bbb
+--- /dev/null
++++ b/src/gallium/drivers/iris/iegd/iris_batch.h
+@@ -0,0 +1,18 @@
++/*
++ * Copyright © 2024 Intel Corporation
++ * SPDX-License-Identifier: MIT
++ *
++ * IEGD batch management for the iris Gallium driver.
++ * Provides init/replace/destroy for iris_batch when running under the
++ * out-of-tree IEGD kernel module (/dev/iegd).
++ */
++#pragma once
++
++#include <stdbool.h>
++
++struct iris_batch;
++struct iris_context;
++
++void iris_iegd_init_batches(struct iris_context *ice);
++bool iris_iegd_replace_batch(struct iris_batch *batch);
++void iris_iegd_destroy_batch(struct iris_batch *batch);
+diff --git a/src/gallium/drivers/iris/iegd/iris_bufmgr.h b/src/gallium/drivers/iris/iegd/iris_bufmgr.h
+new file mode 100644
+index 00000000000..c49e32c36e2
+--- /dev/null
++++ b/src/gallium/drivers/iris/iegd/iris_bufmgr.h
+@@ -0,0 +1,18 @@
++/*
++ * Copyright © 2024 Intel Corporation
++ * SPDX-License-Identifier: MIT
++ *
++ * IEGD bufmgr helpers for the iris Gallium driver.
++ */
++#pragma once
++
++#include <stdbool.h>
++
++struct iris_bufmgr;
++
++/** IEGD has no global VM; always returns false. */
++static inline bool
++iris_iegd_init_global_vm(struct iris_bufmgr *bufmgr, uint32_t *vm_id)
++{
++   return false;
++}
+diff --git a/src/gallium/drivers/iris/iegd/iris_kmd_backend.c b/src/gallium/drivers/iris/iegd/iris_kmd_backend.c
+new file mode 100644
+index 00000000000..6e51921e90d
+--- /dev/null
++++ b/src/gallium/drivers/iris/iegd/iris_kmd_backend.c
+@@ -0,0 +1,559 @@
++/*
++ * Copyright © 2024 Intel Corporation
++ * SPDX-License-Identifier: MIT
++ *
++ * IEGD KMD backend for the iris Gallium driver.
++ *
++ * Maps the iris_kmd_backend interface onto IEGD kernel ioctls:
++ *
++ *   gem_create        → IEGD_IOCTL_ALLOC_GPUVM (IEGD_ALLOC_NO_VA, pages only)
++ *   gem_close         → IEGD_IOCTL_CLOSE_GPUVM
++ *   gem_mmap          → mmap(fd, handle)  — handle IS the page-aligned offset
++ *   gem_vm_bind       → IEGD_IOCTL_BIND_GPUVM (map at bo->address, with pat_index)
++ *   gem_vm_unbind     → IEGD_IOCTL_BIND_GPUVM (IEGD_BIND_UNBIND, keep pages)
++ *   batch_submit      → IEGD_IOCTL_EXEC_BATCHBUFFER (async: no WAIT_SEQNO)
++ *   batch_check_reset → IEGD_IOCTL_WAIT_SEQNO with timeout=0
++ *   bo_madvise        → no-op
++ *   bo_set_caching    → no-op (caching mode set at alloc time)
++ *
++ * GPU VA management
++ * -----------------
++ * IEGD allocates PPGTT addresses in the kernel via IEGD_ALLOC_BIND.  The
++ * returned gpu_addr is stashed in a thread-local variable and consumed by
++ * gem_vm_bind(), which sets bo->address.  iris's vma_alloc() is skipped for
++ * IEGD (see iris_bufmgr.c).
++ *
++ * Synchronisation
++ * ---------------
++ * batch_submit() submits a batch asynchronously via IEGD_IOCTL_EXEC_BATCHBUFFER
++ * and stamps each referenced BO with the returned seqno.  iris_bo_busy() and
++ * iris_bo_wait() then call iegd_bo_is_busy() / iegd_bo_wait() which poll or
++ * block on IEGD_IOCTL_WAIT_SEQNO only when the CPU actually needs the BO.
++ * This allows GPU and CPU to run in parallel between frames.
++ */
++#include "iris_kmd_backend.h"
++
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <errno.h>
++#include <string.h>
++#include <stdatomic.h>
++#include <inttypes.h>
++
++#include "drm-uapi/drm.h"
++#include "iris/iris_batch.h"
++#include "iris/iris_bufmgr.h"
++#include "iris/iris_context.h"
++#include "dev/intel_debug.h"
++
++#include "iegd_ioctl.h"
++
++#define FILE_DEBUG_FLAG DEBUG_BUFMGR
++
++/* IEGD BO lifecycle mirrors the xe backend: gem_create() allocates pages only
++ * (a real handle, no GPU VA); gem_vm_bind()/gem_vm_unbind() map/unmap the VA
++ * via IEGD_IOCTL_BIND_GPUVM; gem_close() frees the pages via IEGD_IOCTL_CLOSE_GPUVM. */
++
++/* --------------------------------------------------------------------------
++ * Buffer object allocation / release
++ * -------------------------------------------------------------------------- */
++
++/* True if the heap's CPU mapping is write-back cached (else write-combine).
++ * Only the CPU-caching intent is fixed at ALLOC_BO time; the GPU PAT (including
++ * flat-CCS compression) is a bind-time property applied via IEGD_IOCTL_BIND_GPUVM. */
++static bool
++iegd_heap_is_wb(struct iris_bufmgr *bufmgr, enum iris_heap heap, bool scanout)
++{
++   const struct intel_device_info *devinfo = iris_bufmgr_get_device_info(bufmgr);
++   return iris_heap_to_pat_entry(devinfo, heap, scanout)->mmap == INTEL_DEVICE_INFO_MMAP_MODE_WB;
++}
++
++static uint32_t
++iegd_gem_create(struct iris_bufmgr *bufmgr,
++                const struct intel_memory_class_instance **regions,
++                uint16_t regions_count,
++                uint64_t size,
++                enum iris_heap heap_flags,
++                enum bo_alloc_flags alloc_flags)
++{
++   int fd = iris_bufmgr_get_fd(bufmgr);
++
++   /* Allocate the BO pages only, with no PPGTT VA (mirrors xe's gem_create).
++    * The GPU VA and PAT are applied later by gem_vm_bind() via BIND_BO; only
++    * the CPU-caching intent (WB vs WC) is fixed at allocation time. */
++   bool wb = iegd_heap_is_wb(bufmgr, heap_flags, alloc_flags & BO_ALLOC_SCANOUT);
++   uint32_t comp_flags = iris_heap_is_compressed(heap_flags) ? IEGD_ALLOC_COMPRESSED : 0;
++   struct iegd_alloc_gpuvm args = {
++      .size  = size,
++      .flags = (wb ? IEGD_ALLOC_WB : 0) | comp_flags | IEGD_ALLOC_NO_VA,
++   };
++
++   if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &args) != 0) {
++      DBG("IEGD_IOCTL_ALLOC_GPUVM (size=%"PRIu64"): %s\n", size, strerror(errno));
++      return 0;
++   }
++   return args.handle;
++}
++
++static int
++iegd_gem_close(struct iris_bufmgr *bufmgr, struct iris_bo *bo)
++{
++   if (!bo->gem_handle)
++      return 0;
++
++   /* FREE_BO destroys the backing pages, so drop any CPU mapping first.
++    * gem_vm_unbind() keeps the pages (BIND_BO unbind), so the mapping survives
++    * a rebind and is only invalidated here at real free time. */
++   if (bo->real.map) {
++      munmap(bo->real.map, bo->size);
++      bo->real.map = NULL;
++   }
++
++   int fd = iris_bufmgr_get_fd(bufmgr);
++   struct iegd_close_gpuvm args = { .handle = bo->gem_handle };
++   return ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &args);
++}
++
++/* --------------------------------------------------------------------------
++ * CPU memory mapping
++ * -------------------------------------------------------------------------- */
++
++static void *
++iegd_gem_mmap(struct iris_bufmgr *bufmgr, struct iris_bo *bo)
++{
++   int fd = iris_bufmgr_get_fd(bufmgr);
++
++   /* IEGD mmap protocol: iegd_mmap() in the kernel does:
++    *   handle = vma->vm_pgoff << PAGE_SHIFT
++    * and vm_pgoff == mmap_offset / PAGE_SIZE, so:
++    *   handle == mmap_offset
++    * IEGD handles are allocated as id * PAGE_SIZE and are therefore already
++    * page-aligned.  Pass the handle directly as the mmap offset — no extra
++    * shift. */
++   off_t offset = (off_t)bo->gem_handle;
++
++   void *map = mmap(NULL, bo->size, PROT_READ | PROT_WRITE,
++                    MAP_SHARED, fd, offset);
++   if (map == MAP_FAILED) {
++      DBG("IEGD mmap failed (handle=0x%x off=0x%llx size=%"PRIu64"): %s\n",
++          bo->gem_handle, (unsigned long long)offset, bo->size, strerror(errno));
++      return NULL;
++   }
++   return map;
++}
++
++/* --------------------------------------------------------------------------
++ * GPU VA binding (PPGTT)
++ * -------------------------------------------------------------------------- */
++
++static bool
++iegd_gem_vm_bind(struct iris_bo *bo, enum bo_alloc_flags flags)
++{
++   /* bo->address has been assigned by iris's vma_alloc() in the correct
++    * memory zone.  Map the BO (allocated pages-only by gem_create) there with
++    * the heap's PAT applied per-bind — mirroring xe's VM_BIND MAP.  Also covers
++    * rebinding a cached BO at a new address (alloc_bo_from_cache cross-zone
++    * recycle) without reallocating pages. */
++   int fd = iris_bufmgr_get_fd(bo->bufmgr);
++   const struct intel_device_info *devinfo = iris_bufmgr_get_device_info(bo->bufmgr);
++
++   /* bo->address is in Intel canonical form (sign-extended from bit 47).
++    * IEGD's PPGTT VAM uses plain 48-bit unsigned addresses [0, 2^48); strip
++    * the sign-extension bits so the address falls within the VAM.  The GPU
++    * ignores the upper 16 bits during page-table walk. */
++   uint64_t iegd_gpu_addr = bo->address & UINT64_C(0x0000FFFFFFFFFFFF);
++
++   struct iegd_bind_gpuvm bind = {
++      .handle        = bo->gem_handle,
++      .flags         = 0,
++      .gpu_addr      = iegd_gpu_addr,
++      .pat_index     = iris_heap_to_pat_entry(devinfo, bo->real.heap, bo->real.scanout)->index,
++   };
++
++   if (ioctl(fd, IEGD_IOCTL_BIND_GPUVM, &bind) != 0) {
++      DBG("IEGD_IOCTL_BIND_GPUVM(handle=0x%x addr=0x%"PRIx64") failed: %s\n",
++          bo->gem_handle, iegd_gpu_addr, strerror(errno));
++      return false;
++   }
++   return true;
++}
++
++static bool
++iegd_gem_vm_unbind(struct iris_bo *bo)
++{
++   /* Unbind the BO from its PPGTT VA but KEEP its pages (and handle) allocated
++    * via IEGD_IOCTL_BIND_GPUVM, so iris can rebind it at a new address through
++    * gem_vm_bind() — mirroring xe's VM_BIND UNMAP.  bo_close() then calls
++    * gem_close(), which does the actual FREE_BO. */
++   if (bo->gem_handle) {
++      int fd = iris_bufmgr_get_fd(bo->bufmgr);
++      struct iegd_bind_gpuvm unbind = {
++         .handle = bo->gem_handle,
++         .flags  = IEGD_BIND_UNBIND,
++      };
++
++      if (ioctl(fd, IEGD_IOCTL_BIND_GPUVM, &unbind) != 0) {
++         DBG("iegd_gem_vm_unbind: BIND_BO(UNBIND handle=0x%x) failed: %s\n",
++             bo->gem_handle, strerror(errno));
++         return false;
++      }
++   }
++   return true;   /* signal bo_close() to call vma_free() */
++}
++
++/* --------------------------------------------------------------------------
++ * BO hints (madvise / caching) — no-ops for IEGD
++ * -------------------------------------------------------------------------- */
++
++static bool
++iegd_bo_madvise(struct iris_bo *bo, enum iris_madvice state)
++{
++   return true;   /* no madvise support; pretend success */
++}
++
++static int
++iegd_bo_set_caching(struct iris_bo *bo, bool cached)
++{
++   return 0;   /* caching mode fixed at alloc time */
++}
++
++/* --------------------------------------------------------------------------
++ * Per-BO async fence helpers (called from iris_bufmgr.c)
++ * -------------------------------------------------------------------------- */
++
++/**
++ * iegd_bo_is_busy — non-blocking GPU busy check.
++ *
++ * Polls WAIT_SEQNO with timeout=0.  If the batch is done, clears the BO's
++ * seqno so subsequent calls short-circuit immediately.
++ *
++ * Returns true if the GPU has not yet retired the last batch that touched bo.
++ */
++bool
++iegd_bo_is_busy(struct iris_bo *bo)
++{
++   if (!bo->iegd_seqno)
++      return false;   /* no in-flight batch */
++
++   /* Zero-syscall fast path: read the per-exec-queue seqno page that the
++    * kernel updates (under irq->lock) when each batch completes.  This
++    * mirrors Xe's DRM_XE_SYNC_TYPE_USER_FENCE model.  A volatile READ_ONCE
++    * is sufficient because we only need the bus-coherent value; any CPU
++    * store ordering with respect to this read is provided by the fact that
++    * the kernel fence callback executes with a spinlock and a memory barrier
++    * before writing to the WB-mapped page.
++    *
++    * The lookup is validated against the queue's unique global_handle so a
++    * BO that outlived its exec queue (destroyed at scene/context teardown,
++    * its id possibly reused by a newer queue) is reported idle rather than
++    * perpetually busy — the kernel only lets a queue be destroyed after its
++    * work drains.  This matches Xe, where a destroyed queue's syncobjs stay
++    * signalled, and keeps such BOs out of the bufmgr zombie list. */
++   struct iris_bufmgr *bufmgr = bo->bufmgr;
++   bool id_present;
++   volatile uint32_t *seqno_va =
++      iris_iegd_find_seqno_page_checked(bufmgr, bo->iegd_exec_queue_id,
++                                        bo->iegd_seqno_global_handle,
++                                        &id_present);
++   if (seqno_va) {
++      uint32_t hw = *seqno_va;   /* volatile read — no syscall */
++      if ((int32_t)(hw - bo->iegd_seqno) >= 0) {
++         bo->iegd_seqno = 0;
++         return false;
++      }
++      return true;
++   }
++
++   if (id_present) {
++      /* The id is live but bound to a newer queue instance: this BO's
++       * original queue is gone, so its last batch has completed. */
++      bo->iegd_seqno = 0;
++      return false;
++   }
++
++   /* No registration for this id: either the queue was destroyed (=> the
++    * BO's work completed) or it is still live but its page could not be
++    * registered (registry full).  Disambiguate with WAIT_SEQNO(timeout=0):
++    * 0 => completed; -ETIME => still running; any other error (e.g. -EINVAL
++    * for an unknown/destroyed queue) => the queue is gone, so treat as
++    * completed. */
++   int fd = iris_bufmgr_get_fd(bufmgr);
++   struct iegd_wait_seqno args = {
++      .exec_queue_id = bo->iegd_exec_queue_id,
++      .seqno         = bo->iegd_seqno,
++      .timeout_ns    = 0,
++   };
++   int ret = ioctl(fd, IEGD_IOCTL_WAIT_SEQNO, &args);
++   if (ret == 0 || errno != ETIME) {
++      bo->iegd_seqno = 0;
++      return false;
++   }
++   return true;
++}
++
++/**
++ * iegd_bo_wait — block until the BO's in-flight batch completes.
++ *
++ * @timeout_ns  nanosecond timeout; 0 = poll, <0 = wait forever.
++ * Returns 0 on success, -ETIME on timeout, or -errno on error.
++ */
++int
++iegd_bo_wait(struct iris_bo *bo, int64_t timeout_ns)
++{
++   if (!bo->iegd_seqno)
++      return 0;   /* already idle */
++
++   int fd = iris_bufmgr_get_fd(bo->bufmgr);
++   struct iegd_wait_seqno args = {
++      .exec_queue_id = bo->iegd_exec_queue_id,
++      .seqno         = bo->iegd_seqno,
++      .timeout_ns    = timeout_ns,
++   };
++   int ret = ioctl(fd, IEGD_IOCTL_WAIT_SEQNO, &args);
++   if (ret == 0)
++      bo->iegd_seqno = 0;   /* batch retired */
++   return ret == 0 ? 0 : -errno;
++}
++
++/* --------------------------------------------------------------------------
++ * Batch submission
++ * -------------------------------------------------------------------------- */
++
++static enum pipe_reset_status
++iegd_batch_check_for_reset(struct iris_batch *batch)
++{
++   struct iris_screen *screen = batch->screen;
++   int fd = iris_bufmgr_get_fd(screen->bufmgr);
++
++   if (!batch->iegd.exec_queue_id)
++      return PIPE_NO_RESET;
++
++   /* Poll the last submitted seqno with zero timeout to detect hangs. */
++   struct iegd_wait_seqno args = {
++      .exec_queue_id = batch->iegd.exec_queue_id,
++      .seqno         = batch->iegd.last_seqno,
++      .timeout_ns    = 0,
++   };
++
++   int ret = ioctl(fd, IEGD_IOCTL_WAIT_SEQNO, &args);
++   if (ret < 0 && errno == ECANCELED)
++      return PIPE_GUILTY_CONTEXT_RESET;
++
++   return PIPE_NO_RESET;
++}
++
++static bool
++iegd_dep_seqno_complete(struct iris_bufmgr *bufmgr,
++                        uint32_t exec_queue_id,
++                        uint32_t seqno)
++{
++   volatile uint32_t *seqno_va = iris_iegd_find_seqno_page(bufmgr,
++                                                            exec_queue_id);
++   if (!seqno_va)
++      return false;
++
++   return (int32_t)(*seqno_va - seqno) >= 0;
++}
++
++static int
++iegd_batch_submit(struct iris_batch *batch)
++{
++   struct iris_screen *screen = batch->screen;
++   struct iris_bufmgr *bufmgr = screen->bufmgr;
++   int fd = iris_bufmgr_get_fd(screen->bufmgr);
++
++   iris_bo_unmap(batch->bo);
++
++   /* M4: CPU-wait for cross-context fence dependencies (from
++    * iris_fence_await / glWaitSync / eglClientWaitSyncKHR).  Each entry is
++    * an iris_syncobj whose iegd_seqno/exec_queue_id were stamped at the time
++    * the dependency batch was submitted.  Use WAIT_SEQNO instead of
++    * SYNCOBJ_WAIT — no SYNCOBJ ioctls on this branch. */
++   util_dynarray_foreach(&batch->exec_fences, struct iris_batch_fence, ef) {
++      if ((ef->flags & IRIS_BATCH_FENCE_WAIT) && ef->handle) {
++         /* Look up the syncobj through the batch's syncobj dynarray to
++          * get the stored seqno/exec_queue_id. */
++         int n = util_dynarray_num_elements(&batch->syncobjs, struct iris_syncobj *);
++         for (int s = 1; s < n; s++) { /* skip [0] = signal syncobj */
++            struct iris_syncobj *dep =
++               *util_dynarray_element(&batch->syncobjs, struct iris_syncobj *, s);
++            if (dep && dep->handle == ef->handle && dep->iegd_seqno) {
++               if (iegd_dep_seqno_complete(bufmgr, dep->iegd_exec_queue_id,
++                                           dep->iegd_seqno))
++                  break;
++
++               struct iegd_wait_seqno w = {
++                  .exec_queue_id = dep->iegd_exec_queue_id,
++                  .seqno         = dep->iegd_seqno,
++                  .timeout_ns    = 16000000LL, /* 16 ms = 1 frame budget */
++               };
++               ioctl(fd, IEGD_IOCTL_WAIT_SEQNO, &w);
++               break;
++            }
++         }
++      }
++   }
++
++   if (!batch->iegd.exec_queue_id) {
++      DBG("IEGD batch_submit: no exec queue\n");
++      return -EINVAL;
++   }
++
++   /* Build the BO handle list for all BOs referenced by this batch.
++    * Use the BACKING BO handle (iris_get_backing_bo) so imported/shared BOs
++    * use their canonical handle.  Deduplicate: IEGD rejects duplicate handles
++    * in bo_handles with EINVAL. */
++   uint32_t *bo_handles = malloc(batch->exec_count * sizeof(uint32_t));
++   if (!bo_handles)
++      return -ENOMEM;
++
++   unsigned bo_count = 0;
++   for (int i = 0; i < batch->exec_count; i++) {
++      struct iris_bo *bo = iris_get_backing_bo(batch->exec_bos[i]);
++      uint32_t h = bo->gem_handle;
++
++      if (!h)
++         continue;
++
++      /* Deduplicate: skip if already in the list. */
++      bool dup = false;
++      for (unsigned k = 0; k < bo_count; k++) {
++         if (bo_handles[k] == h) { dup = true; break; }
++      }
++      if (!dup)
++         bo_handles[bo_count++] = h;
++   }
++
++   if (bo_count == 0) {
++      /* No real BOs to submit — batch has no GPU work; just release refs.
++       * Leave existing iegd_seqno values untouched on the backing BOs:
++       * a prior batch may still be in flight for those BOs. */
++      for (int i = 0; i < batch->exec_count; i++) {
++         batch->exec_bos[i]->index = -1;
++         iris_bo_unreference(batch->exec_bos[i]);
++      }
++      free(bo_handles);
++      return 0;
++   }
++   /* The batch buffer is always exec_bos[0] for iris.
++    * Use its real handle (guaranteed non-zero/non-dummy since we allocated
++    * the batch BO via alloc_fresh_bo → gem_vm_bind). */
++   uint32_t batch_handle = iris_get_backing_bo(batch->exec_bos[0])->gem_handle;
++
++   /* Collect producer in-fences from imported BOs sampled by this batch.
++    * Each names a producer seqno page (device-global handle) plus the
++    * completion value; the kernel CPU-blocks this submit until the producer
++    * completes, replacing the old compositor-side CPU spin-poll.  Dedupe by
++    * (handle,value); cap at IEGD_EXEC_MAX_FENCES. */
++   struct iegd_exec_fence fences[IEGD_EXEC_MAX_FENCES];
++   uint32_t num_fences = 0;
++   for (int i = 0; i < batch->exec_count && num_fences < IEGD_EXEC_MAX_FENCES; i++) {
++      struct iris_bo *wbo = iris_get_backing_bo(batch->exec_bos[i]);
++      if (!wbo->iegd_wait_seqno_global_handle || !wbo->iegd_wait_seqno_value)
++         continue;
++
++      bool dup = false;
++      for (uint32_t k = 0; k < num_fences; k++) {
++         if (fences[k].seqno_global_handle == wbo->iegd_wait_seqno_global_handle &&
++             fences[k].seqno_value == wbo->iegd_wait_seqno_value) {
++            dup = true;
++            break;
++         }
++      }
++      if (dup)
++         continue;
++
++      fences[num_fences].seqno_global_handle = wbo->iegd_wait_seqno_global_handle;
++      fences[num_fences].seqno_value         = wbo->iegd_wait_seqno_value;
++      num_fences++;
++   }
++
++   struct iegd_exec_batchbuffer args = {
++      .batch_handles      = (uint64_t)(uintptr_t)&batch_handle,
++      .num_batchbuffers   = 1,
++      .exec_queue_id      = batch->iegd.exec_queue_id,
++      .gpuvm_handles      = (uint64_t)(uintptr_t)bo_handles,
++      .gpuvm_handle_count = bo_count,
++      .fences             = num_fences ? (uint64_t)(uintptr_t)fences : 0,
++      .num_fences         = num_fences,
++      /* A timed-out in-fence fails the ioctl with -ETIME by default.  The
++       * compositor must keep presenting other clients' buffers when one
++       * client's rendering is late, so tolerate the timeout and submit
++       * anyway.  Set only with fences: kernels built without
++       * IEGD_ENABLE_OPENGL_FEATURES reject any flag. */
++      .flags              = num_fences ? IEGD_EXEC_NOERROR_ON_FENCE_TIMEOUT : 0,
++      /* out_syncobj_handle removed: kernel no longer signals a syncobj;
++       * seqno-page polling replaces it for all completion detection. */
++   };
++
++   int ret = ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &args);
++   if (ret != 0) {
++      ret = -errno;
++      fprintf(stderr, "IEGD_IOCTL_EXEC_BATCHBUFFER failed: %s (errno=%d) exec_queue=%u bo_count=%u\n",
++              strerror(-ret), -ret, args.exec_queue_id, bo_count);
++      DBG("IEGD_IOCTL_EXEC_BATCHBUFFER failed: %s\n", strerror(-ret));
++      free(bo_handles);
++      for (int i = 0; i < batch->exec_count; i++) {
++         batch->exec_bos[i]->index = -1;
++         iris_bo_unreference(batch->exec_bos[i]);
++      }
++      return ret;
++   }
++
++   uint32_t new_seqno     = args.seqno;
++   uint32_t exec_queue_id = batch->iegd.exec_queue_id;
++   batch->iegd.last_seqno = new_seqno;
++   free(bo_handles);
++
++   /* M2: Wire the seqno into the batch's signal syncobj so iris_fence_finish,
++    * iris_fine_fence_signaled, and clear_stale_syncobjs all work via
++    * iris_wait_syncobj → seqno_page + WAIT_SEQNO.  No SYNCOBJ ioctl needed. */
++   struct iris_syncobj *sig = iris_batch_get_signal_syncobj(batch);
++   if (sig) {
++      sig->iegd_exec_queue_id = exec_queue_id;
++      sig->iegd_seqno         = new_seqno;
++   }
++
++   /* M2: Stamp each submitted BO as in-flight.  iegd_bo_is_busy() will clear
++    * the seqno via seqno_page (zero syscall) or WAIT_SEQNO(0) (fallback)
++    * before the BO is reused.  No 1-frame throttle needed: the seqno page
++    * provides lazy per-BO completion tracking across an unbounded pipeline. */
++   for (int i = 0; i < batch->exec_count; i++) {
++      struct iris_bo *bo   = batch->exec_bos[i];
++      struct iris_bo *real = iris_get_backing_bo(bo);
++
++      if (real->gem_handle) {
++         real->iegd_seqno         = new_seqno;
++         real->iegd_exec_queue_id = exec_queue_id;
++         real->iegd_seqno_global_handle = batch->iegd.seqno_global_handle;
++         real->idle               = false;
++      }
++      bo->index = -1;
++      iris_bo_unreference(bo);
++   }
++
++   return 0;
++}
++
++/* --------------------------------------------------------------------------
++ * Backend vtable
++ * -------------------------------------------------------------------------- */
++
++static const struct iris_kmd_backend iegd_backend = {
++   .gem_create            = iegd_gem_create,
++   .gem_create_userptr    = NULL,   /* not supported */
++   .gem_close             = iegd_gem_close,
++   .bo_madvise            = iegd_bo_madvise,
++   .bo_set_caching        = iegd_bo_set_caching,
++   .gem_mmap              = iegd_gem_mmap,
++   .batch_check_for_reset = iegd_batch_check_for_reset,
++   .batch_submit          = iegd_batch_submit,
++   .gem_vm_bind           = iegd_gem_vm_bind,
++   .gem_vm_unbind         = iegd_gem_vm_unbind,
++};
++
++const struct iris_kmd_backend *
++iegd_get_backend(void)
++{
++   return &iegd_backend;
++}
+diff --git a/src/gallium/drivers/iris/iris_batch.c b/src/gallium/drivers/iris/iris_batch.c
+index dcda690efbb..edc63756d64 100644
+--- a/src/gallium/drivers/iris/iris_batch.c
++++ b/src/gallium/drivers/iris/iris_batch.c
+@@ -26,6 +26,7 @@
+ #include "iris_utrace.h"
+ #include "i915/iris_batch.h"
+ #include "xe/iris_batch.h"
++#include "iegd/iris_batch.h"
+ 
+ #include "common/intel_aux_map.h"
+ #include "intel/common/intel_gem.h"
+@@ -261,6 +262,9 @@ iris_init_batches(struct iris_context *ice)
+    case INTEL_KMD_TYPE_XE:
+       iris_xe_init_batches(ice);
+       break;
++   case INTEL_KMD_TYPE_IEGD:
++      iris_iegd_init_batches(ice);
++      break;
+    default:
+       UNREACHABLE("missing");
+    }
+@@ -520,6 +524,9 @@ iris_batch_free(const struct iris_context *ice, struct iris_batch *batch)
+    case INTEL_KMD_TYPE_XE:
+       iris_xe_destroy_batch(batch);
+       break;
++   case INTEL_KMD_TYPE_IEGD:
++      iris_iegd_destroy_batch(batch);
++      break;
+    default:
+       UNREACHABLE("missing");
+    }
+@@ -697,6 +704,8 @@ replace_kernel_ctx(struct iris_batch *batch)
+       return iris_i915_replace_batch(batch);
+    case INTEL_KMD_TYPE_XE:
+       return iris_xe_replace_batch(batch);
++   case INTEL_KMD_TYPE_IEGD:
++      return iris_iegd_replace_batch(batch);
+    default:
+       UNREACHABLE("missing");
+       return false;
+diff --git a/src/gallium/drivers/iris/iris_batch.h b/src/gallium/drivers/iris/iris_batch.h
+index d774e47b9be..e8d2dbc078c 100644
+--- a/src/gallium/drivers/iris/iris_batch.h
++++ b/src/gallium/drivers/iris/iris_batch.h
+@@ -86,6 +86,16 @@ struct iris_batch {
+       struct {
+          uint32_t exec_queue_id;
+       } xe;
++      struct {
++         uint32_t exec_queue_id;
++         uint32_t last_seqno;  /**< seqno from last EXEC_BATCHBUFFER */
++         /** mmap'd VA of seqno page (lockless busy check); NULL if unavailable */
++         volatile uint32_t *seqno_page_va;
++         /** BO handle for munmap bookkeeping */
++         uint32_t seqno_bo_handle;
++         /** Device-global handle for the seqno page BO (cross-process import). */
++         uint32_t seqno_global_handle;
++      } iegd;
+    };
+ 
+    /** A list of all BOs referenced by this batch */
+diff --git a/src/gallium/drivers/iris/iris_bufmgr.c b/src/gallium/drivers/iris/iris_bufmgr.c
+index a2020239c82..5f9a56fbe12 100644
+--- a/src/gallium/drivers/iris/iris_bufmgr.c
++++ b/src/gallium/drivers/iris/iris_bufmgr.c
+@@ -51,6 +51,7 @@
+ #include "iris_kmd_backend.h"
+ #include "i915/iris_bufmgr.h"
+ #include "xe/iris_bufmgr.h"
++#include "iegd_ioctl.h"
+ 
+ #include <xf86drm.h>
+ 
+@@ -224,6 +225,21 @@ struct iris_bufmgr {
+ 
+    struct iris_bo *dummy_aux_bo;
+    struct iris_bo *mem_fence_bo;
++
++   /**
++    * IEGD: per-exec-queue seqno page registry for zero-syscall busy checks.
++    *
++    * Each entry holds the mmap'd VA of a 1-page WB BO whose first u32 word
++    * is updated by the kernel (fence_signal_locked) with the last completed
++    * seqno for that exec queue.  iegd_bo_is_busy() reads this directly
++    * instead of issuing IEGD_IOCTL_WAIT_SEQNO(timeout=0).
++    */
++   struct {
++      uint32_t          exec_queue_id;
++      uint32_t          global_handle;
++      volatile uint32_t *va;
++   } iegd_seqno_pages[8];
++   uint32_t iegd_seqno_page_count;
+ };
+ 
+ static simple_mtx_t global_bufmgr_list_mutex = SIMPLE_MTX_INITIALIZER;
+@@ -576,6 +592,71 @@ iris_bo_busy_syncobj(struct iris_bo *bo)
+    return iris_bo_wait_syncobj(bo, 0) == -ETIME;
+ }
+ 
++/* -----------------------------------------------------------------------
++ * IEGD: zero-syscall seqno page registry
++ * ----------------------------------------------------------------------- */
++
++void
++iris_iegd_register_seqno_page(struct iris_bufmgr *bufmgr,
++                               uint32_t exec_queue_id,
++                               uint32_t global_handle,
++                               volatile uint32_t *va)
++{
++   uint32_t i = bufmgr->iegd_seqno_page_count;
++   if (i < ARRAY_SIZE(bufmgr->iegd_seqno_pages)) {
++      bufmgr->iegd_seqno_pages[i].exec_queue_id = exec_queue_id;
++      bufmgr->iegd_seqno_pages[i].global_handle = global_handle;
++      bufmgr->iegd_seqno_pages[i].va            = va;
++      bufmgr->iegd_seqno_page_count++;
++   }
++}
++
++void
++iris_iegd_unregister_seqno_page(struct iris_bufmgr *bufmgr,
++                                 uint32_t exec_queue_id)
++{
++   for (uint32_t i = 0; i < bufmgr->iegd_seqno_page_count; i++) {
++      if (bufmgr->iegd_seqno_pages[i].exec_queue_id == exec_queue_id) {
++         bufmgr->iegd_seqno_pages[i] =
++            bufmgr->iegd_seqno_pages[--bufmgr->iegd_seqno_page_count];
++         return;
++      }
++   }
++}
++
++volatile uint32_t *
++iris_iegd_find_seqno_page(struct iris_bufmgr *bufmgr, uint32_t exec_queue_id)
++{
++   for (uint32_t i = 0; i < bufmgr->iegd_seqno_page_count; i++) {
++      if (bufmgr->iegd_seqno_pages[i].exec_queue_id == exec_queue_id)
++         return bufmgr->iegd_seqno_pages[i].va;
++   }
++   return NULL;
++}
++
++/* Like iris_iegd_find_seqno_page(), but validates that the registered page
++ * belongs to the same exec-queue *instance* the BO was submitted on, using
++ * the unique per-instance global_handle.  Returns the page VA only on an
++ * exact match.  *id_present reports whether exec_queue_id is registered at
++ * all: id_present && NULL return means the id was reused by a newer queue
++ * instance (the BO's original queue is gone, so its work has completed). */
++volatile uint32_t *
++iris_iegd_find_seqno_page_checked(struct iris_bufmgr *bufmgr,
++                                  uint32_t exec_queue_id,
++                                  uint32_t global_handle,
++                                  bool *id_present)
++{
++   *id_present = false;
++   for (uint32_t i = 0; i < bufmgr->iegd_seqno_page_count; i++) {
++      if (bufmgr->iegd_seqno_pages[i].exec_queue_id == exec_queue_id) {
++         *id_present = true;
++         return bufmgr->iegd_seqno_pages[i].global_handle == global_handle ?
++                bufmgr->iegd_seqno_pages[i].va : NULL;
++      }
++   }
++   return NULL;
++}
++
+ bool
+ iris_bo_busy(struct iris_bo *bo)
+ {
+@@ -591,6 +672,9 @@ iris_bo_busy(struct iris_bo *bo)
+    case INTEL_KMD_TYPE_XE:
+       busy = iris_bo_busy_syncobj(bo);
+       break;
++   case INTEL_KMD_TYPE_IEGD:
++      busy = iegd_bo_is_busy(bo);
++      break;
+    default:
+       UNREACHABLE("missing");
+       busy = true;
+@@ -934,6 +1018,11 @@ zero_bo(struct iris_bufmgr *bufmgr,
+       return false;
+    }
+ 
++   /* A non-mappable BO (mmap_mode NONE, e.g. a compressed/scanout import on
++    * integrated) can't be CPU-zeroed; fall back to a fresh kernel-zeroed BO. */
++   if (iris_get_backing_bo(bo)->real.mmap_mode == IRIS_MMAP_NONE)
++      return false;
++
+    void *map = iris_bo_map(NULL, bo, MAP_WRITE | MAP_RAW);
+    if (!map)
+       return false;
+@@ -1294,6 +1383,10 @@ iris_bo_alloc(struct iris_bufmgr *bufmgr,
+    }
+ 
+    if (bo->address == 0ull && !(flags & BO_ALLOC_NO_VMA)) {
++      /* Standard path for all KMD types including IEGD:
++       * iris assigns GPU VA from its vma_heap (ensuring correct memory zone
++       * placement), then gem_vm_bind binds the BO at that VA.  For IEGD,
++       * gem_vm_bind calls IEGD_IOCTL_BIND_GPUVM to map the BO at that VA. */
+       simple_mtx_lock(&bufmgr->lock);
+       bo->address = vma_alloc(bufmgr, memzone, bo->size, alignment);
+       simple_mtx_unlock(&bufmgr->lock);
+@@ -1333,6 +1426,7 @@ iris_bo_alloc(struct iris_bufmgr *bufmgr,
+ err_vm_alloc:
+    simple_mtx_lock(&bufmgr->lock);
+    vma_free(bufmgr, bo->address, bo->size);
++   bo->address = 0;   /* prevent double vma_free in bo_close → gem_vm_unbind */
+    simple_mtx_unlock(&bufmgr->lock);
+ err_free:
+    simple_mtx_lock(&bufmgr->lock);
+@@ -1651,8 +1745,10 @@ cleanup_bo_cache(struct iris_bufmgr *bufmgr, time_t time)
+    }
+ 
+    list_for_each_entry_safe(struct iris_bo, bo, &bufmgr->zombie_list, head) {
+-      /* Stop once we reach a busy BO - all others past this point were
+-       * freed more recently so are likely also busy.
++      /* Stop once we reach a busy BO — all BOs after it were freed later and
++       * are therefore also still busy.  On IEGD a freed BO whose exec queue
++       * has been destroyed reports idle (see iegd_bo_is_busy), so stale BOs
++       * never strand the list here.
+        */
+       if (!bo->idle && iris_bo_busy(bo))
+          break;
+@@ -1841,6 +1937,9 @@ iris_bo_wait(struct iris_bo *bo, int64_t timeout_ns)
+    case INTEL_KMD_TYPE_XE:
+       ret = iris_bo_wait_syncobj(bo, timeout_ns);
+       break;
++   case INTEL_KMD_TYPE_IEGD:
++      ret = iegd_bo_wait(bo, timeout_ns);
++      break;
+    default:
+       UNREACHABLE("missing");
+       ret = -1;
+@@ -1872,6 +1971,9 @@ iris_bufmgr_destroy_global_vm(struct iris_bufmgr *bufmgr)
+       intel_bind_timeline_finish(&bufmgr->bind_timeline, bufmgr->fd);
+       iris_xe_destroy_global_vm(bufmgr);
+       break;
++   case INTEL_KMD_TYPE_IEGD:
++      /* PPGTT is per-context in IEGD; nothing global to destroy. */
++      break;
+    default:
+       UNREACHABLE("missing");
+    }
+@@ -2083,6 +2185,133 @@ err_free:
+    return NULL;
+ }
+ 
++/**
++ * Import an IEGD scanout BO (allocated with IEGD_ALLOC_GLOBAL) into this
++ * iris bufmgr context so that iris can render into it directly.
++ *
++ * Unlike DMA-BUF import, IEGD uses device-global handles for cross-context
++ * sharing.  Import the pages without a kernel VMA, then allocate and bind the
++ * GPU VA through the normal iris VM-bind path.
++ *
++ * @param bufmgr       iris buffer manager (IEGD backend)
++ * @param global_handle The IEGD_ALLOC_GLOBAL handle from the display fd
++ * @param size         BO size in bytes (stride * aligned_height)
++ * @param modifier     DRM modifier matching the BO's tiling; only
++ *                     IEGD_FORMAT_MOD_TILE64_XE2 selects the flat-CCS
++ *                     compressed scanout heap, otherwise the BO is treated
++ *                     as uncompressed system memory
++ * @param name         Debug label
++ * @return iris_bo ready for use as a render target, or NULL on failure
++ */
++struct iris_bo *
++iris_bo_import_iegd_global(struct iris_bufmgr *bufmgr,
++                            uint32_t global_handle,
++                            uint64_t size,
++                            const uint64_t modifier,
++                            const char *name)
++{
++   assert(iris_bufmgr_get_device_info(bufmgr)->kmd_type == INTEL_KMD_TYPE_IEGD);
++
++   int fd = iris_bufmgr_get_fd(bufmgr);
++
++   /* Align size to page boundary. */
++   size = (size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
++
++   simple_mtx_lock(&bufmgr->lock);
++
++   /* Import pages only; iris allocates and binds the GPU VA below. */
++   struct iegd_import_gpuvm import = {
++      .global_handle = global_handle,
++      .flags = IEGD_BIND_NO_VA,
++   };
++   if (ioctl(fd, IEGD_IOCTL_IMPORT_GPUVM, &import) != 0) {
++      DBG("IEGD_IOCTL_IMPORT_GPUVM(global=0x%x): %s\n",
++          global_handle, strerror(errno));
++      simple_mtx_unlock(&bufmgr->lock);
++      return NULL;
++   }
++
++   /* Check if this handle already exists in the table (duplicate import). */
++   struct iris_bo *bo = find_and_ref_external_bo(bufmgr->handle_table,
++                                                  import.handle);
++   if (bo) {
++      /* Already present — free the extra kernel handle. */
++      struct iegd_close_gpuvm h = { .handle = import.handle };
++      ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &h);
++      simple_mtx_unlock(&bufmgr->lock);
++      return bo;
++   }
++
++   bo = bo_calloc();
++   if (!bo) {
++      struct iegd_close_gpuvm h = { .handle = import.handle };
++      ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &h);
++      simple_mtx_unlock(&bufmgr->lock);
++      return NULL;
++   }
++
++   p_atomic_set(&bo->refcount, 1);
++   bo->size             = size;
++   bo->bufmgr           = bufmgr;
++   bo->name             = name;
++   bo->index            = -1;
++   bo->idle             = true;
++   bo->gem_handle       = import.handle;
++   bo->real.reusable    = false;
++   bo->real.imported    = true;
++   /* When modifier is IEGD_FORMAT_MOD_TILE64_XE2, this BO is a flat-CCS
++    * compressed display target read by the IEGD display engine, so mirror
++    * the xe dmabuf-import policy for the LNL CCS modifier: the
++    * _COMPRESSED_SCANOUT heap keeps it uncached (display reads scanout
++    * memory bypassing the LLC, so cached render writes must not linger) and
++    * marks it as flat-CCS compressed, matching the COMP_EN scanout PAT the
++    * wl_iegd loader allocates it with (TILE64_XE2 render compression).
++    * Otherwise the allocation fell back to an uncompressed BO, so use the
++    * plain cached-coherent heap instead.
++    * Compressed BOs are never CPU-mapped (heap_to_mmap_mode() returns
++    * IRIS_MMAP_NONE for the compressed heaps), and, like every prime/dmabuf
++    * import, iris does not map this one — so mmap_mode is IRIS_MMAP_NONE. */
++   bo->real.mmap_mode   = IRIS_MMAP_NONE;
++   if (modifier == IEGD_FORMAT_MOD_TILE64_XE2)
++      bo->real.heap     = IRIS_HEAP_SYSTEM_MEMORY_UNCACHED_COMPRESSED_SCANOUT;
++   else
++      bo->real.heap     = IRIS_HEAP_SYSTEM_MEMORY_CACHED_COHERENT;
++   bo->real.prime_fd    = -1;
++   /* Mark as a scanout BO: this buffer is read by the IEGD display engine,
++    * so iris must treat it like a GBM_BO_USE_SCANOUT buffer — display-coherent
++    * caching and the appropriate end-of-batch flushes.  Without this the
++    * display can intermittently see stale render data. */
++   bo->real.scanout     = true;
++
++   uint64_t alignment = 64 * 1024;
++   bo->address = vma_alloc(bufmgr, IRIS_MEMZONE_OTHER, bo->size, alignment);
++   if (bo->address == 0ull)
++      goto err_vm_alloc;
++
++   if (!bufmgr->kmd_backend->gem_vm_bind(bo, 0))
++      goto err_vm_alloc;
++
++   _mesa_hash_table_insert(bufmgr->handle_table, &bo->gem_handle, bo);
++
++   simple_mtx_unlock(&bufmgr->lock);
++
++   DBG("iris_bo_import_iegd: global=0x%x handle=0x%x addr=0x%"PRIx64
++       " size=%"PRIu64"\n",
++       global_handle, import.handle, bo->address, size);
++
++   return bo;
++
++err_vm_alloc:
++   if (bo->address)
++      vma_free(bufmgr, bo->address, bo->size);
++   bo->address = 0;
++   struct iegd_close_gpuvm h = { .handle = import.handle };
++   ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &h);
++   bo_free(bo);
++   simple_mtx_unlock(&bufmgr->lock);
++   return NULL;
++}
++
+ static void
+ iris_bo_mark_exported_locked(struct iris_bo *bo)
+ {
+@@ -2391,6 +2620,10 @@ iris_bufmgr_init_global_vm(struct iris_bufmgr *bufmgr)
+       bufmgr->use_global_vm = iris_xe_init_global_vm(bufmgr, &bufmgr->global_vm_id);
+       /* Xe requires VM */
+       return bufmgr->use_global_vm;
++   case INTEL_KMD_TYPE_IEGD:
++      /* IEGD manages PPGTT per-context; no global VM needed. */
++      bufmgr->use_global_vm = false;
++      return true;
+    default:
+       UNREACHABLE("missing");
+       return false;
+diff --git a/src/gallium/drivers/iris/iris_bufmgr.h b/src/gallium/drivers/iris/iris_bufmgr.h
+index 1334086fcd0..50db87dd0e7 100644
+--- a/src/gallium/drivers/iris/iris_bufmgr.h
++++ b/src/gallium/drivers/iris/iris_bufmgr.h
+@@ -305,6 +305,36 @@ struct iris_bo {
+     */
+    bool idle;
+ 
++   /**
++    * IEGD async seqno tracking.
++    *
++    * After async batch submission, iegd_seqno is set to the seqno returned
++    * by IEGD_IOCTL_EXEC_BATCHBUFFER.  Zero means the BO is idle (no
++    * in-flight batch).  iris_bo_busy/wait poll or block via WAIT_SEQNO
++    * rather than blocking in batch_submit.
++    */
++   uint32_t iegd_seqno;
++   uint32_t iegd_exec_queue_id;
++   /* Device-global handle of the render exec queue's seqno page BO.  Stamped
++    * at submit time so the EGL/Wayland layer can send wl_iegd.bind_seqno_page
++    * and let the compositor poll GPU completion for this queue. */
++   uint32_t iegd_seqno_global_handle;
++
++   /**
++    * IEGD producer in-fence for imported (cross-process) BOs.
++    *
++    * Non-zero @iegd_wait_seqno_global_handle names the device-global seqno
++    * page of the process that produced this BO.  When a batch samples this
++    * BO, batch_submit adds an iegd_exec_fence so the kernel CPU-blocks the
++    * submit until that producer reaches @iegd_wait_seqno_value.  Zero on
++    * locally-produced BOs.
++    */
++   uint32_t iegd_wait_seqno_global_handle;
++   uint32_t iegd_wait_seqno_value;
++
++   /** DEBUG: set when this BO was imported from an IEGD global handle. */
++   bool iegd_imported;
++
+    /** Was this buffer zeroed at allocation time? */
+    bool zeroed;
+ 
+@@ -565,6 +595,22 @@ void iris_bo_mark_exported(struct iris_bo *bo);
+  */
+ bool iris_bo_busy(struct iris_bo *bo);
+ 
++/* IEGD: zero-syscall seqno page registry.  Call register/unregister from
++ * iris_iegd_init_batches / iris_iegd_destroy_batch respectively.  find is
++ * called from iegd_bo_is_busy for the lockless completion check. */
++void iris_iegd_register_seqno_page(struct iris_bufmgr *bufmgr,
++                                    uint32_t exec_queue_id,
++                                    uint32_t global_handle,
++                                    volatile uint32_t *va);
++void iris_iegd_unregister_seqno_page(struct iris_bufmgr *bufmgr,
++                                      uint32_t exec_queue_id);
++volatile uint32_t *iris_iegd_find_seqno_page(struct iris_bufmgr *bufmgr,
++                                              uint32_t exec_queue_id);
++volatile uint32_t *iris_iegd_find_seqno_page_checked(struct iris_bufmgr *bufmgr,
++                                                     uint32_t exec_queue_id,
++                                                     uint32_t global_handle,
++                                                     bool *id_present);
++
+ struct iris_bufmgr *iris_bufmgr_get_for_fd(int fd, bool bo_reuse);
+ int iris_bufmgr_get_fd(struct iris_bufmgr *bufmgr);
+ 
+@@ -582,6 +628,17 @@ int iris_bo_export_dmabuf(struct iris_bo *bo, int *prime_fd);
+ struct iris_bo *iris_bo_import_dmabuf(struct iris_bufmgr *bufmgr, int prime_fd,
+                                       const uint64_t modifier, unsigned flags);
+ 
++/**
++ * Import an IEGD scanout BO (allocated with IEGD_ALLOC_GLOBAL) into the
++ * iris context so it can be used as a render target.  IEGD-only; does not
++ * use DMA-BUF.
++ */
++struct iris_bo *iris_bo_import_iegd_global(struct iris_bufmgr *bufmgr,
++                                            uint32_t global_handle,
++                                            uint64_t size,
++                                            const uint64_t modifier,
++                                            const char *name);
++
+ /**
+  * Exports a bo as a GEM handle into a given DRM file descriptor
+  * \param bo Buffer to export
+diff --git a/src/gallium/drivers/iris/iris_fence.c b/src/gallium/drivers/iris/iris_fence.c
+index aa32e22208e..419a651ffa6 100644
+--- a/src/gallium/drivers/iris/iris_fence.c
++++ b/src/gallium/drivers/iris/iris_fence.c
+@@ -11,12 +11,17 @@
+ #include "util/u_debug.h"
+ #include "util/u_inlines.h"
+ #include "intel/common/intel_gem.h"
++#include "intel/dev/intel_kmd.h"
++
++#include <stdatomic.h>
+ 
+ #include "iris_batch.h"
+ #include "iris_bufmgr.h"
+ #include "iris_context.h"
+ #include "iris_fence.h"
+ #include "iris_screen.h"
++#include "iris_kmd_backend.h"
++#include "iegd_ioctl.h"
+ 
+ static uint32_t
+ gem_syncobj_create(int fd, uint32_t flags)
+@@ -52,8 +57,18 @@ iris_create_syncobj(struct iris_bufmgr *bufmgr)
+    if (!syncobj)
+       return NULL;
+ 
+-   syncobj->handle = gem_syncobj_create(fd, 0);
+-   assert(syncobj->handle);
++   const struct intel_device_info *devinfo = iris_bufmgr_get_device_info(bufmgr);
++   if (devinfo->kmd_type == INTEL_KMD_TYPE_IEGD) {
++      /* M1: pure-CPU syncobj for IEGD — no kernel object, no ioctl.
++       * seqno/exec_queue_id are stamped in iegd_batch_submit() after
++       * EXEC_BATCHBUFFER returns, and cleared by iris_wait_syncobj(). */
++      syncobj->handle          = 0;
++      syncobj->iegd_seqno      = 0;
++      syncobj->iegd_exec_queue_id = 0;
++   } else {
++      syncobj->handle = gem_syncobj_create(fd, 0);
++      assert(syncobj->handle);
++   }
+ 
+    pipe_reference_init(&syncobj->ref, 1);
+ 
+@@ -63,24 +78,31 @@ iris_create_syncobj(struct iris_bufmgr *bufmgr)
+ void
+ iris_syncobj_destroy(struct iris_bufmgr *bufmgr, struct iris_syncobj *syncobj)
+ {
+-   int fd = iris_bufmgr_get_fd(bufmgr);
+-   gem_syncobj_destroy(fd, syncobj->handle);
++   const struct intel_device_info *devinfo = iris_bufmgr_get_device_info(bufmgr);
++   if (devinfo->kmd_type != INTEL_KMD_TYPE_IEGD) {
++      int fd = iris_bufmgr_get_fd(bufmgr);
++      gem_syncobj_destroy(fd, syncobj->handle);
++   }
++   /* IEGD: no kernel object to destroy — just free the CPU struct. */
+    free(syncobj);
+ }
+ 
+ void
+ iris_syncobj_signal(struct iris_bufmgr *bufmgr, struct iris_syncobj *syncobj)
+ {
++   const struct intel_device_info *devinfo = iris_bufmgr_get_device_info(bufmgr);
++   if (devinfo->kmd_type == INTEL_KMD_TYPE_IEGD) {
++      /* M1: signal = mark idle (seqno = 0). */
++      syncobj->iegd_seqno = 0;
++      return;
++   }
+    int fd = iris_bufmgr_get_fd(bufmgr);
+    struct drm_syncobj_array args = {
+       .handles = (uintptr_t)&syncobj->handle,
+       .count_handles = 1,
+    };
+-
+-   if (intel_ioctl(fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &args)) {
+-      fprintf(stderr, "failed to signal syncobj %"PRIu32"\n",
+-              syncobj->handle);
+-   }
++   if (intel_ioctl(fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &args))
++      fprintf(stderr, "failed to signal syncobj %"PRIu32"\n", syncobj->handle);
+ }
+ 
+ /**
+@@ -199,8 +221,34 @@ iris_wait_syncobj(struct iris_bufmgr *bufmgr,
+    if (!syncobj)
+       return false;
+ 
+-   int fd = iris_bufmgr_get_fd(bufmgr);
++   const struct intel_device_info *devinfo = iris_bufmgr_get_device_info(bufmgr);
++   if (devinfo->kmd_type == INTEL_KMD_TYPE_IEGD) {
++      /* M1: seqno=0 means already idle (never submitted or already retired). */
++      if (!syncobj->iegd_seqno)
++         return true;
++      /* Zero-syscall fast path: read the seqno_page VA registered for this
++       * exec queue.  If the page shows the seqno has been retired, clear it
++       * and return immediately without any kernel call. */
++      volatile uint32_t *page = iris_iegd_find_seqno_page(bufmgr,
++                                                           syncobj->iegd_exec_queue_id);
++      if (page && (int32_t)(*page - syncobj->iegd_seqno) >= 0) {
++         syncobj->iegd_seqno = 0;
++         return true;
++      }
++      /* Blocking fallback: WAIT_SEQNO ioctl. */
++      int fd = iris_bufmgr_get_fd(bufmgr);
++      struct iegd_wait_seqno args = {
++         .exec_queue_id = syncobj->iegd_exec_queue_id,
++         .seqno         = syncobj->iegd_seqno,
++         .timeout_ns    = timeout_nsec,
++      };
++      bool done = (ioctl(fd, IEGD_IOCTL_WAIT_SEQNO, &args) == 0);
++      if (done)
++         syncobj->iegd_seqno = 0;
++      return done;
++   }
+ 
++   int fd = iris_bufmgr_get_fd(bufmgr);
+    struct drm_syncobj_wait args = {
+       .handles = (uintptr_t)&syncobj->handle,
+       .count_handles = 1,
+@@ -435,6 +483,19 @@ iris_fence_finish(struct pipe_screen *p_screen,
+    if (handle_count == 0)
+       return true;
+ 
++   /* IEGD: use per-fine-fence WAIT_SEQNO calls instead of DRM syncobj wait. */
++   if (iris_bufmgr_get_device_info(screen->bufmgr)->kmd_type == INTEL_KMD_TYPE_IEGD) {
++      int64_t abs_timeout = rel2abs(timeout);
++      for (unsigned i = 0; i < ARRAY_SIZE(fence->fine); i++) {
++         struct iris_fine_fence *fine = fence->fine[i];
++         if (iris_fine_fence_signaled(fine))
++            continue;
++         if (!iris_wait_syncobj(screen->bufmgr, fine->syncobj, abs_timeout))
++            return false;
++      }
++      return true;
++   }
++
+    struct drm_syncobj_wait args = {
+       .handles = (uintptr_t)handles,
+       .count_handles = handle_count,
+@@ -511,6 +572,9 @@ iris_fence_get_fd(struct pipe_screen *p_screen,
+        * and so we didn't bother to record them.  But we're being asked to
+        * export such a fence.  So export a dummy already-signalled syncobj.
+        */
++      if (iris_bufmgr_get_device_info(screen->bufmgr)->kmd_type == INTEL_KMD_TYPE_IEGD)
++         return -1;  /* IEGD has no DRM syncobjs; nothing to export */
++
+       struct drm_syncobj_handle args = {
+          .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, .fd = -1,
+       };
+@@ -538,6 +602,11 @@ iris_fence_create_fd(struct pipe_context *ctx,
+    };
+ 
+    if (type == PIPE_FD_TYPE_NATIVE_SYNC) {
++      /* IEGD has no DRM syncobjs; native sync import is not supported. */
++      if (iris_bufmgr_get_device_info(screen->bufmgr)->kmd_type == INTEL_KMD_TYPE_IEGD) {
++         *out = NULL;
++         return;
++      }
+       args.flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE;
+       args.handle = gem_syncobj_create(screen->fd, DRM_SYNCOBJ_CREATE_SIGNALED);
+    }
+diff --git a/src/gallium/drivers/iris/iris_fence.h b/src/gallium/drivers/iris/iris_fence.h
+index 74c2302a000..2b8fc66e7dc 100644
+--- a/src/gallium/drivers/iris/iris_fence.h
++++ b/src/gallium/drivers/iris/iris_fence.h
+@@ -18,6 +18,10 @@ struct iris_bufmgr;
+ struct iris_syncobj {
+    struct pipe_reference ref;
+    uint32_t handle;
++   /** IEGD: seqno stamped at batch submit; 0 = idle/not submitted. */
++   uint32_t iegd_seqno;
++   /** IEGD: exec_queue_id for WAIT_SEQNO and seqno_page lookup. */
++   uint32_t iegd_exec_queue_id;
+ };
+ 
+ struct iris_syncobj *iris_create_syncobj(struct iris_bufmgr *bufmgr);
+diff --git a/src/gallium/drivers/iris/iris_kmd_backend.c b/src/gallium/drivers/iris/iris_kmd_backend.c
+index dfeba5c1814..a7184133533 100644
+--- a/src/gallium/drivers/iris/iris_kmd_backend.c
++++ b/src/gallium/drivers/iris/iris_kmd_backend.c
+@@ -15,6 +15,8 @@ iris_kmd_backend_get(enum intel_kmd_type type)
+       return i915_get_backend();
+    case INTEL_KMD_TYPE_XE:
+       return xe_get_backend();
++   case INTEL_KMD_TYPE_IEGD:
++      return iegd_get_backend();
+    default:
+       return NULL;
+    }
+diff --git a/src/gallium/drivers/iris/iris_kmd_backend.h b/src/gallium/drivers/iris/iris_kmd_backend.h
+index 1d10d1725eb..28f7e65a227 100644
+--- a/src/gallium/drivers/iris/iris_kmd_backend.h
++++ b/src/gallium/drivers/iris/iris_kmd_backend.h
+@@ -40,3 +40,42 @@ iris_kmd_backend_get(enum intel_kmd_type type);
+ /* Internal functions, should not be called */
+ const struct iris_kmd_backend *i915_get_backend(void);
+ const struct iris_kmd_backend *xe_get_backend(void);
++const struct iris_kmd_backend *iegd_get_backend(void);
++
++/**
++ * IEGD per-BO async fence helpers.
++ *
++ * iegd_bo_is_busy() polls WAIT_SEQNO with timeout=0; returns true if the
++ * GPU has not yet retired the last batch that touched this BO.
++ *
++ * iegd_bo_wait() blocks for up to timeout_ns nanoseconds (pass -1 to wait
++ * indefinitely).  Returns 0 on success, -ETIME on timeout, or -errno.
++ *
++ * Both functions clear bo->iegd_seqno when the batch is known to be done.
++ */
++bool iegd_bo_is_busy(struct iris_bo *bo);
++int  iegd_bo_wait(struct iris_bo *bo, int64_t timeout_ns);
++
++/**
++ * IEGD syncobj helpers (Phase 2).
++ *
++ * These mirror DRM_IOCTL_SYNCOBJ_* but target IEGD_IOCTL_SYNCOBJ_*.
++ * iegd_syncobj_create returns the new handle (>0) or -errno.
++ */
++int  iegd_syncobj_create(struct iris_bufmgr *bufmgr);
++void iegd_syncobj_destroy(struct iris_bufmgr *bufmgr, uint32_t handle);
++void iegd_syncobj_signal_handle(struct iris_bufmgr *bufmgr, uint32_t handle);
++int  iegd_syncobj_wait_one(struct iris_bufmgr *bufmgr, uint32_t handle,
++                           int64_t timeout_ns);
++int  iegd_syncobj_wait_all(struct iris_bufmgr *bufmgr, const uint32_t *handles,
++                           unsigned count, int64_t timeout_abs_ns);
++
++/**
++ * iegd_syncobj_import_fence_fd - import a cross-process fence FD as a local
++ * syncobj handle.  The FD must have been created by IEGD_IOCTL_SYNCOBJ_EXPORT_
++ * FENCE_FD or IEGD_IOCTL_BO_GET_WRITE_FENCE_FD.
++ *
++ * Returns the local handle (> 0) on success, or -errno.
++ * Caller must eventually call iegd_syncobj_destroy(bufmgr, handle).
++ */
++int iegd_syncobj_import_fence_fd(struct iris_bufmgr *bufmgr, int fence_fd);
+diff --git a/src/gallium/drivers/iris/iris_resource.c b/src/gallium/drivers/iris/iris_resource.c
+index 20aecd708d5..4d3d0fa0016 100644
+--- a/src/gallium/drivers/iris/iris_resource.c
++++ b/src/gallium/drivers/iris/iris_resource.c
+@@ -53,6 +53,7 @@ enum modifier_priority {
+    MODIFIER_PRIORITY_4_MTL_RC_CCS_CC,
+    MODIFIER_PRIORITY_4_LNL_CCS,
+    MODIFIER_PRIORITY_4_BMG_CCS,
++   MODIFIER_PRIORITY_IEGD_TILE64_XE2,
+ };
+ 
+ static const uint64_t priority_to_modifier[] = {
+@@ -70,6 +71,7 @@ static const uint64_t priority_to_modifier[] = {
+    [MODIFIER_PRIORITY_4_MTL_RC_CCS_CC] = I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
+    [MODIFIER_PRIORITY_4_LNL_CCS] = I915_FORMAT_MOD_4_TILED_LNL_CCS,
+    [MODIFIER_PRIORITY_4_BMG_CCS] = I915_FORMAT_MOD_4_TILED_BMG_CCS,
++   [MODIFIER_PRIORITY_IEGD_TILE64_XE2] = IEGD_FORMAT_MOD_TILE64_XE2,
+ };
+ 
+ static bool
+@@ -122,6 +124,13 @@ modifier_is_supported(const struct intel_device_info *devinfo,
+       if (devinfo->ver < 20 || !devinfo->has_local_mem)
+          return false;
+       break;
++   case IEGD_FORMAT_MOD_TILE64_XE2:
++      /* IEGD-private: Tile-64 Xe2 rendering into IEGD scanout BOs.  Only valid
++       * on the IEGD KMD (Xe2+, verx10 >= 200); advertising it on a standard
++       * i915/xe device makes clients select it and then fail to allocate. */
++      if (devinfo->kmd_type != INTEL_KMD_TYPE_IEGD || devinfo->verx10 < 200)
++         return false;
++      break;
+    case DRM_FORMAT_MOD_INVALID:
+    default:
+       return false;
+@@ -236,6 +245,9 @@ select_best_modifier(const struct intel_device_info *devinfo,
+       case DRM_FORMAT_MOD_LINEAR:
+          prio = MAX2(prio, MODIFIER_PRIORITY_LINEAR);
+          break;
++      case IEGD_FORMAT_MOD_TILE64_XE2:
++         prio = MAX2(prio, MODIFIER_PRIORITY_IEGD_TILE64_XE2);
++         break;
+       case DRM_FORMAT_MOD_INVALID:
+       default:
+          break;
+@@ -281,6 +293,7 @@ iris_query_dmabuf_modifiers(struct pipe_screen *pscreen,
+       I915_FORMAT_MOD_4_TILED_MTL_MC_CCS,
+       I915_FORMAT_MOD_4_TILED_LNL_CCS,
+       I915_FORMAT_MOD_4_TILED_BMG_CCS,
++      IEGD_FORMAT_MOD_TILE64_XE2,
+       I915_FORMAT_MOD_Y_TILED,
+       I915_FORMAT_MOD_Y_TILED_CCS,
+       I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS,
+@@ -1462,6 +1475,29 @@ iris_resource_from_handle(struct pipe_screen *pscreen,
+       res->bo = iris_bo_gem_create_from_name(bufmgr, "winsys image",
+                                              whandle->handle, flags);
+       break;
++   case WINSYS_HANDLE_TYPE_IEGD_GLOBAL: {
++      /* IEGD scanout BO import: whandle->handle is the IEGD global_handle,
++       * whandle->stride carries the scanout stride.  The physical allocation
++       * must cover stride × alloc_height bytes, where alloc_height is the
++       * Tile-64-Xe2 tile-aligned height (ALIGN(height0, 128)).  Using only
++       * stride × height0 would undersize the BO relative to what ISL computes
++       * for surf.size_B, causing the assert below to fire. */
++      uint32_t alloc_h = align(templ->height0, 128); /* Tile-64-Xe2: 128 rows/tile */
++      uint64_t bo_size = (uint64_t)whandle->stride * alloc_h;
++      res->bo = iris_bo_import_iegd_global(bufmgr, whandle->handle,
++                                            bo_size, whandle->modifier,
++                                            "iegd_scanout");
++      if (res->bo)
++         res->bo->iegd_imported = true;
++      /* Carry the producer GPU in-fence (if any) onto the BO so batch_submit
++       * can MI_SEMAPHORE_WAIT on the producer's completion before this BO is
++       * sampled by the compositor. */
++      if (res->bo && whandle->iegd_wait_seqno_global_handle) {
++         res->bo->iegd_wait_seqno_global_handle = whandle->iegd_wait_seqno_global_handle;
++         res->bo->iegd_wait_seqno_value         = whandle->iegd_wait_seqno_value;
++      }
++      break;
++   }
+    default:
+       UNREACHABLE("invalid winsys handle type");
+    }
+@@ -1940,6 +1976,22 @@ iris_resource_get_param(struct pipe_screen *pscreen,
+       if (result)
+          *value = handle;
+       return result;
++
++   case PIPE_RESOURCE_PARAM_IEGD_SEQNO:
++      /* Return the seqno stamped on the backing BO by the last EXEC_BATCHBUFFER
++       * that referenced it.  0 means the BO is idle or has no pending work. */
++      *value = bo->iegd_seqno;
++      return true;
++   case PIPE_RESOURCE_PARAM_IEGD_EXEC_QUEUE_ID:
++      /* Return the exec_queue_id paired with the seqno above. */
++      *value = bo->iegd_exec_queue_id;
++      return true;
++   case PIPE_RESOURCE_PARAM_IEGD_SEQNO_GLOBAL:
++      /* Return the device-global handle of the render queue's seqno page BO,
++       * so the compositor can import it once for GPU-idle polling. */
++      *value = bo->iegd_seqno_global_handle;
++      return true;
++
+    default:
+       return false;
+    }
+@@ -2894,6 +2946,19 @@ iris_resource_get_address(struct pipe_screen *pscreen,
+    return res->bo->address + res->offset;
+ }
+ 
++static void
++iris_set_iegd_wait_seqno(struct pipe_screen *pscreen,
++                         struct pipe_resource *pres,
++                         uint32_t seqno_global_handle,
++                         uint32_t seqno_value)
++{
++   struct iris_resource *res = (struct iris_resource *)pres;
++   if (res && res->bo) {
++      res->bo->iegd_wait_seqno_global_handle = seqno_global_handle;
++      res->bo->iegd_wait_seqno_value         = seqno_value;
++   }
++}
++
+ void
+ iris_init_screen_resource_functions(struct pipe_screen *pscreen)
+ {
+@@ -2905,6 +2970,7 @@ iris_init_screen_resource_functions(struct pipe_screen *pscreen)
+    pscreen->resource_create = u_transfer_helper_resource_create;
+    pscreen->resource_from_user_memory = iris_resource_from_user_memory;
+    pscreen->resource_from_handle = iris_resource_from_handle;
++   pscreen->set_iegd_wait_seqno = iris_set_iegd_wait_seqno;
+    pscreen->resource_from_memobj = iris_resource_from_memobj_wrapper;
+    pscreen->resource_get_handle = iris_resource_get_handle;
+    pscreen->resource_get_param = iris_resource_get_param;
+diff --git a/src/gallium/drivers/iris/iris_screen.c b/src/gallium/drivers/iris/iris_screen.c
+index a2624e914f5..3c09730d9c9 100644
+--- a/src/gallium/drivers/iris/iris_screen.c
++++ b/src/gallium/drivers/iris/iris_screen.c
+@@ -588,6 +588,14 @@ static void
+ iris_detect_kernel_features(struct iris_screen *screen)
+ {
+    const struct intel_device_info *devinfo = screen->devinfo;
++
++   /* IEGD is not a DRM device — skip all DRM-based capability probes.
++    * intel_gem_supports_syncobj_wait() and intel_gem_supports_protected_context()
++    * both issue DRM ioctls (SYNCOBJ_CREATE, SYNCOBJ_WAIT) that are meaningless
++    * and noisy on /dev/iegd. */
++   if (devinfo->kmd_type == INTEL_KMD_TYPE_IEGD)
++      return;
++
+    /* Kernel 5.2+ */
+    if (intel_gem_supports_syncobj_wait(screen->fd))
+       screen->kernel_features |= KERNEL_HAS_WAIT_FOR_SUBMIT;
+@@ -622,6 +630,11 @@ iris_screen_get_fd(struct pipe_screen *pscreen)
+ {
+    struct iris_screen *screen = (struct iris_screen *) pscreen;
+ 
++   /* IEGD is not a DRM device. Return -1 so callers that gate DRM operations
++    * on 'fd != -1' (e.g. drmGetCap in u_screen.c) skip them cleanly. */
++   if (iris_bufmgr_get_device_info(screen->bufmgr)->kmd_type == INTEL_KMD_TYPE_IEGD)
++      return -1;
++
+    return screen->winsys_fd;
+ }
+ 
+diff --git a/src/gallium/drivers/iris/meson.build b/src/gallium/drivers/iris/meson.build
+index 833b5b02dd5..8b1c639b5b5 100644
+--- a/src/gallium/drivers/iris/meson.build
++++ b/src/gallium/drivers/iris/meson.build
+@@ -12,6 +12,10 @@ files_libiris = files(
+   'xe/iris_bufmgr.c',
+   'xe/iris_bufmgr.h',
+   'xe/iris_kmd_backend.c',
++  'iegd/iris_batch.c',
++  'iegd/iris_batch.h',
++  'iegd/iris_bufmgr.h',
++  'iegd/iris_kmd_backend.c',
+   'driinfo_iris.h',
+   'iris_batch.c',
+   'iris_batch.h',
+@@ -82,6 +86,7 @@ libiris = static_library(
+   include_directories : [
+     inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_intel,
+     inc_gallium_drivers,
++    inc_iegd_uapi,
+     # these should not be necessary, but main/macros.h...
+     inc_mesa
+   ],
+diff --git a/src/gallium/frontends/dri/dri2.c b/src/gallium/frontends/dri/dri2.c
+index 292757a2ab6..40c8b67a107 100644
+--- a/src/gallium/frontends/dri/dri2.c
++++ b/src/gallium/frontends/dri/dri2.c
+@@ -943,6 +943,81 @@ dri2_get_modifier_num_planes(struct dri_screen *screen,
+    }
+ }
+ 
++/**
++ * Create a DRI image backed by an IEGD global-handle scanout BO.
++ *
++ * @param screen        DRI screen (iris/IEGD backend)
++ * @param global_handle IEGD_ALLOC_GLOBAL handle from the display fd
++ * @param size          BO size in bytes (stride × aligned_height)
++ * @param width         Render width in pixels
++ * @param height        Render height in pixels (phys_height, unaligned)
++ * @param stride        Scanout stride in bytes
++ * @param modifier      DRM modifier matching the scanout BO tiling
++ *                      (e.g. DRM_FORMAT_MOD_LINEAR or I915_FORMAT_MOD_4_TILED)
++ * @param loaderPrivate Opaque loader private data
++ */
++PUBLIC struct dri_image *
++dri_create_image_from_iegd_global(struct dri_screen *screen,
++                                   uint32_t global_handle,
++                                   uint64_t size,
++                                   int width, int height, int stride,
++                                   uint64_t modifier,
++                                   uint32_t wait_seqno_global_handle,
++                                   uint32_t wait_seqno_value,
++                                   void *loaderPrivate)
++{
++   const struct dri2_format_mapping *map =
++      dri2_get_mapping_by_fourcc(DRM_FORMAT_XRGB8888);
++   if (!map)
++      return NULL;
++
++   struct winsys_handle whandle = {
++      .type     = WINSYS_HANDLE_TYPE_IEGD_GLOBAL,
++      .handle   = global_handle,
++      .stride   = (unsigned)stride,
++      .offset   = 0,
++      .modifier = modifier,
++      /* IEGD producer GPU in-fence: gate the consumer batch that samples this
++       * imported BO on the producer seqno page reaching wait_seqno_value. */
++      .iegd_wait_seqno_global_handle = wait_seqno_global_handle,
++      .iegd_wait_seqno_value         = wait_seqno_value,
++      /* Leave .format = 0 (PIPE_FORMAT_NONE): iris_resource_from_handle passes
++       * this to get_main_plane_for_plane() as a pipe_format; PIPE_FORMAT_NONE
++       * is handled as a special case (single-plane, plane = 0).  Do NOT set
++       * this to a DRM fourcc — DRM fourccs are far outside pipe_format range
++       * and would trigger an assertion in isl_format_for_pipe_format(). */
++   };
++
++   /* The BO size is computed in iris_resource.c as stride × ALIGN(height, 128)
++    * to account for Tile-64-Xe2 tile alignment.  The 'size' parameter here is
++    * the actual IEGD-allocated BO size (stride × alloc_height); it is not
++    * directly forwarded to iris because the winsys_handle has no size field.
++    * Callers should pass the logical (requested) height here — iris internally
++    * computes alloc_height = ALIGN(height, 128) for the BO size. */
++   (void)size;
++
++   return dri_create_image_from_winsys(screen, width, height, map,
++                                        1, &whandle,
++                                        PIPE_BIND_RENDER_TARGET |
++                                        PIPE_BIND_SAMPLER_VIEW,
++                                        loaderPrivate);
++}
++
++/* Refresh the IEGD producer in-fence on an already-imported image so a cached
++ * cross-process import can be re-synced to the current frame's seqno. */
++PUBLIC void
++dri_image_set_iegd_wait_seqno(struct dri_image *image,
++                              uint32_t wait_seqno_global_handle,
++                              uint32_t wait_seqno_value)
++{
++   if (!image || !image->texture)
++      return;
++   struct pipe_screen *pscreen = image->texture->screen;
++   if (pscreen->set_iegd_wait_seqno)
++      pscreen->set_iegd_wait_seqno(pscreen, image->texture,
++                                   wait_seqno_global_handle, wait_seqno_value);
++}
++
+ struct dri_image *
+ dri_create_image(struct dri_screen *screen,
+                   int width, int height,
+@@ -1208,6 +1283,20 @@ dri2_query_image_by_resource_param(struct dri_image *image, int attrib, int *val
+    case __DRI_IMAGE_ATTRIB_DISJOINT_PLANES:
+       param = PIPE_RESOURCE_PARAM_DISJOINT_PLANES;
+       break;
++   /* IEGD-private attribs (0x2100–0x2101): GPU batch seqno + exec_queue_id.
++    * Queried after iris_batch_flush to propagate seqno to EGL color buffers. */
++#define __DRI_IMAGE_ATTRIB_IEGD_SEQNO         0x2100
++#define __DRI_IMAGE_ATTRIB_IEGD_EXEC_QUEUE_ID 0x2101
++#define __DRI_IMAGE_ATTRIB_IEGD_SEQNO_GLOBAL  0x2102
++   case __DRI_IMAGE_ATTRIB_IEGD_SEQNO:
++      param = PIPE_RESOURCE_PARAM_IEGD_SEQNO;
++      break;
++   case __DRI_IMAGE_ATTRIB_IEGD_EXEC_QUEUE_ID:
++      param = PIPE_RESOURCE_PARAM_IEGD_EXEC_QUEUE_ID;
++      break;
++   case __DRI_IMAGE_ATTRIB_IEGD_SEQNO_GLOBAL:
++      param = PIPE_RESOURCE_PARAM_IEGD_SEQNO_GLOBAL;
++      break;
+    default:
+       return false;
+    }
+@@ -1233,6 +1322,11 @@ dri2_query_image_by_resource_param(struct dri_image *image, int attrib, int *val
+          return false;
+       *value = (int)res_param;
+       return true;
++   case 0x2100: /* __DRI_IMAGE_ATTRIB_IEGD_SEQNO */
++   case 0x2101: /* __DRI_IMAGE_ATTRIB_IEGD_EXEC_QUEUE_ID */
++   case 0x2102: /* __DRI_IMAGE_ATTRIB_IEGD_SEQNO_GLOBAL */
++      *value = (int)res_param;
++      return true;
+    case __DRI_IMAGE_ATTRIB_MODIFIER_UPPER:
+       if (res_param == DRM_FORMAT_MOD_INVALID)
+          return false;
+diff --git a/src/gallium/frontends/dri/dri_util.h b/src/gallium/frontends/dri/dri_util.h
+index 96713679a23..0fee76d461f 100644
+--- a/src/gallium/frontends/dri/dri_util.h
++++ b/src/gallium/frontends/dri/dri_util.h
+@@ -245,6 +245,19 @@ dri_create_image(struct dri_screen *screen,
+                  const unsigned _count,
+                  unsigned int use,
+                  void *loaderPrivate);
++PUBLIC struct dri_image *
++dri_create_image_from_iegd_global(struct dri_screen *screen,
++                                   uint32_t global_handle,
++                                   uint64_t size,
++                                   int width, int height, int stride,
++                                   uint64_t modifier,
++                                   uint32_t wait_seqno_global_handle,
++                                   uint32_t wait_seqno_value,
++                                   void *loaderPrivate);
++PUBLIC void
++dri_image_set_iegd_wait_seqno(struct dri_image *image,
++                              uint32_t wait_seqno_global_handle,
++                              uint32_t wait_seqno_value);
+ PUBLIC GLboolean
+ dri2_query_image(struct dri_image *image, int attrib, int *value);
+ PUBLIC struct dri_image *
+diff --git a/src/gallium/include/frontend/winsys_handle.h b/src/gallium/include/frontend/winsys_handle.h
+index 289cb9d08ed..04b85be7911 100644
+--- a/src/gallium/include/frontend/winsys_handle.h
++++ b/src/gallium/include/frontend/winsys_handle.h
+@@ -19,6 +19,10 @@ extern "C" {
+ #define WINSYS_HANDLE_TYPE_D3D12_RES 4
+ #define WINSYS_HANDLE_TYPE_WIN32_NAME 5
+ #define WINSYS_HANDLE_TYPE_UNBACKED 5
++/* IEGD out-of-tree driver: import a scanout BO via its device-global handle.
++ * winsys_handle::handle carries the global_handle from IEGD_ALLOC_GLOBAL.
++ * Unlike FD/SHARED, this is IEGD-only and does not use DMA-BUF. */
++#define WINSYS_HANDLE_TYPE_IEGD_GLOBAL 6
+ 
+ /**
+  * For use with pipe_screen::{resource_from_handle|resource_get_handle}.
+@@ -107,6 +111,16 @@ struct winsys_handle
+     * Output for resource_get_handle.
+     */
+    uint64_t size;
++
++   /**
++    * IEGD only: producer GPU in-fence for a WINSYS_HANDLE_TYPE_IEGD_GLOBAL
++    * import.  When @iegd_wait_seqno_global_handle is non-zero, the imported
++    * BO's consumer batch must MI_SEMAPHORE_WAIT on the named producer seqno
++    * page reaching @iegd_wait_seqno_value before sampling this BO.
++    * Input to resource_from_handle.
++    */
++   uint32_t iegd_wait_seqno_global_handle;
++   uint32_t iegd_wait_seqno_value;
+ };
+ 
+ #ifdef __cplusplus
+diff --git a/src/gallium/include/pipe/p_defines.h b/src/gallium/include/pipe/p_defines.h
+index 0e37ce32d08..f66a2019392 100644
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -1192,6 +1192,11 @@ enum pipe_resource_param
+    PIPE_RESOURCE_PARAM_LAYER_STRIDE,
+    /* If texture/image has separate plane buffers. */
+    PIPE_RESOURCE_PARAM_DISJOINT_PLANES,
++   /* IEGD-private: GPU batch seqno/exec_queue_id stamped on the backing BO
++    * at last EXEC_BATCHBUFFER submission.  Both return 0 for non-IEGD KMDs. */
++   PIPE_RESOURCE_PARAM_IEGD_SEQNO,
++   PIPE_RESOURCE_PARAM_IEGD_EXEC_QUEUE_ID,
++   PIPE_RESOURCE_PARAM_IEGD_SEQNO_GLOBAL,
+ };
+ 
+ /**
+diff --git a/src/gallium/include/pipe/p_screen.h b/src/gallium/include/pipe/p_screen.h
+index e73d7a0b39b..3d04e3418eb 100644
+--- a/src/gallium/include/pipe/p_screen.h
++++ b/src/gallium/include/pipe/p_screen.h
+@@ -270,6 +270,16 @@ struct pipe_screen {
+                                                   struct winsys_handle *handle,
+                                                   unsigned usage);
+ 
++   /**
++    * IEGD only: refresh the producer GPU in-fence on an already-imported
++    * resource, so a cached cross-process import can be re-synced to the
++    * current frame's seqno instead of the one baked in at import time.
++    */
++   void (*set_iegd_wait_seqno)(struct pipe_screen *,
++                               struct pipe_resource *res,
++                               uint32_t seqno_global_handle,
++                               uint32_t seqno_value);
++
+    /**
+     * Create a resource from user memory. This maps the user memory into
+     * the device address space.
+diff --git a/src/gallium/targets/dri/dri.sym.in b/src/gallium/targets/dri/dri.sym.in
+index d987668e4f5..91f751c71a0 100644
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -38,6 +38,8 @@
+ 		dri_interop_flush_objects;
+ 		dri_create_image_with_modifiers;
+ 		dri_create_image_from_renderbuffer;
++		dri_create_image_from_iegd_global;
++		dri_image_set_iegd_wait_seqno;
+ 		dri2_set_in_fence_fd;
+ 		dri2_query_compression_rates;
+ 		dri2_query_compression_modifiers;
+diff --git a/src/gbm/backends/dri/gbm_dri.c b/src/gbm/backends/dri/gbm_dri.c
+index 6640f16da77..a8bf411ee35 100644
+--- a/src/gbm/backends/dri/gbm_dri.c
++++ b/src/gbm/backends/dri/gbm_dri.c
+@@ -35,10 +35,13 @@
+ #include <limits.h>
+ #include <assert.h>
+ #include <sys/types.h>
++#include <sys/ioctl.h>
+ #include <unistd.h>
+ #include <dlfcn.h>
+ #include <xf86drm.h>
+ #include "drm-uapi/drm_fourcc.h"
++#include "iegd_ioctl.h"
++
+ #include <GL/gl.h> /* mesa_interface needs GL types */
+ 
+ #include "mesa_interface.h"
+@@ -286,6 +289,22 @@ dri_screen_create(struct gbm_dri_device *dri)
+    char *driver_name;
+    int ret;
+ 
++   /* IEGD (/dev/iegd) is a character device, not a DRM node.
++    * loader_get_driver_for_fd() would fail; detect IEGD explicitly and
++    * force iris as the rendering driver. */
++   {
++      struct iegd_info _i = {0};
++      if (ioctl(dri->base.v0.fd,
++                IEGD_IOCTL_GET_INFO, &_i) == 0) {
++         dri->iegd = true;
++         driver_name = strdup("iris");
++         if (!driver_name)
++            return -1;
++         return dri_screen_create_for_driver(dri, driver_name,
++                                             /*driver_name_is_inferred=*/false);
++      }
++   }
++
+    driver_name = loader_get_driver_for_fd(dri->base.v0.fd);
+    if (!driver_name)
+       return -1;
+@@ -494,6 +513,15 @@ gbm_dri_bo_get_handle_for_plane(struct gbm_bo *_bo, int plane)
+       return ret;
+    }
+ 
++   /* IEGD scanout BO: return the per-context handle (from IEGD_IOCTL_ALLOC_GPUVM)
++    * so the caller can pass it directly to IEGD_IOCTL_PAGE_FLIP.  The per-ctx
++    * handle is valid on the same fd that allocated the BO (dri->base.v0.fd). */
++   if (bo->iegd_global_handle) {
++      assert(plane == 0);
++      ret.u32 = bo->handle;   /* per-context handle, NOT iegd_global_handle */
++      return ret;
++   }
++
+    /* dumb BOs can only utilize non-planar formats */
+    if (!bo->image) {
+       assert(plane == 0);
+@@ -652,7 +680,16 @@ gbm_dri_bo_destroy(struct gbm_bo *_bo)
+    struct gbm_dri_bo *bo = gbm_dri_bo(_bo);
+    struct drm_mode_destroy_dumb arg;
+ 
+-   if (bo->image != NULL) {
++   if (bo->iegd_global_handle) {
++      /* IEGD scanout BO: destroy the dri_image first (unbinds VA), then
++       * free the kernel BO via its per-context handle. */
++      if (bo->image)
++         dri2_destroy_image(bo->image);
++      if (bo->handle) {
++         struct iegd_close_gpuvm freearg = { .handle = bo->handle };
++         ioctl(dri->base.v0.fd, IEGD_IOCTL_CLOSE_GPUVM, &freearg);
++      }
++   } else if (bo->image != NULL) {
+       dri2_destroy_image(bo->image);
+    } else {
+       gbm_dri_bo_unmap_dumb(bo);
+@@ -899,6 +936,96 @@ gbm_dri_bo_create(struct gbm_device *gbm,
+ 
+    format = core->v0.format_canonicalize(format);
+ 
++   /* IEGD scanout allocation: ALLOC_BO(SCANOUT|GLOBAL|WB) + import into iris.
++    * The IEGD display engine requires specific geometry (stride, alloc_height)
++    * determined by querying the driver; we ignore the caller's width/height for
++    * the internal BO size and use the display-reported values instead, while
++    * keeping the surface-visible dimensions as requested.
++    *
++    * Trigger on:
++    *  - explicit GBM_BO_USE_SCANOUT flag (gbm_bo_create), OR
++    *  - modifier list includes the IEGD scanout modifier (gbm_bo_create_with_modifiers
++    *    passes usage=0 so we can't rely on the flag alone). */
++   bool iegd_scanout = false;
++   if (dri->iegd) {
++      if (usage & GBM_BO_USE_SCANOUT)
++         iegd_scanout = true;
++      for (unsigned _m = 0; _m < count && !iegd_scanout; _m++)
++         if (modifiers[_m] == IEGD_FORMAT_MOD_TILE64_XE2)
++            iegd_scanout = true;
++   }
++   if (iegd_scanout) {
++      /* Step 1: query display geometry. */
++      struct iegd_display_list disp_list = {0};
++      if (ioctl(dri->base.v0.fd, IEGD_IOCTL_GET_DISPLAY_LIST, &disp_list) < 0 ||
++          disp_list.count == 0) {
++         errno = ENODEV;
++         return NULL;
++      }
++      struct iegd_display_info disp = disp_list.displays[0];
++
++      /* Step 2: allocate scanout BO.  Flat-CCS needs a BIOS-carved region, so
++       * the driver refuses IEGD_ALLOC_COMPRESSED when it is absent; fall back
++       * to an uncompressed scanout rather than failing the allocation. */
++      struct iegd_alloc_gpuvm alloc = {
++         .size          = disp.stride * disp.height,
++         .vma_alignment = 0,
++         .flags         = IEGD_ALLOC_SCANOUT | IEGD_ALLOC_GLOBAL | ((usage & GBM_BO_USE_LINEAR) ? 0 : IEGD_ALLOC_COMPRESSED),
++      };
++      if (ioctl(dri->base.v0.fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc) < 0) {
++         alloc.flags = IEGD_ALLOC_SCANOUT | IEGD_ALLOC_GLOBAL;
++         if (ioctl(dri->base.v0.fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc) < 0)
++            return NULL;
++      }
++
++      /* Step 3: import into iris via the IEGD-global path so the GPU can
++       * render into the scanout BO with the correct Tile-64-Xe2 tiling. */
++      bo = calloc(1, sizeof *bo);
++      if (!bo)
++         goto iegd_fail_free;
++
++      bo->image = dri_create_image_from_iegd_global(
++            dri->screen,
++            alloc.global_handle,
++            (uint64_t)alloc.size,
++            (int)disp.width,
++            (int)height,       /* logical/requested height (e.g. 1080), NOT
++                                * tile-aligned alloc height (e.g. 1152).
++                                * Iris must see the correct logical height so
++                                * that GL Y=0 maps to ISL row (height-1), not
++                                * to ISL row (alloc_height-1), ensuring the
++                                * rendered image aligns with display row 0. */
++            (int)disp.stride,
++            (alloc.flags & IEGD_ALLOC_COMPRESSED) ? IEGD_FORMAT_MOD_TILE64_XE2 : 0,
++            0, 0,
++            NULL);
++      if (!bo->image)
++         goto iegd_fail_bo;
++
++      bo->base.gbm        = gbm;
++      bo->base.v0.width   = width;   /* app-visible (e.g. 1920) */
++      bo->base.v0.height  = height;  /* app-visible (e.g. 1080) */
++      bo->base.v0.stride  = disp.stride;
++      bo->base.v0.format  = format;
++      /* gbm_bo_get_handle() returns v0.handle directly.  Use the per-context
++       * handle so callers (e.g. kmscube) can pass it straight to
++       * IEGD_IOCTL_PAGE_FLIP on the same fd.  The global handle is preserved
++       * in iegd_global_handle for FREE_BO identification and reference. */
++      bo->base.v0.handle.u32 = alloc.handle;       /* per-ctx → PAGE_FLIP */
++      bo->handle              = alloc.handle;       /* per-ctx handle for FREE_BO */
++      bo->iegd_global_handle  = alloc.global_handle;
++
++      return &bo->base;
++
++iegd_fail_bo:
++      free(bo);
++iegd_fail_free: {
++         struct iegd_close_gpuvm freearg = { .handle = alloc.handle };
++         ioctl(dri->base.v0.fd, IEGD_IOCTL_CLOSE_GPUVM, &freearg);
++      }
++      return NULL;
++   }
++
+    if (usage & GBM_BO_USE_WRITE || !dri->has_dmabuf_export)
+       return create_dumb(gbm, width, height, format, usage);
+ 
+@@ -1246,6 +1373,13 @@ dri_device_create(int fd, uint32_t gbm_backend_version)
+    if (pscreen->caps.dmabuf & DRM_PRIME_CAP_EXPORT)
+       dri->has_dmabuf_export = true;
+ #endif
++   /* IEGD: /dev/iegd has no dmabuf/PRIME support.  Force both flags off so
++    * Weston (and other compositors) do not advertise linux-dmabuf to clients
++    * and instead fall back to wl_shm for buffer sharing. */
++   if (dri->iegd) {
++      dri->has_dmabuf_import = false;
++      dri->has_dmabuf_export = false;
++   }
+    dri->has_compression_modifiers = pscreen->query_compression_rates &&
+                                     pscreen->query_compression_modifiers;
+ 
+diff --git a/src/gbm/backends/dri/gbm_driint.h b/src/gbm/backends/dri/gbm_driint.h
+index 9c7588e5726..916631ad380 100644
+--- a/src/gbm/backends/dri/gbm_driint.h
++++ b/src/gbm/backends/dri/gbm_driint.h
+@@ -55,6 +55,8 @@ struct gbm_dri_device {
+    bool has_dmabuf_import;
+    bool has_dmabuf_export;
+    bool has_compression_modifiers;
++   /* IEGD (/dev/iegd) char-device backend: driver forced to "iris". */
++   bool iegd;
+ 
+    struct dri_screen *screen;
+    struct dri_context *context;
+@@ -105,6 +107,10 @@ struct gbm_dri_bo {
+    /* Used for cursors and the swrast front BO */
+    uint32_t handle, size;
+    void *map;
++
++   /* IEGD scanout BOs: per-context handle for FREE_BO, global handle kept for
++    * identification and reference. */
++   uint32_t iegd_global_handle;
+ };
+ 
+ struct gbm_dri_surface {
+diff --git a/src/gbm/backends/dri/meson.build b/src/gbm/backends/dri/meson.build
+index 5c33a3a907e..b9d60c551ea 100644
+--- a/src/gbm/backends/dri/meson.build
++++ b/src/gbm/backends/dri/meson.build
+@@ -3,6 +3,7 @@ flags_gbm_dri = []
+ 
+ # TODO: fix includes to delete this
+ incs_gbm_dri = [inc_mesa]
++incs_gbm_dri += inc_iegd_uapi
+ 
+ if with_platform_wayland
+   deps_gbm_dri += dep_wayland_server
+diff --git a/src/loader/loader.c b/src/loader/loader.c
+index 243c1e9e83a..6306bd5c198 100644
+--- a/src/loader/loader.c
++++ b/src/loader/loader.c
+@@ -28,6 +28,7 @@
+ 
+ #include <dlfcn.h>
+ #include <errno.h>
++#include <sys/ioctl.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #include <stdarg.h>
+@@ -55,6 +56,7 @@
+ #include "git_sha1.h"
+ 
+ #include "drm-uapi/nouveau_drm.h"
++#include "iegd_ioctl.h"
+ 
+ #define MAX_DRM_DEVICES 64
+ 
+@@ -127,6 +129,11 @@ loader_get_kernel_driver_name(int fd)
+ bool
+ iris_predicate(int fd, const char *driver)
+ {
++   /* Accept /dev/iegd (IEGD character device) in addition to standard DRM drivers. */
++   struct iegd_info iegd_info = {0};
++   if (ioctl(fd, IEGD_IOCTL_GET_INFO, &iegd_info) == 0)
++      return true;
++
+    char *kernel_driver = loader_get_kernel_driver_name(fd);
+    bool ret = kernel_driver && (strcmp(kernel_driver, "i915") == 0 ||
+                                 strcmp(kernel_driver, "xe") == 0);
+@@ -776,6 +783,15 @@ loader_get_driver_for_fd(int fd)
+          return strdup(override);
+    }
+ 
++   /* IEGD (/dev/iegd) is a character device — drmGetDevice2() and
++    * drmGetVersion() both fail for it. Probe via IEGD_IOCTL_GET_INFO
++    * and map to iris directly. */
++   {
++      struct iegd_info iegd_info = {0};
++      if (ioctl(fd, IEGD_IOCTL_GET_INFO, &iegd_info) == 0)
++         return strdup("iris");
++   }
++
+ #if defined(USE_DRICONF)
+    driver = loader_get_dri_config_driver(fd);
+    if (driver)
+diff --git a/src/loader/meson.build b/src/loader/meson.build
+index a8603ad5767..86f323d9c25 100644
+--- a/src/loader/meson.build
++++ b/src/loader/meson.build
+@@ -42,7 +42,8 @@ libloader = static_library(
+   ['loader_dri_helper.c', 'loader.c', sha1_h],
+   c_args : loader_c_args,
+   gnu_symbol_visibility : 'hidden',
+-  include_directories : [inc_include, inc_src, inc_util, inc_gallium],
++  include_directories : [inc_include, inc_src, inc_util, inc_gallium,
++                         inc_iegd_uapi],
+   dependencies : [idep_mesautil, dep_libdrm, dep_thread, dep_xcb, dep_xcb_xrandr],
+   build_by_default : false,
+ )
+diff --git a/src/meson.build b/src/meson.build
+index 4eda6ca7b46..8f320f55972 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -77,6 +77,11 @@ endif
+ if with_wayland_bind_display
+   subdir('egl/wayland/wayland-drm')
+ endif
++# wl_iegd: always included when Wayland platform is built; activates only when
++# /dev/iegd is present at runtime.  Does not require HAVE_BIND_WL_DISPLAY.
++if with_platform_wayland
++  subdir('egl/wayland/wayland-iegd')
++endif
+ if with_any_vk or with_gallium_zink
+   subdir('vulkan')
+ endif
+-- 
+2.53.0
+

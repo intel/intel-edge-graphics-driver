@@ -36,6 +36,7 @@
 #include <sys/mman.h>
 #include <mqueue.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <termios.h>
 #include <libgen.h>
@@ -55,6 +56,7 @@
 
 /* ── Limits ──────────────────────────────────────────────────────────── */
 #define BB_SIZE (16 * 1024)
+#define MAX_PRISM_OUTPUTS 4
 
 /* ── Per-app window state ────────────────────────────────────────────── */
 struct prism_window
@@ -88,28 +90,40 @@ struct prism_window
 	int pending_cleanup; /* marked for deferred resource cleanup */
 };
 
-/* ── Compositor state ────────────────────────────────────────────────── */
-struct prism_state
-{
-	int fd;			 /* /dev/iegd */
-	int eq_id;		 /* RCS exec queue for render-engine composition */
-	int bcs_eq_id;	 /* BCS exec queue for blitter composition */
-	mqd_t server_mq; /* incoming request queue */
+struct prism_compositor; /* fwd decl */
 
-	/* Framebuffer (current back buffer via userspace-managed scanout BOs) */
+/* ── Per-monitor compositor state ────────────────────────────────────── */
+/*
+ * Each monitor/output is driven by its own dedicated thread and owns its
+ * complete pipeline: assigned windows, exec queues, scanout/framebuffer,
+ * background, FPS overlay, and page-flip bookkeeping.  Monitor threads share
+ * nothing mutable with each other; the dispatcher routes messages here under
+ * the per-monitor mutex.
+ */
+struct prism_monitor
+{
+	struct prism_compositor *comp; /* shared back-reference */
+	int index;					   /* output index (0-based) */
+	int fd;						   /* /dev/iegd (shared, read-only copy) */
+	int use_rcs;				   /* 0 = BCS compose, 1 = RCS compose */
+
+	int eq_id;	   /* RCS exec queue (per-monitor) */
+	int bcs_eq_id; /* BCS exec queue (per-monitor) */
+
+	char display_name[IEGD_DISPLAY_NAME_LEN];
+
+	/* Framebuffer (current back buffer via userspace-managed scanout GPUVMs) */
 	struct render_surface fb_surf;
 	uint32_t fb_handle;
 	uint32_t scanout_handles[2];
 	uint64_t scanout_gpu_addrs[2];
 	int front_scanout;
-
 	uint32_t fb_w, fb_h, fb_stride;
 
-	/* Windows */
+	/* Windows assigned to this monitor */
 	struct prism_window windows[PRISM_MAX_APPS];
-	uint32_t next_id;
 
-	/* Background image */
+	/* Background image (per-monitor) */
 	uint32_t bg_handle;
 	struct render_surface bg_surf;
 	int bg_loaded;
@@ -120,15 +134,34 @@ struct prism_state
 	struct render_surface digits_surf;
 	int digits_loaded;
 	uint32_t cur_fps;
-	int show_fps;
+	atomic_int show_fps;
 
-	/* Compose engine selection: 0 = BCS (XY_FAST_COPY), 1 = RCS (3D blit) */
-	int use_rcs;
+	/* Threading + per-monitor synchronization */
+	pthread_t tid;
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+	uint32_t frame_cnt;
+	int failed; /* set when the monitor thread hit a fatal error */
 };
 
-static volatile sig_atomic_t g_stop;
-static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+/* ── Shared compositor state ─────────────────────────────────────────── */
+struct prism_compositor
+{
+	int fd;			 /* /dev/iegd */
+	int use_rcs;	 /* compose engine selection */
+	mqd_t server_mq; /* shared incoming request queue */
+	const char *argv0;
+	char req_display_name[IEGD_DISPLAY_NAME_LEN]; /* -d restriction (optional) */
+
+	struct prism_monitor monitors[MAX_PRISM_OUTPUTS];
+	int monitor_count;
+
+	/* Global window-id allocation (unique across all monitors). */
+	uint32_t next_id;
+	pthread_mutex_t id_lock;
+};
+
+static atomic_int g_stop;
 
 /**
  * @brief SIGINT/SIGTERM handler — requests graceful shutdown.
@@ -143,43 +176,43 @@ static void sighandler(int sig)
 /* ── Helpers ─────────────────────────────────────────────────────────── */
 
 /**
- * @brief Allocate a buffer object and mmap it into userspace.
+ * @brief Allocate a GPUVM and mmap it into userspace.
  * @param fd      Device file descriptor.
  * @param size    Allocation size in bytes.
- * @param alloc   Output alloc_bo struct (handle, gpu_addr, etc.).
+ * @param alloc   Output alloc_gpuvm struct (handle, gpu_addr, etc.).
  * @param map_out Output pointer to the mapped virtual address.
  * @param flags   IEGD_ALLOC_* flags (e.g. IEGD_ALLOC_BIND for long-lived buffers).
  * @return 0 on success, -1 on failure.
  */
-static int alloc_and_map(int fd, uint32_t size, struct iegd_alloc_bo *alloc, void **map_out, uint32_t flags)
+static int alloc_and_map(int fd, uint32_t size, struct iegd_alloc_gpuvm *alloc, void **map_out, uint32_t flags)
 {
 	memset(alloc, 0, sizeof(*alloc));
 	alloc->size = size;
 	alloc->vma_alignment = 4096;
 	alloc->flags = flags;
 
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, alloc) < 0) {
-		ERR("ALLOC_BO (%u bytes) failed: %s\n", size, IEGD_TEST_STRERR(errno));
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, alloc) < 0) {
+		ERR("ALLOC_GPUVM (%u bytes) failed: %s\n", size, IEGD_TEST_STRERR(errno));
 		return -1;
 	}
 
 	*map_out = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, alloc->handle);
 	if (*map_out == MAP_FAILED) {
 		ERR("mmap (handle=0x%x) failed: %s\n", alloc->handle, IEGD_TEST_STRERR(errno));
-		struct iegd_bo_handle fh = {.handle = alloc->handle};
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+		struct iegd_close_gpuvm fh = {.handle = alloc->handle};
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 		return -1;
 	}
 	return 0;
 }
 
 /**
- * @brief Add a BO handle to a de-duplicated handle list.
+ * @brief Add a GPUVM handle to a de-duplicated handle list.
  * @param handles Array of handles (caller must size for worst-case).
  * @param count   Pointer to the current number of entries.
  * @param handle  Handle to add.
  */
-static void bo_handles_add(uint32_t *handles, uint32_t *count, uint32_t handle)
+static void gpuvm_handles_add(uint32_t *handles, uint32_t *count, uint32_t handle)
 {
 	for (uint32_t i = 0; i < *count; i++) {
 		if (handles[i] == handle) {
@@ -245,25 +278,25 @@ static int join_path_bounded(char *dst, size_t cap, const char *dir, const char 
 }
 
 /**
- * @brief Submit a batch buffer with an arbitrary BO handles array.
+ * @brief Submit a batch buffer with an arbitrary GPUVM handles array.
  * @param fd              Device file descriptor.
  * @param eq_id           Exec queue ID.
- * @param bb_handle       Batch buffer BO handle.
- * @param bo_handles      Array of referenced BO handles.
- * @param bo_handle_count Number of entries in @p bo_handles.
+ * @param bb_handle       Batch buffer GPUVM handle.
+ * @param gpuvm_handles      Array of referenced GPUVM handles.
+ * @param gpuvm_handle_count Number of entries in @p gpuvm_handles.
  * @param seqno           Output sequence number (NULL to ignore).
  * @return 0 on success, -1 on ioctl failure.
  */
-static int iegd_submit_multi(int fd, int eq_id, uint32_t bb_handle, const uint32_t *bo_handles,
-							 uint32_t bo_handle_count, uint32_t *seqno)
+static int iegd_submit_multi(int fd, int eq_id, uint32_t bb_handle, const uint32_t *gpuvm_handles,
+							 uint32_t gpuvm_handle_count, uint32_t *seqno)
 {
-	/* Callers already deduplicate via bo_handles_add(), pass through directly */
+	/* Callers already deduplicate via gpuvm_handles_add(), pass through directly */
 	struct iegd_exec_batchbuffer exec = {
 		.batch_handles = (uintptr_t)&bb_handle,
 		.num_batchbuffers = 1,
 		.exec_queue_id = (uint32_t)eq_id,
-		.bo_handles = (uintptr_t)bo_handles,
-		.bo_handle_count = bo_handle_count,
+		.gpuvm_handles = (uintptr_t)gpuvm_handles,
+		.gpuvm_handle_count = gpuvm_handle_count,
 	};
 
 	int ret = ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &exec);
@@ -317,7 +350,7 @@ static void send_error(mqd_t mq, const char *reason)
  * @param exe_path Path to the executable (used to locate image file).
  * @return 0 on success, -1 on failure.
  */
-static int load_bg_image(struct prism_state *ps, const char *exe_path)
+static int load_bg_image(struct prism_monitor *ps, const char *exe_path)
 {
 	char dir[PATH_MAX];
 	char path[PATH_MAX];
@@ -342,7 +375,7 @@ static int load_bg_image(struct prism_state *ps, const char *exe_path)
 	uint32_t stride = compute_stride(dst_w, IEGD_TILING_4);
 	uint32_t size = compute_buf_size(stride, dst_h, IEGD_TILING_4);
 
-	struct iegd_alloc_bo alloc;
+	struct iegd_alloc_gpuvm alloc;
 	void *map = NULL;
 	if (alloc_and_map(ps->fd, size, &alloc, &map, IEGD_ALLOC_BIND | IEGD_ALLOC_WB) < 0) {
 		stbi_image_free(data);
@@ -357,7 +390,7 @@ static int load_bg_image(struct prism_state *ps, const char *exe_path)
 		uint32_t sy = (uint32_t)((uint64_t)dy * (uint32_t)h / dst_h);
 		for (uint32_t dx = 0; dx < dst_w; dx++) {
 			uint32_t sx = (uint32_t)((uint64_t)dx * (uint32_t)w / dst_w);
-			int si = (int)(sy * (uint32_t)w + sx) * 4;
+			int si = (int)((sy * (uint32_t)w + sx) * 4);
 			uint32_t off = tile4_offset(dx, dy, stride);
 			dst[off + 0] = src[si + 2];
 			dst[off + 1] = src[si + 1];
@@ -368,11 +401,11 @@ static int load_bg_image(struct prism_state *ps, const char *exe_path)
 	munmap(map, size);
 	stbi_image_free(data);
 
-	/* Promote CPU-filled staging BO to flat-CCS via the selected compose
-	 * engine. On failure, fall back to the uncompressed staging BO. */
+	/* Promote CPU-filled staging GPUVM to flat-CCS via the selected compose
+	 * engine. On failure, fall back to the uncompressed staging GPUVM. */
 	uint32_t bg_compression = 0;
-	int promote_ok = ps->use_rcs ? iegd_ccs_promote_bo_to_compressed_rcs(ps->fd, dst_w, dst_h, stride, size, &alloc)
-								 : iegd_ccs_promote_bo_to_compressed_bcs(ps->fd, dst_w, dst_h, stride, size, &alloc);
+	int promote_ok = ps->use_rcs ? iegd_ccs_promote_gpuvm_to_compressed_rcs(ps->fd, dst_w, dst_h, stride, size, &alloc)
+								 : iegd_ccs_promote_gpuvm_to_compressed_bcs(ps->fd, dst_w, dst_h, stride, size, &alloc);
 	if (promote_ok == 0) {
 		bg_compression = CMF_R8_G8_B8_A8;
 		INFO("Background promoted to flat-CCS via %s (handle=0x%x)\n", ps->use_rcs ? "RCS" : "BCS", alloc.handle);
@@ -404,7 +437,7 @@ static int load_bg_image(struct prism_state *ps, const char *exe_path)
  * @param exe_path Path to the executable (dirname used to find the file).
  * @return 0 on success or if file doesn't exist, -1 on alloc failure.
  */
-static int load_digits_image(struct prism_state *ps, const char *exe_path)
+static int load_digits_image(struct prism_monitor *ps, const char *exe_path)
 {
 	char dir[PATH_MAX];
 	char path[PATH_MAX];
@@ -425,7 +458,7 @@ static int load_digits_image(struct prism_state *ps, const char *exe_path)
 	uint32_t stride = compute_stride((uint32_t)w, IEGD_TILING_4);
 	uint32_t size = compute_buf_size(stride, (uint32_t)h, IEGD_TILING_4);
 
-	struct iegd_alloc_bo alloc;
+	struct iegd_alloc_gpuvm alloc;
 	void *map = NULL;
 	if (alloc_and_map(ps->fd, size, &alloc, &map, IEGD_ALLOC_BIND | IEGD_ALLOC_WB) < 0) {
 		stbi_image_free(data);
@@ -470,7 +503,7 @@ static int load_digits_image(struct prism_state *ps, const char *exe_path)
  * @param ps Compositor state.
  * @return 0 on success, -1 on failure.
  */
-static int refresh_back_buffer(struct prism_state *ps)
+static int refresh_back_buffer(struct prism_monitor *ps)
 {
 	int back = 1 - ps->front_scanout;
 
@@ -480,31 +513,61 @@ static int refresh_back_buffer(struct prism_state *ps)
 }
 
 /**
- * @brief Release the current back buffer BO handle.
+ * @brief Release the current back buffer GPUVM handle.
  * @param ps Compositor state.
  */
-static void release_back_buffer(struct prism_state *ps) { ps->fb_handle = 0; }
+static void release_back_buffer(struct prism_monitor *ps) { ps->fb_handle = 0; }
 
 /* ── Forward declarations ────────────────────────────────────────────── */
-static int do_page_flip(struct prism_state *ps);
+static int do_page_flip(struct prism_monitor *ps);
 
 /* ── Message handlers ────────────────────────────────────────────────── */
 
 /**
- * @brief Handle PRISM_MSG_REGISTER: assign a window slot to a new client.
- * @param ps  Compositor state.
- * @param msg Incoming register message with MQ name and geometry.
+ * @brief Resolve a REGISTER target display name to a monitor.
+ *
+ * An empty name defaults to monitor 0. A non-empty name must match a driven
+ * monitor; a non-empty name that does not match any output returns NULL so the
+ * caller can reject the client rather than silently routing it to the wrong
+ * physical display.
+ *
+ * @param comp Compositor state.
+ * @param name Requested display name (may be empty).
+ * @return Target monitor, or NULL if no monitors exist or the name is unknown.
  */
-static void handle_register(struct prism_state *ps, const struct prism_msg *msg)
+static struct prism_monitor *resolve_monitor(struct prism_compositor *comp, const char *name)
 {
-	/* Find a free window slot */
-	struct prism_window *win = NULL;
-	for (int i = 0; i < PRISM_MAX_APPS; i++) {
-		if (!ps->windows[i].active) {
-			win = &ps->windows[i];
-			break;
-		}
+	if (comp->monitor_count <= 0) {
+		return NULL;
 	}
+	if (name && name[0] != '\0') {
+		for (int i = 0; i < comp->monitor_count; i++) {
+			if (strncmp(comp->monitors[i].display_name, name, IEGD_DISPLAY_NAME_LEN) == 0) {
+				return &comp->monitors[i];
+			}
+		}
+		return NULL; /* non-empty, unknown display -> reject */
+	}
+	return &comp->monitors[0]; /* empty selector -> monitor 0 */
+}
+
+/**
+ * @brief Handle PRISM_MSG_REGISTER: assign a window slot on the target monitor.
+ *
+ * Resolves the requested display name to a monitor, then assigns and imports
+ * the client's shared buffers into that monitor's window set under the
+ * monitor's own mutex.
+ *
+ * @param comp Compositor state.
+ * @param msg  Incoming register message with MQ name, geometry, and display.
+ */
+static void handle_register(struct prism_compositor *comp, const struct prism_msg *msg)
+{
+	char req_name[IEGD_DISPLAY_NAME_LEN];
+	memcpy(req_name, msg->reg.display_name, sizeof(req_name));
+	req_name[sizeof(req_name) - 1] = '\0';
+
+	struct prism_monitor *mon = resolve_monitor(comp, req_name);
 
 	/* Open the app's reply queue (non-blocking to avoid stalling compositor) */
 	char mq_name[sizeof(msg->reg.mq_name) + 1];
@@ -516,15 +579,51 @@ static void handle_register(struct prism_state *ps, const struct prism_msg *msg)
 		return;
 	}
 
+	if (!mon) {
+		if (comp->monitor_count <= 0) {
+			send_error(app_mq, "no monitors available");
+		} else {
+			char reason[128];
+
+			snprintf(reason, sizeof(reason), "display '%s' not found", req_name);
+			ERR("REGISTER: %s; rejecting client\n", reason);
+			send_error(app_mq, reason);
+		}
+		mq_close(app_mq);
+		return;
+	}
+
+	pthread_mutex_lock(&mon->mutex);
+
+	/* Find a free window slot on the target monitor */
+	struct prism_window *win = NULL;
+	for (int i = 0; i < PRISM_MAX_APPS; i++) {
+		if (!mon->windows[i].active) {
+			win = &mon->windows[i];
+			break;
+		}
+	}
 	if (!win) {
+		pthread_mutex_unlock(&mon->mutex);
 		send_error(app_mq, "max apps reached");
+		mq_close(app_mq);
+		return;
+	}
+
+	/* Validate client-supplied buffer dimensions and format */
+	if (!msg->reg.width || !msg->reg.height || msg->reg.width > 8192 || msg->reg.height > 8192 ||
+		msg->reg.format != SURFACEFORMAT_B8G8R8A8_UNORM) {
+		pthread_mutex_unlock(&mon->mutex);
+		send_error(app_mq, "invalid buffer dimensions or format");
 		mq_close(app_mq);
 		return;
 	}
 
 	memset(win, 0, sizeof(*win));
 	win->active = 1;
-	win->id = ++ps->next_id;
+	pthread_mutex_lock(&comp->id_lock);
+	win->id = ++comp->next_id;
+	pthread_mutex_unlock(&comp->id_lock);
 	win->current_idx = -1;
 	win->last_commit_idx = -1;
 	win->app_mq = app_mq;
@@ -533,42 +632,21 @@ static void handle_register(struct prism_state *ps, const struct prism_msg *msg)
 	win->w = msg->reg.w;
 	win->h = msg->reg.h;
 
-	/* Clamp window rectangle to framebuffer bounds (use uint64_t to avoid overflow) */
-	if (win->x >= ps->fb_w) {
-		win->x = ps->fb_w > 0 ? ps->fb_w - 1 : 0;
-	}
-	if (win->y >= ps->fb_h) {
-		win->y = ps->fb_h > 0 ? ps->fb_h - 1 : 0;
-	}
-	if ((uint64_t)win->x + win->w > ps->fb_w) {
-		win->w = ps->fb_w - win->x;
-	}
-	if ((uint64_t)win->y + win->h > ps->fb_h) {
-		win->h = ps->fb_h - win->y;
-	}
-
-	/* Validate client-supplied buffer dimensions and format */
-	if (!msg->reg.width || !msg->reg.height || msg->reg.width > 8192 || msg->reg.height > 8192 ||
-		msg->reg.format != SURFACEFORMAT_B8G8R8A8_UNORM) {
-		send_error(app_mq, "invalid buffer dimensions or format");
-		win->active = 0;
-		mq_close(app_mq);
-		return;
-	}
-
 	/* Import each shared buffer */
 	for (int i = 0; i < PRISM_BUFS_PER_APP; i++) {
-		struct iegd_import_bo imp = {
+		struct iegd_import_gpuvm imp = {
 			.global_handle = msg->reg.global_handles[i],
 		};
-		if (ioctl(ps->fd, IEGD_IOCTL_IMPORT_BO, &imp) < 0) {
-			ERR("REGISTER: import_bo[%d] gh=0x%x failed: %s\n", i, msg->reg.global_handles[i], IEGD_TEST_STRERR(errno));
-			send_error(app_mq, "import failed");
+		if (ioctl(comp->fd, IEGD_IOCTL_IMPORT_GPUVM, &imp) < 0) {
+			ERR("REGISTER: import_gpuvm[%d] gh=0x%x failed: %s\n", i, msg->reg.global_handles[i],
+				IEGD_TEST_STRERR(errno));
 			for (int j = 0; j < i; j++) {
-				struct iegd_bo_handle fh = {.handle = win->local_handles[j]};
-				ioctl(ps->fd, IEGD_IOCTL_FREE_BO, &fh);
+				struct iegd_close_gpuvm fh = {.handle = win->local_handles[j]};
+				ioctl(comp->fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 			}
 			win->active = 0;
+			pthread_mutex_unlock(&mon->mutex);
+			send_error(app_mq, "import failed");
 			mq_close(app_mq);
 			return;
 		}
@@ -585,14 +663,18 @@ static void handle_register(struct prism_state *ps, const struct prism_msg *msg)
 	win->commit_mask = 0;
 	win->initialized = 1;
 
-	INFO("REGISTER: id=%u mq='%s' rect=(%u,%u %ux%u) %ux%u fmt=0x%x tiling=%u cf=0x%x handles=[0x%x,0x%x,0x%x]\n",
-		 win->id, mq_name, win->x, win->y, win->w, win->h, win->buf_w, win->buf_h, win->buf_format, win->buf_tiling,
-		 win->buf_compression_format, win->local_handles[0], win->local_handles[1], win->local_handles[2]);
+	uint32_t assigned_id = win->id;
+	pthread_cond_signal(&mon->cond);
+	pthread_mutex_unlock(&mon->mutex);
+
+	INFO("REGISTER: id=%u mq='%s' display='%s' rect=(%u,%u %ux%u) %ux%u fmt=0x%x tiling=%u cf=0x%x\n", assigned_id,
+		 mq_name, mon->display_name, msg->reg.x, msg->reg.y, msg->reg.w, msg->reg.h, msg->reg.width, msg->reg.height,
+		 msg->reg.format, msg->reg.tiling, msg->reg.compression_format);
 
 	struct prism_msg reply;
 	memset(&reply, 0, sizeof(reply));
 	reply.type = PRISM_MSG_REGISTER_OK;
-	reply.reg_ok.id = win->id;
+	reply.reg_ok.id = assigned_id;
 	send_reply(app_mq, &reply);
 }
 
@@ -602,7 +684,7 @@ static void handle_register(struct prism_state *ps, const struct prism_msg *msg)
  * @param id Window ID to search for.
  * @return Pointer to the window, or NULL if not found.
  */
-static struct prism_window *find_window(struct prism_state *ps, uint32_t id)
+static struct prism_window *find_window(struct prism_monitor *ps, uint32_t id)
 {
 	for (int i = 0; i < PRISM_MAX_APPS; i++) {
 		if (ps->windows[i].active && ps->windows[i].id == id) {
@@ -614,10 +696,10 @@ static struct prism_window *find_window(struct prism_state *ps, uint32_t id)
 
 /**
  * @brief Handle PRISM_MSG_COMMIT: mark a client buffer as ready for presentation.
- * @param ps  Compositor state (must be called under g_mutex).
+ * @param ps  Monitor state (must be called under the monitor mutex).
  * @param msg Incoming commit message with window ID and buffer index.
  */
-static void handle_commit(struct prism_state *ps, const struct prism_msg *msg)
+static void handle_commit(struct prism_monitor *ps, const struct prism_msg *msg)
 {
 	struct prism_window *win = find_window(ps, msg->commit.id);
 	if (!win || !win->initialized) {
@@ -643,13 +725,13 @@ static void handle_commit(struct prism_state *ps, const struct prism_msg *msg)
 }
 
 /**
- * @brief Mark a window for deferred cleanup (called under g_mutex).
+ * @brief Mark a window for deferred cleanup (called under the monitor mutex).
  *
- * Clears 'active' so the compositor loop skips this window, but does
+ * Clears 'active' so the monitor thread skips this window, but does
  * NOT free handles — that happens in cleanup_window() after the
  * current frame's blits are done.
  */
-static void handle_unregister(struct prism_state *ps, const struct prism_msg *msg)
+static void handle_unregister(struct prism_monitor *ps, const struct prism_msg *msg)
 {
 	struct prism_window *win = find_window(ps, msg->unreg.id);
 	if (!win) {
@@ -673,13 +755,13 @@ static void handle_unregister(struct prism_state *ps, const struct prism_msg *ms
  * frame are complete, so no in-flight GPU submit can reference the
  * handles being freed.
  */
-static void cleanup_window(struct prism_state *ps, struct prism_window *win)
+static void cleanup_window(struct prism_monitor *ps, struct prism_window *win)
 {
 	if (win->initialized) {
 		for (int i = 0; i < PRISM_BUFS_PER_APP; i++) {
 			if (win->local_handles[i]) {
-				struct iegd_bo_handle fh = {.handle = win->local_handles[i]};
-				ioctl(ps->fd, IEGD_IOCTL_FREE_BO, &fh);
+				struct iegd_close_gpuvm fh = {.handle = win->local_handles[i]};
+				ioctl(ps->fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 			}
 		}
 	}
@@ -691,39 +773,21 @@ static void cleanup_window(struct prism_state *ps, struct prism_window *win)
 	memset(win, 0, sizeof(*win));
 }
 
+/* ── Message dispatcher thread ───────────────────────────────────────── */
 /**
- * @brief Dispatch non-locked message types (REGISTER, unknown).
- * @param ps  Compositor state.
- * @param msg Incoming message to dispatch.
- */
-static void dispatch_message(struct prism_state *ps, const struct prism_msg *msg)
-{
-	switch (msg->type) {
-	case PRISM_MSG_REGISTER:
-		handle_register(ps, msg);
-		break;
-	case PRISM_MSG_UNREGISTER:
-		handle_unregister(ps, msg);
-		break;
-	default:
-		ERR("Unknown message type %u\n", msg->type);
-		break;
-	}
-}
-
-/* ── Message receiver thread ──────────────────────────────────────────── */
-/**
- * @brief Message receiver thread entry point.
+ * @brief Dispatcher thread: reads the shared server MQ and routes each message
+ *        to the owning monitor thread.
  *
- * Reads messages from the server MQ and dispatches them.
- * All message types are handled under g_mutex.
+ * REGISTER is routed by display name (see handle_register); COMMIT/UNREGISTER
+ * are routed by window id to the monitor that owns the window.  Per-monitor
+ * state is always mutated under that monitor's own mutex.
  *
- * @param arg Pointer to the compositor's prism_state.
+ * @param arg Pointer to the compositor state.
  * @return NULL on thread exit.
  */
-static void *msg_thread_func(void *arg)
+static void *dispatcher_thread_func(void *arg)
 {
-	struct prism_state *ps = arg;
+	struct prism_compositor *comp = arg;
 
 	while (!g_stop) {
 		struct prism_msg msg;
@@ -732,7 +796,7 @@ static void *msg_thread_func(void *arg)
 		clock_gettime(CLOCK_REALTIME, &ts);
 		ts.tv_sec += 1;
 
-		ssize_t n = mq_timedreceive(ps->server_mq, (char *)&msg, sizeof(msg), NULL, &ts);
+		ssize_t n = mq_timedreceive(comp->server_mq, (char *)&msg, sizeof(msg), NULL, &ts);
 		if (n < 0) {
 			if (errno == ETIMEDOUT || errno == EINTR) {
 				continue;
@@ -742,22 +806,47 @@ static void *msg_thread_func(void *arg)
 		}
 
 		switch (msg.type) {
-		case PRISM_MSG_COMMIT:
-			pthread_mutex_lock(&g_mutex);
-			handle_commit(ps, &msg);
-			pthread_cond_signal(&g_cond);
-			pthread_mutex_unlock(&g_mutex);
+		case PRISM_MSG_REGISTER:
+			handle_register(comp, &msg);
 			break;
-		case PRISM_MSG_UNREGISTER:
-			pthread_mutex_lock(&g_mutex);
-			handle_unregister(ps, &msg);
-			pthread_cond_signal(&g_cond);
-			pthread_mutex_unlock(&g_mutex);
+		case PRISM_MSG_COMMIT: {
+			int handled = 0;
+			for (int i = 0; i < comp->monitor_count && !handled; i++) {
+				struct prism_monitor *mon = &comp->monitors[i];
+
+				pthread_mutex_lock(&mon->mutex);
+				if (find_window(mon, msg.commit.id)) {
+					handle_commit(mon, &msg);
+					pthread_cond_signal(&mon->cond);
+					handled = 1;
+				}
+				pthread_mutex_unlock(&mon->mutex);
+			}
+			if (!handled) {
+				ERR("COMMIT: unknown id %u\n", msg.commit.id);
+			}
 			break;
+		}
+		case PRISM_MSG_UNREGISTER: {
+			for (int i = 0; i < comp->monitor_count; i++) {
+				struct prism_monitor *mon = &comp->monitors[i];
+				int handled = 0;
+
+				pthread_mutex_lock(&mon->mutex);
+				if (find_window(mon, msg.unreg.id)) {
+					handle_unregister(mon, &msg);
+					pthread_cond_signal(&mon->cond);
+					handled = 1;
+				}
+				pthread_mutex_unlock(&mon->mutex);
+				if (handled) {
+					break;
+				}
+			}
+			break;
+		}
 		default:
-			pthread_mutex_lock(&g_mutex);
-			dispatch_message(ps, &msg);
-			pthread_mutex_unlock(&g_mutex);
+			ERR("Unknown message type %u\n", msg.type);
 			break;
 		}
 	}
@@ -771,11 +860,16 @@ static void *msg_thread_func(void *arg)
  * @param ps Compositor state.
  * @return 0 on success, -1 on failure.
  */
-static int do_page_flip(struct prism_state *ps)
+static int do_page_flip(struct prism_monitor *ps)
 {
 	struct iegd_page_flip_wait wb = {.pipe = 0, .flags = IEGD_PAGE_FLIP_QUERY};
-	struct iegd_page_flip flip = {.handle = ps->fb_handle, .pad = 0};
+	struct iegd_page_flip flip = {.handle = ps->fb_handle, .flags = 0};
 	int ret = 0;
+
+	if (ps->display_name[0] != '\0') {
+		snprintf(wb.display_name, sizeof(wb.display_name), "%s", ps->display_name);
+		snprintf(flip.display_name, sizeof(flip.display_name), "%s", ps->display_name);
+	}
 
 	if (!flip.handle) {
 		ERR("PAGE_FLIP: invalid handle 0\n");
@@ -830,7 +924,7 @@ static void send_release(struct prism_window *win, uint8_t release_mask)
  * @param ps Compositor state.
  * @return 1 if at least one window has a displayable buffer, 0 otherwise.
  */
-static int has_any_displayable(struct prism_state *ps)
+static int has_any_displayable(struct prism_monitor *ps)
 {
 	for (int i = 0; i < PRISM_MAX_APPS; i++) {
 		struct prism_window *win = &ps->windows[i];
@@ -847,20 +941,42 @@ static int has_any_displayable(struct prism_state *ps)
  * @param ps Compositor state.
  * @return 0 on success, -1 if display is not available.
  */
-static int init_framebuffers(struct prism_state *ps)
+static int init_framebuffers(struct prism_monitor *ps)
 {
 	struct iegd_display_info disp;
+	struct iegd_display_list display_list;
 
-	memset(&disp, 0, sizeof(disp));
-	if (ioctl(ps->fd, IEGD_IOCTL_GET_DISPLAY_INFO, &disp) < 0 || disp.width == 0 || disp.height == 0) {
-		ERR("GET_DISPLAY_INFO failed — display not available\n");
+	memset(&display_list, 0, sizeof(display_list));
+	if (ioctl(ps->fd, IEGD_IOCTL_GET_DISPLAY_LIST, &display_list) < 0 || display_list.count == 0) {
+		ERR("GET_DISPLAY_LIST failed — display not available\n");
 		return -1;
 	}
+	disp = display_list.displays[0];
+	if (ps->display_name[0] != '\0') {
+		for (u32 i = 0; i < display_list.count; i++) {
+			if (strcmp(display_list.displays[i].display_name, ps->display_name) == 0) {
+				disp = display_list.displays[i];
+				break;
+			}
+		}
+		if (strcmp(disp.display_name, ps->display_name) != 0) {
+			ERR("Display %s not found\n", ps->display_name);
+			return -1;
+		}
+	}
+	if (disp.width == 0 || disp.height == 0) {
+		ERR("Selected display has zero dimensions\n");
+		return -1;
+	}
+	INFO("─── Monitor %d: \"%s\" (display index %u) ───\n", ps->index, disp.display_name, disp.display_index);
+	INFO("  Resolution: %ux%u   stride: %u bytes   tiling: %u   format: 0x%x (%s)\n", disp.width, disp.height,
+		 disp.stride, disp.tiling, disp.format, disp.format == 0 ? "XRGB8888, 32bpp" : "unknown");
+	snprintf(ps->display_name, sizeof(ps->display_name), "%s", disp.display_name);
 
 	memset(ps->scanout_handles, 0, sizeof(ps->scanout_handles));
 	memset(ps->scanout_gpu_addrs, 0, sizeof(ps->scanout_gpu_addrs));
 
-	/* Compressed scanout: allocate SCANOUT BOs with COMPRESSED so the
+	/* Compressed scanout: allocate SCANOUT GPUVMs with COMPRESSED so the
 	 * display engine performs Render Decompression directly and BCS blits
 	 * from the client stay in compression pass-through mode. Set
 	 * IEGD_PRISM_SCANOUT_COMP=0 to disable and use plain scanout.
@@ -879,39 +995,40 @@ static int init_framebuffers(struct prism_state *ps)
 	uint32_t scanout_flags = IEGD_ALLOC_SCANOUT | (scanout_compressed ? IEGD_ALLOC_COMPRESSED : 0u);
 
 	for (int i = 0; i < 2; i++) {
-		struct iegd_alloc_bo scan_alloc = {
+		struct iegd_alloc_gpuvm scan_alloc = {
 			.size = 0, /* ignored for IEGD_ALLOC_SCANOUT */
 			.vma_alignment = 1,
 			.flags = scanout_flags,
 			.pad = 0,
 		};
+		snprintf(scan_alloc.display_name, sizeof(scan_alloc.display_name), "%s", disp.display_name);
 
-		if (ioctl(ps->fd, IEGD_IOCTL_ALLOC_BO, &scan_alloc) < 0) {
+		if (ioctl(ps->fd, IEGD_IOCTL_ALLOC_GPUVM, &scan_alloc) < 0) {
 			/* Auto-downgrade to plain SCANOUT if flat-CCS is unavailable
 			 * (BIOS did not enable the metadata carveout).  Only retry on
 			 * the very first allocation — once we've committed to a mode
-			 * for BO 0, BO 1 must match. */
+			 * for GPUVM 0, GPUVM 1 must match. */
 			if (errno == EOPNOTSUPP && scanout_compressed && i == 0) {
 				INFO("flat-CCS unavailable (EOPNOTSUPP); falling back to plain scanout\n");
 				scanout_compressed = 0;
 				scanout_flags = IEGD_ALLOC_SCANOUT;
 				scan_alloc.flags = scanout_flags;
-				if (ioctl(ps->fd, IEGD_IOCTL_ALLOC_BO, &scan_alloc) == 0) {
+				if (ioctl(ps->fd, IEGD_IOCTL_ALLOC_GPUVM, &scan_alloc) == 0) {
 					ps->scanout_handles[i] = scan_alloc.handle;
 					ps->scanout_gpu_addrs[i] = scan_alloc.gpu_addr;
 					continue;
 				}
 			}
 			if (errno == EACCES) {
-				ERR("ALLOC_BO(SCANOUT)[%d] denied: not the display owner "
+				ERR("ALLOC_GPUVM(SCANOUT)[%d] denied: not the display owner "
 					"(another process holds scanout/page-flip permission)\n",
 					i);
 			} else {
-				ERR("ALLOC_BO(SCANOUT)[%d] failed: %s\n", i, IEGD_TEST_STRERR(errno));
+				ERR("ALLOC_GPUVM(SCANOUT)[%d] failed: %s\n", i, IEGD_TEST_STRERR(errno));
 			}
 			for (int j = 0; j < i; j++) {
-				struct iegd_bo_handle fh = {.handle = ps->scanout_handles[j]};
-				ioctl(ps->fd, IEGD_IOCTL_FREE_BO, &fh);
+				struct iegd_close_gpuvm fh = {.handle = ps->scanout_handles[j]};
+				ioctl(ps->fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 				ps->scanout_handles[j] = 0;
 				ps->scanout_gpu_addrs[j] = 0;
 			}
@@ -922,7 +1039,11 @@ static int init_framebuffers(struct prism_state *ps)
 		ps->scanout_gpu_addrs[i] = scan_alloc.gpu_addr;
 	}
 
-	INFO("Scanout mode: %s\n", scanout_compressed ? "flat-CCS compressed (WC+COMP_EN)" : "plain");
+	for (int i = 0; i < 2; i++) {
+		INFO("  Scanout buffer %d: handle=0x%x gpu=0x%llx\n", i, ps->scanout_handles[i],
+			 (unsigned long long)ps->scanout_gpu_addrs[i]);
+	}
+	INFO("  Scanout mode: %s\n", scanout_compressed ? "flat-CCS compressed (WC+COMP_EN)" : "plain");
 
 	ps->fb_surf = (struct render_surface){
 		.width = disp.width,
@@ -940,13 +1061,232 @@ static int init_framebuffers(struct prism_state *ps)
 	ps->fb_stride = disp.stride;
 	ps->front_scanout = 0;
 
-	INFO("Framebuffer: %ux%u stride=%u tiling=%u (hw_tilemode=%u) gpu=0x%llx\n", ps->fb_w, ps->fb_h, ps->fb_stride,
+	INFO("  Framebuffer: %ux%u stride=%u tiling=%u (hw_tilemode=%u) gpu=0x%llx\n", ps->fb_w, ps->fb_h, ps->fb_stride,
 		 disp.tiling, ps->fb_surf.tiling, (unsigned long long)ps->fb_surf.gpu_addr);
 
 	if (refresh_back_buffer(ps) < 0) {
 		return -1;
 	}
 
+	return 0;
+}
+
+/* ── Initial background paint ─────────────────────────────────────────── */
+/**
+ * @brief Paint the background image to both scanout buffers of one monitor.
+ * @param ps Monitor state (must already have fb/bg initialized).
+ * @return 0 on success, -1 on failure.
+ */
+static int paint_background(struct prism_monitor *ps)
+{
+	if (!ps->bg_loaded) {
+		ps->bg_pending = 0;
+		return 0;
+	}
+
+	int paint_eq = ps->use_rcs ? ps->eq_id : ps->bcs_eq_id;
+
+	for (int i = 0; i < 2; i++) {
+		if (refresh_back_buffer(ps) < 0) {
+			return -1;
+		}
+
+		struct iegd_alloc_gpuvm bb_alloc;
+		void *bb_map = NULL;
+		if (alloc_and_map(ps->fd, BB_SIZE, &bb_alloc, &bb_map, 0) < 0) {
+			release_back_buffer(ps);
+			return -1;
+		}
+
+		struct render_rect src_rect = {.x = 0, .y = 0, .w = ps->bg_surf.width, .h = ps->bg_surf.height};
+		struct render_rect dst_rect = {.x = 0, .y = 0, .w = ps->fb_w, .h = ps->fb_h};
+		int build_ok = 0;
+
+		if (ps->use_rcs) {
+			struct blit_ctx bctx;
+			build_ok = build_blit_start(&bctx, (uint32_t *)bb_map, bb_alloc.gpu_addr, BB_SIZE, &ps->fb_surf) == 0 &&
+					   build_blit(&bctx, &(struct blit_op){.src = &ps->bg_surf,
+														   .src_rect = &src_rect,
+														   .dst_rect = &dst_rect,
+														   .mode = RENDER_MODE_TEXTURE,
+														   .alpha = 1.0f}) == 0 &&
+					   build_blit_end(&bctx) == 0;
+		} else {
+			struct copy_ctx cctx;
+			build_copy_start(&cctx, (uint32_t *)bb_map, bb_alloc.gpu_addr, BB_SIZE);
+			struct block_copy_op bop = {
+				.src = &ps->bg_surf,
+				.src_rect = &src_rect,
+				.dst = &ps->fb_surf,
+				.dst_rect = &dst_rect,
+				.src_compression_format = (uint8_t)ps->bg_surf.compression_format,
+				.dst_compression_format = (uint8_t)ps->fb_surf.compression_format,
+			};
+			build_ok = build_block_copy(&cctx, &bop) == 0;
+			if (build_ok) {
+				/* Manual CCS-aware epilogue (MI_FLUSH_DW | MI_FLUSH_DW_CCS
+				 * + MI_BATCH_BUFFER_END) — same as compose_frame_output(). */
+				if (cctx.ci + 5 > cctx.batch_dwords) {
+					build_ok = 0;
+				} else {
+					cctx.batch[cctx.ci++] = MI_FLUSH_DW | MI_FLUSH_DW_CCS;
+					cctx.batch[cctx.ci++] = 0;
+					cctx.batch[cctx.ci++] = 0;
+					cctx.batch[cctx.ci++] = 0;
+					cctx.batch[cctx.ci++] = MI_BATCH_BUFFER_END;
+				}
+			}
+		}
+
+		if (!build_ok) {
+			munmap(bb_map, (size_t)BB_SIZE);
+			struct iegd_close_gpuvm fh = {.handle = bb_alloc.handle};
+			ioctl(ps->fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
+			release_back_buffer(ps);
+			return -1;
+		}
+		munmap(bb_map, (size_t)BB_SIZE);
+
+		uint32_t gpuvm_handles[3];
+		uint32_t gpuvm_count = 0;
+		gpuvm_handles_add(gpuvm_handles, &gpuvm_count, bb_alloc.handle);
+		gpuvm_handles_add(gpuvm_handles, &gpuvm_count, ps->fb_handle);
+		gpuvm_handles_add(gpuvm_handles, &gpuvm_count, ps->bg_handle);
+
+		uint32_t seqno = 0;
+		if (iegd_submit_multi(ps->fd, paint_eq, bb_alloc.handle, gpuvm_handles, gpuvm_count, &seqno) < 0) {
+			ERR("Initial background paint failed on iteration %d\n", i);
+			struct iegd_close_gpuvm fh = {.handle = bb_alloc.handle};
+			ioctl(ps->fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
+			release_back_buffer(ps);
+			return -1;
+		}
+
+		struct iegd_close_gpuvm fh = {.handle = bb_alloc.handle};
+		ioctl(ps->fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
+
+		if (seqno) {
+			struct iegd_wait_seqno wait = {
+				.exec_queue_id = (uint32_t)paint_eq,
+				.seqno = seqno,
+				.timeout_ns = -1LL,
+			};
+			if (ioctl(ps->fd, IEGD_IOCTL_WAIT_SEQNO, &wait) < 0) {
+				ERR("Initial background WAIT_SEQNO failed: %s\n", IEGD_TEST_STRERR(errno));
+				release_back_buffer(ps);
+				return -1;
+			}
+		}
+
+		if (do_page_flip(ps) < 0) {
+			release_back_buffer(ps);
+			return -1;
+		}
+		release_back_buffer(ps);
+	}
+	INFO("Background painted to both FB buffers on %s (%s)\n", ps->use_rcs ? "RCS" : "BCS", ps->display_name);
+	ps->bg_pending = 0;
+	return 0;
+}
+
+/* ── Per-monitor GPU setup ────────────────────────────────────────────── */
+/**
+ * @brief Create the monitor's exec queues and initialize its framebuffer,
+ *        background, and FPS overlay.
+ * @param mon Monitor to set up (display_name and sync primitives pre-initialized).
+ * @return 0 on success, -1 on failure.
+ */
+static int monitor_setup(struct prism_monitor *mon)
+{
+	struct iegd_exec_queue_create eq = {
+		.engine_class = IEGD_ENGINE_CLASS_RENDER,
+		.num_batchbuffers = 1,
+	};
+	if (ioctl(mon->fd, IEGD_IOCTL_EXEC_QUEUE_CREATE, &eq) < 0) {
+		ERR("EXEC_QUEUE_CREATE (render) failed for %s: %s\n", mon->display_name, IEGD_TEST_STRERR(errno));
+		return -1;
+	}
+	mon->eq_id = (int)eq.exec_queue_id;
+
+	struct iegd_exec_queue_create bcs_eq = {
+		.engine_class = IEGD_ENGINE_CLASS_BLITTER,
+		.num_batchbuffers = 1,
+	};
+	if (ioctl(mon->fd, IEGD_IOCTL_EXEC_QUEUE_CREATE, &bcs_eq) < 0) {
+		ERR("EXEC_QUEUE_CREATE (blitter) failed for %s: %s\n", mon->display_name, IEGD_TEST_STRERR(errno));
+		struct iegd_exec_queue_destroy deq = {.exec_queue_id = (uint32_t)mon->eq_id};
+		ioctl(mon->fd, IEGD_IOCTL_EXEC_QUEUE_DESTROY, &deq);
+		mon->eq_id = -1;
+		return -1;
+	}
+	mon->bcs_eq_id = (int)bcs_eq.exec_queue_id;
+	INFO("Monitor %d (%s): RCS eq=%d BCS eq=%d\n", mon->index, mon->display_name, mon->eq_id, mon->bcs_eq_id);
+
+	if (init_framebuffers(mon) < 0) {
+		return -1;
+	}
+	if (load_bg_image(mon, mon->comp->argv0) < 0) {
+		return -1;
+	}
+	if (load_digits_image(mon, mon->comp->argv0) < 0) {
+		return -1;
+	}
+	if (paint_background(mon) < 0) {
+		return -1;
+	}
+	return 0;
+}
+
+/* ── Monitor enumeration ──────────────────────────────────────────────── */
+/**
+ * @brief Enumerate displays into per-monitor contexts.
+ *
+ * When the compositor was launched with -d, drives only that display;
+ * otherwise drives every enabled display (up to MAX_PRISM_OUTPUTS).
+ *
+ * @param comp Compositor state.
+ * @return 0 on success, -1 on failure.
+ */
+static int init_monitors(struct prism_compositor *comp)
+{
+	char names[MAX_PRISM_OUTPUTS][IEGD_DISPLAY_NAME_LEN];
+	int count = 0;
+
+	if (comp->req_display_name[0] != '\0') {
+		snprintf(names[0], sizeof(names[0]), "%s", comp->req_display_name);
+		count = 1;
+	} else {
+		struct iegd_display_list list = {0};
+		if (ioctl(comp->fd, IEGD_IOCTL_GET_DISPLAY_LIST, &list) < 0) {
+			ERR("GET_DISPLAY_LIST failed: %s\n", IEGD_TEST_STRERR(errno));
+			return -1;
+		}
+		for (u32 i = 0; i < list.count && count < MAX_PRISM_OUTPUTS; i++) {
+			snprintf(names[count], sizeof(names[count]), "%s", list.displays[i].display_name);
+			count++;
+		}
+	}
+	if (count == 0) {
+		ERR("No displays available\n");
+		return -1;
+	}
+
+	comp->monitor_count = count;
+	for (int i = 0; i < count; i++) {
+		struct prism_monitor *mon = &comp->monitors[i];
+
+		memset(mon, 0, sizeof(*mon));
+		mon->comp = comp;
+		mon->index = i;
+		mon->fd = comp->fd;
+		mon->use_rcs = comp->use_rcs;
+		mon->eq_id = -1;
+		mon->bcs_eq_id = -1;
+		mon->show_fps = 1;
+		snprintf(mon->display_name, sizeof(mon->display_name), "%s", names[i]);
+		pthread_mutex_init(&mon->mutex, NULL);
+		pthread_cond_init(&mon->cond, NULL);
+	}
 	return 0;
 }
 
@@ -992,189 +1332,55 @@ static int kbhit(void)
 }
 
 /**
- * @brief Initialize compositor state: open device, create exec queues, and
- *        paint the initial background on the selected engine.
- * @param ps      Compositor state to initialize.
+ * @brief Initialize compositor state: open device, enumerate monitors, and set
+ *        up each monitor's exec queues, framebuffer, background, and overlay.
+ * @param comp    Compositor state to initialize.
  * @param argv0   Program path (for background image discovery).
  * @param use_rcs Engine selector: 0 = BCS (XY_FAST_COPY_BLT), 1 = RCS (3D blit).
- *                Stored in ps->use_rcs so the initial background paint and
- *                later compose_frame() calls use the same engine.
+ * @param display_name Optional display restriction; empty = drive all displays.
  * @return 0 on success, -1 on failure.
  */
-static int prism_init(struct prism_state *ps, const char *argv0, int use_rcs)
+static int prism_init(struct prism_compositor *comp, const char *argv0, int use_rcs, const char *display_name)
 {
-	memset(ps, 0, sizeof(*ps));
-	ps->server_mq = (mqd_t)-1;
-	ps->fd = -1;
-	ps->eq_id = -1;
-	ps->bcs_eq_id = -1;
-	ps->next_id = 0;
-	ps->show_fps = 1;
-	ps->use_rcs = use_rcs;
+	memset(comp, 0, sizeof(*comp));
+	comp->server_mq = (mqd_t)-1;
+	comp->fd = -1;
+	comp->use_rcs = use_rcs;
+	comp->argv0 = argv0;
+	comp->next_id = 0;
+	pthread_mutex_init(&comp->id_lock, NULL);
+	if (display_name && display_name[0] != '\0') {
+		snprintf(comp->req_display_name, sizeof(comp->req_display_name), "%s", display_name);
+	}
 
-	ps->fd = open("/dev/iegd", O_RDWR);
-	if (ps->fd < 0) {
+	comp->fd = open("/dev/iegd", O_RDWR);
+	if (comp->fd < 0) {
 		ERR("Failed to open /dev/iegd: %s\n", IEGD_TEST_STRERR(errno));
 		return -1;
 	}
 
-	struct iegd_exec_queue_create eq = {
-		.engine_class = IEGD_ENGINE_CLASS_RENDER,
-		.num_batchbuffers = 1,
-	};
-	if (ioctl(ps->fd, IEGD_IOCTL_EXEC_QUEUE_CREATE, &eq) < 0) {
-		ERR("EXEC_QUEUE_CREATE (render) failed: %s\n", IEGD_TEST_STRERR(errno));
-		close(ps->fd);
+	if (init_monitors(comp) < 0) {
 		return -1;
 	}
-	ps->eq_id = (int)eq.exec_queue_id;
-	INFO("Render exec queue: id=%d\n", ps->eq_id);
 
-	struct iegd_exec_queue_create bcs_eq = {
-		.engine_class = IEGD_ENGINE_CLASS_BLITTER,
-		.num_batchbuffers = 1,
-	};
-	if (ioctl(ps->fd, IEGD_IOCTL_EXEC_QUEUE_CREATE, &bcs_eq) < 0) {
-		ERR("EXEC_QUEUE_CREATE (blitter) failed: %s\n", IEGD_TEST_STRERR(errno));
-		{
-			struct iegd_exec_queue_destroy deq = {.exec_queue_id = (uint32_t)ps->eq_id};
-			ioctl(ps->fd, IEGD_IOCTL_EXEC_QUEUE_DESTROY, &deq);
+	for (int i = 0; i < comp->monitor_count; i++) {
+		if (monitor_setup(&comp->monitors[i]) < 0) {
+			ERR("Monitor %d (%s) setup failed\n", i, comp->monitors[i].display_name);
+			return -1;
 		}
-		ps->eq_id = -1;
-		close(ps->fd);
-		ps->fd = -1;
-		return -1;
-	}
-	ps->bcs_eq_id = (int)bcs_eq.exec_queue_id;
-	INFO("BCS exec queue: id=%d\n", ps->bcs_eq_id);
-
-	if (init_framebuffers(ps) < 0) {
-		return -1;
 	}
 
-	if (load_bg_image(ps, argv0) < 0) {
-		return -1;
-	}
-
-	if (load_digits_image(ps, argv0) < 0) {
-		return -1;
-	}
-
-	/* Paint background to both FB buffers on the selected engine */
-	if (ps->bg_loaded) {
-		int paint_eq = ps->use_rcs ? ps->eq_id : ps->bcs_eq_id;
-
-		for (int i = 0; i < 2; i++) {
-			if (refresh_back_buffer(ps) < 0) {
-				return -1;
-			}
-
-			struct iegd_alloc_bo bb_alloc;
-			void *bb_map = NULL;
-			if (alloc_and_map(ps->fd, BB_SIZE, &bb_alloc, &bb_map, 0) < 0) {
-				release_back_buffer(ps);
-				return -1;
-			}
-
-			struct render_rect src_rect = {.x = 0, .y = 0, .w = ps->bg_surf.width, .h = ps->bg_surf.height};
-			struct render_rect dst_rect = {.x = 0, .y = 0, .w = ps->fb_w, .h = ps->fb_h};
-			int build_ok = 0;
-
-			if (ps->use_rcs) {
-				struct blit_ctx bctx;
-				build_ok = build_blit_start(&bctx, (uint32_t *)bb_map, bb_alloc.gpu_addr, BB_SIZE, &ps->fb_surf) == 0 &&
-						   build_blit(&bctx, &(struct blit_op){.src = &ps->bg_surf,
-															   .src_rect = &src_rect,
-															   .dst_rect = &dst_rect,
-															   .mode = RENDER_MODE_TEXTURE,
-															   .alpha = 1.0f}) == 0 &&
-						   build_blit_end(&bctx) == 0;
-			} else {
-				struct copy_ctx cctx;
-				build_copy_start(&cctx, (uint32_t *)bb_map, bb_alloc.gpu_addr, BB_SIZE);
-				struct block_copy_op bop = {
-					.src = &ps->bg_surf,
-					.src_rect = &src_rect,
-					.dst = &ps->fb_surf,
-					.dst_rect = &dst_rect,
-					.src_compression_format = (uint8_t)ps->bg_surf.compression_format,
-					.dst_compression_format = (uint8_t)ps->fb_surf.compression_format,
-				};
-				build_ok = build_block_copy(&cctx, &bop) == 0;
-				if (build_ok) {
-					/* Manual CCS-aware epilogue (MI_FLUSH_DW | MI_FLUSH_DW_CCS
-					 * + MI_BATCH_BUFFER_END) — same as compose_frame(). */
-					if (cctx.ci + 5 > cctx.batch_dwords) {
-						build_ok = 0;
-					} else {
-						cctx.batch[cctx.ci++] = MI_FLUSH_DW | MI_FLUSH_DW_CCS;
-						cctx.batch[cctx.ci++] = 0;
-						cctx.batch[cctx.ci++] = 0;
-						cctx.batch[cctx.ci++] = 0;
-						cctx.batch[cctx.ci++] = MI_BATCH_BUFFER_END;
-					}
-				}
-			}
-
-			if (!build_ok) {
-				munmap(bb_map, BB_SIZE);
-				struct iegd_bo_handle fh = {.handle = bb_alloc.handle};
-				ioctl(ps->fd, IEGD_IOCTL_FREE_BO, &fh);
-				release_back_buffer(ps);
-				return -1;
-			}
-			munmap(bb_map, BB_SIZE);
-
-			uint32_t bo_handles[3];
-			uint32_t bo_count = 0;
-			bo_handles_add(bo_handles, &bo_count, bb_alloc.handle);
-			bo_handles_add(bo_handles, &bo_count, ps->fb_handle);
-			bo_handles_add(bo_handles, &bo_count, ps->bg_handle);
-
-			uint32_t seqno = 0;
-			if (iegd_submit_multi(ps->fd, paint_eq, bb_alloc.handle, bo_handles, bo_count, &seqno) < 0) {
-				ERR("Initial background paint failed on iteration %d\n", i);
-				struct iegd_bo_handle fh = {.handle = bb_alloc.handle};
-				ioctl(ps->fd, IEGD_IOCTL_FREE_BO, &fh);
-				release_back_buffer(ps);
-				return -1;
-			}
-
-			struct iegd_bo_handle fh = {.handle = bb_alloc.handle};
-			ioctl(ps->fd, IEGD_IOCTL_FREE_BO, &fh);
-
-			if (seqno) {
-				struct iegd_wait_seqno wait = {
-					.exec_queue_id = (uint32_t)paint_eq,
-					.seqno = seqno,
-					.timeout_ns = -1LL,
-				};
-				if (ioctl(ps->fd, IEGD_IOCTL_WAIT_SEQNO, &wait) < 0) {
-					ERR("Initial background WAIT_SEQNO failed: %s\n", IEGD_TEST_STRERR(errno));
-					release_back_buffer(ps);
-					return -1;
-				}
-			}
-
-			if (do_page_flip(ps) < 0) {
-				release_back_buffer(ps);
-				return -1;
-			}
-			release_back_buffer(ps);
-		}
-		INFO("Background painted to both FB buffers on %s\n", ps->use_rcs ? "RCS" : "BCS");
-	}
-
+	INFO("Driving %d monitor(s)\n", comp->monitor_count);
 	return 0;
 }
 
 /**
- * @brief Create the server MQ and start the message receiver thread.
- * @param ps      Compositor state.
- * @param tid_out Receives the message thread handle.
+ * @brief Create the shared server MQ and start the dispatcher thread.
+ * @param comp    Compositor state.
+ * @param tid_out Receives the dispatcher thread handle.
  * @return 0 on success, -1 on failure.
  */
-static int start_message_server(struct prism_state *ps, pthread_t *tid_out)
+static int start_message_server(struct prism_compositor *comp, pthread_t *tid_out)
 {
 	mq_unlink(PRISM_MQ_NAME);
 
@@ -1184,16 +1390,16 @@ static int start_message_server(struct prism_state *ps, pthread_t *tid_out)
 		.mq_msgsize = sizeof(struct prism_msg),
 		.mq_curmsgs = 0,
 	};
-	ps->server_mq = mq_open(PRISM_MQ_NAME, O_CREAT | O_RDONLY, 0600, &attr);
-	if (ps->server_mq == (mqd_t)-1) {
+	comp->server_mq = mq_open(PRISM_MQ_NAME, O_CREAT | O_RDONLY, 0600, &attr);
+	if (comp->server_mq == (mqd_t)-1) {
 		ERR("mq_open '%s' failed: %s\n", PRISM_MQ_NAME, IEGD_TEST_STRERR(errno));
 		return -1;
 	}
 	INFO("Server MQ '%s' created\n", PRISM_MQ_NAME);
 
-	if (pthread_create(tid_out, NULL, msg_thread_func, ps) != 0) {
+	if (pthread_create(tid_out, NULL, dispatcher_thread_func, comp) != 0) {
 		ERR("pthread_create failed: %s\n", IEGD_TEST_STRERR(errno));
-		mq_close(ps->server_mq);
+		mq_close(comp->server_mq);
 		mq_unlink(PRISM_MQ_NAME);
 		return -1;
 	}
@@ -1214,7 +1420,7 @@ static int start_message_server(struct prism_state *ps, pthread_t *tid_out)
  * @param frames_since    Frames-since-last-status counter.
  * @return 0 to continue, -1 on fatal error.
  */
-static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *frames_since)
+static int compose_frame_output(struct prism_monitor *ps, uint32_t *frame_cnt, uint32_t *frames_since)
 {
 	int need_bg = 0;
 
@@ -1234,21 +1440,21 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 	} blits[PRISM_MAX_APPS];
 	int nblit = 0;
 
-	pthread_mutex_lock(&g_mutex);
+	pthread_mutex_lock(&ps->mutex);
 	if (ps->bg_pending && ps->bg_loaded) {
 		need_bg = 1;
 	}
 	ps->bg_pending = 0;
-	pthread_mutex_unlock(&g_mutex);
+	pthread_mutex_unlock(&ps->mutex);
 
 	for (int i = 0; i < PRISM_MAX_APPS; i++) {
 		struct prism_window *win = &ps->windows[i];
 		int blit_idx = -1;
 
-		pthread_mutex_lock(&g_mutex);
+		pthread_mutex_lock(&ps->mutex);
 
 		if (!win->active || !win->initialized) {
-			pthread_mutex_unlock(&g_mutex);
+			pthread_mutex_unlock(&ps->mutex);
 			continue;
 		}
 
@@ -1279,7 +1485,7 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 			win->current_idx = latest;
 			blit_idx = latest;
 			blits[nblit].snap = *win;
-			pthread_mutex_unlock(&g_mutex);
+			pthread_mutex_unlock(&ps->mutex);
 
 			if (release_mask) {
 				send_release(win, release_mask);
@@ -1287,9 +1493,9 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 		} else if (win->current_idx >= 0) {
 			blit_idx = win->current_idx;
 			blits[nblit].snap = *win;
-			pthread_mutex_unlock(&g_mutex);
+			pthread_mutex_unlock(&ps->mutex);
 		} else {
-			pthread_mutex_unlock(&g_mutex);
+			pthread_mutex_unlock(&ps->mutex);
 		}
 
 		if (blit_idx >= 0) {
@@ -1304,19 +1510,19 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 	/* Nothing to compose this frame */
 	if (!need_bg && nblit == 0) {
 		/* Deferred cleanup for unregistered windows */
-		pthread_mutex_lock(&g_mutex);
+		pthread_mutex_lock(&ps->mutex);
 		for (int i = 0; i < PRISM_MAX_APPS; i++) {
 			if (ps->windows[i].pending_cleanup) {
 				cleanup_window(ps, &ps->windows[i]);
 			}
 		}
-		pthread_mutex_unlock(&g_mutex);
+		pthread_mutex_unlock(&ps->mutex);
 		release_back_buffer(ps);
 		return 0;
 	}
 
 	/* Allocate a single 16 KB batch buffer for the whole frame */
-	struct iegd_alloc_bo bb_alloc;
+	struct iegd_alloc_gpuvm bb_alloc;
 	void *bb_map = NULL;
 
 	if (alloc_and_map(ps->fd, BB_SIZE, &bb_alloc, &bb_map, 0) < 0) {
@@ -1324,12 +1530,12 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 		return -1;
 	}
 
-	/* Worst-case BO handles: bb + fb + bg + digits + PRISM_MAX_APPS windows */
-	uint32_t bo_handles[2 + PRISM_MAX_APPS + 2];
-	uint32_t bo_count = 0;
+	/* Worst-case GPUVM handles: bb + fb + bg + digits + PRISM_MAX_APPS windows */
+	uint32_t gpuvm_handles[2 + PRISM_MAX_APPS + 2];
+	uint32_t gpuvm_count = 0;
 
-	bo_handles_add(bo_handles, &bo_count, bb_alloc.handle);
-	bo_handles_add(bo_handles, &bo_count, ps->fb_handle);
+	gpuvm_handles_add(gpuvm_handles, &gpuvm_count, bb_alloc.handle);
+	gpuvm_handles_add(gpuvm_handles, &gpuvm_count, ps->fb_handle);
 
 	if (ps->use_rcs) {
 		/* ── RCS path: 3D scaled blit via render engine ── */
@@ -1351,7 +1557,7 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 				ERR("build_blit failed for bg\n");
 				goto fail;
 			}
-			bo_handles_add(bo_handles, &bo_count, ps->bg_handle);
+			gpuvm_handles_add(gpuvm_handles, &gpuvm_count, ps->bg_handle);
 		}
 
 		/* Window blits */
@@ -1370,9 +1576,24 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 				.gpu_addr = snap->gpu_addrs[idx],
 				.compression_format = snap->buf_compression_format,
 			};
+			uint32_t dst_w = snap->w;
+			uint32_t dst_h = snap->h;
+
+			if (snap->x >= ps->fb_w || snap->y >= ps->fb_h) {
+				continue;
+			}
+			if ((uint64_t)snap->x + dst_w > ps->fb_w) {
+				dst_w = ps->fb_w - snap->x;
+			}
+			if ((uint64_t)snap->y + dst_h > ps->fb_h) {
+				dst_h = ps->fb_h - snap->y;
+			}
+			if (dst_w == 0 || dst_h == 0) {
+				continue;
+			}
 
 			struct render_rect src_rect = {.x = 0, .y = 0, .w = snap->buf_w, .h = snap->buf_h};
-			struct render_rect dst_rect = {.x = snap->x, .y = snap->y, .w = snap->w, .h = snap->h};
+			struct render_rect dst_rect = {.x = snap->x, .y = snap->y, .w = dst_w, .h = dst_h};
 			if (build_blit(&bctx, &(struct blit_op){.src = &src,
 													.src_rect = &src_rect,
 													.dst_rect = &dst_rect,
@@ -1381,7 +1602,7 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 				ERR("build_blit failed for window %u\n", snap->id);
 				goto fail;
 			}
-			bo_handles_add(bo_handles, &bo_count, snap->local_handles[idx]);
+			gpuvm_handles_add(gpuvm_handles, &gpuvm_count, snap->local_handles[idx]);
 		}
 
 		/* FPS overlay */
@@ -1390,7 +1611,7 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 				ERR("fps_overlay_blit failed\n");
 				goto fail;
 			}
-			bo_handles_add(bo_handles, &bo_count, ps->digits_handle);
+			gpuvm_handles_add(gpuvm_handles, &gpuvm_count, ps->digits_handle);
 		}
 
 		if (build_blit_end(&bctx) < 0) {
@@ -1422,7 +1643,7 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 				ERR("build_block_copy failed for bg\n");
 				goto fail;
 			}
-			bo_handles_add(bo_handles, &bo_count, ps->bg_handle);
+			gpuvm_handles_add(gpuvm_handles, &gpuvm_count, ps->bg_handle);
 		}
 
 		/* Window copies */
@@ -1481,7 +1702,7 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 				ERR("build_block_copy failed for window %u (skipping)\n", snap->id);
 				continue;
 			}
-			bo_handles_add(bo_handles, &bo_count, snap->local_handles[idx]);
+			gpuvm_handles_add(gpuvm_handles, &gpuvm_count, snap->local_handles[idx]);
 		}
 
 		/* FPS overlay — uses XY_FAST_COPY_BLT (digits are never CCS,
@@ -1492,7 +1713,7 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 				ERR("fps_overlay_copy failed\n");
 				goto fail;
 			}
-			bo_handles_add(bo_handles, &bo_count, ps->digits_handle);
+			gpuvm_handles_add(gpuvm_handles, &gpuvm_count, ps->digits_handle);
 		}
 
 		/* Manual epilogue: MI_FLUSH_DW | MI_FLUSH_DW_CCS to flush the
@@ -1514,32 +1735,32 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 		}
 	}
 
-	munmap(bb_map, BB_SIZE);
+	munmap(bb_map, (size_t)BB_SIZE);
 	bb_map = NULL;
 
 	uint32_t seqno = 0;
 	int compose_eq = ps->use_rcs ? ps->eq_id : ps->bcs_eq_id;
-	if (iegd_submit_multi(ps->fd, compose_eq, bb_alloc.handle, bo_handles, bo_count, &seqno) < 0) {
+	if (iegd_submit_multi(ps->fd, compose_eq, bb_alloc.handle, gpuvm_handles, gpuvm_count, &seqno) < 0) {
 		ERR("compose_frame: submit failed: %s\n", IEGD_TEST_STRERR(errno));
-		struct iegd_bo_handle fh = {.handle = bb_alloc.handle};
-		ioctl(ps->fd, IEGD_IOCTL_FREE_BO, &fh);
+		struct iegd_close_gpuvm fh = {.handle = bb_alloc.handle};
+		ioctl(ps->fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 		release_back_buffer(ps);
 		return -1;
 	}
 
 	{
-		struct iegd_bo_handle fh = {.handle = bb_alloc.handle};
-		ioctl(ps->fd, IEGD_IOCTL_FREE_BO, &fh);
+		struct iegd_close_gpuvm fh = {.handle = bb_alloc.handle};
+		ioctl(ps->fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 	}
 
 	/* Deferred cleanup for unregistered windows */
-	pthread_mutex_lock(&g_mutex);
+	pthread_mutex_lock(&ps->mutex);
 	for (int i = 0; i < PRISM_MAX_APPS; i++) {
 		if (ps->windows[i].pending_cleanup) {
 			cleanup_window(ps, &ps->windows[i]);
 		}
 	}
-	pthread_mutex_unlock(&g_mutex);
+	pthread_mutex_unlock(&ps->mutex);
 
 	/* Wait for GPU to finish before presenting.  Use a bounded timeout
 	 * so the compositor remains responsive if the GPU hangs.
@@ -1567,43 +1788,31 @@ static int compose_frame(struct prism_state *ps, uint32_t *frame_cnt, uint32_t *
 
 fail:
 	if (bb_map) {
-		munmap(bb_map, BB_SIZE);
+		munmap(bb_map, (size_t)BB_SIZE);
 	}
 	{
-		struct iegd_bo_handle fh = {.handle = bb_alloc.handle};
-		ioctl(ps->fd, IEGD_IOCTL_FREE_BO, &fh);
+		struct iegd_close_gpuvm fh = {.handle = bb_alloc.handle};
+		ioctl(ps->fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 	}
 	release_back_buffer(ps);
 	return -1;
 }
 
 /**
- * @brief Run the compositor main loop until shutdown is requested.
- * @param ps Compositor state.
- * @return Total frames composed.
+ * @brief Per-monitor compositor thread: compose and present frames for one
+ *        monitor until shutdown is requested.
+ * @param arg Pointer to the monitor's prism_monitor.
+ * @return NULL on thread exit.
  */
-static uint32_t compositor_loop(struct prism_state *ps)
+static void *monitor_loop(void *arg)
 {
+	struct prism_monitor *ps = arg;
 	struct timespec last_fps_update;
 	clock_gettime(CLOCK_MONOTONIC, &last_fps_update);
-	uint32_t frame_cnt = 0;
 	uint32_t frames_since_fps = 0;
 
-	INFO("Running (press 'f' to toggle FPS, any other key or Ctrl+C to stop)...\n");
-
 	while (!g_stop) {
-		{
-			int key = kbhit();
-			if (key) {
-				if (key == 'f' || key == 'F') {
-					ps->show_fps = !ps->show_fps;
-				} else {
-					break;
-				}
-			}
-		}
-
-		pthread_mutex_lock(&g_mutex);
+		pthread_mutex_lock(&ps->mutex);
 
 		if (!has_any_displayable(ps) && !ps->bg_pending) {
 			struct timespec ts;
@@ -1613,14 +1822,17 @@ static uint32_t compositor_loop(struct prism_state *ps)
 				ts.tv_sec++;
 				ts.tv_nsec -= 1000000000L;
 			}
-			pthread_cond_timedwait(&g_cond, &g_mutex, &ts);
+			pthread_cond_timedwait(&ps->cond, &ps->mutex, &ts);
 		}
 
 		int skip_compose = g_stop || (!has_any_displayable(ps) && !ps->bg_pending);
-		pthread_mutex_unlock(&g_mutex);
+		pthread_mutex_unlock(&ps->mutex);
 
 		if (!skip_compose) {
-			if (compose_frame(ps, &frame_cnt, &frames_since_fps) < 0) {
+			if (compose_frame_output(ps, &ps->frame_cnt, &frames_since_fps) < 0) {
+				/* Fatal: stop every worker so main can tear down and fail. */
+				ps->failed = 1;
+				g_stop = 1;
 				break;
 			}
 		}
@@ -1628,7 +1840,8 @@ static uint32_t compositor_loop(struct prism_state *ps)
 		/* Update overlay FPS every ~1 second */
 		struct timespec now;
 		clock_gettime(CLOCK_MONOTONIC, &now);
-		double fps_elapsed = (now.tv_sec - last_fps_update.tv_sec) + (now.tv_nsec - last_fps_update.tv_nsec) / 1e9;
+		double fps_elapsed =
+			(double)(now.tv_sec - last_fps_update.tv_sec) + ((double)(now.tv_nsec - last_fps_update.tv_nsec) / 1e9);
 		if (fps_elapsed >= 1.0) {
 			double fps = frames_since_fps / fps_elapsed;
 			ps->cur_fps = (uint32_t)(fps + 0.5);
@@ -1637,61 +1850,65 @@ static uint32_t compositor_loop(struct prism_state *ps)
 		}
 	}
 
-	return frame_cnt;
+	return NULL;
 }
 
 /**
  * @brief Clean up all compositor resources.
- * @param ps        Compositor state.
+ * @param comp      Compositor state.
  * @param frame_cnt Total frames composed (for log).
  */
-static void prism_cleanup(struct prism_state *ps, uint32_t frame_cnt)
+static void prism_cleanup(struct prism_compositor *comp, uint32_t frame_cnt)
 {
 	INFO("Shutting down...\n");
 
-	for (int i = 0; i < PRISM_MAX_APPS; i++) {
-		if (ps->windows[i].active || ps->windows[i].pending_cleanup) {
-			ps->windows[i].pending_cleanup = 1;
-			cleanup_window(ps, &ps->windows[i]);
-		}
-	}
-
-	if (ps->server_mq != (mqd_t)-1) {
-		mq_close(ps->server_mq);
+	if (comp->server_mq != (mqd_t)-1) {
+		mq_close(comp->server_mq);
 		mq_unlink(PRISM_MQ_NAME);
 	}
 
-	if (ps->eq_id >= 0) {
-		struct iegd_exec_queue_destroy d = {.exec_queue_id = (uint32_t)ps->eq_id};
-		ioctl(ps->fd, IEGD_IOCTL_EXEC_QUEUE_DESTROY, &d);
-	}
+	for (int m = 0; m < comp->monitor_count; m++) {
+		struct prism_monitor *mon = &comp->monitors[m];
 
-	if (ps->bcs_eq_id >= 0) {
-		struct iegd_exec_queue_destroy d2 = {.exec_queue_id = (uint32_t)ps->bcs_eq_id};
-		ioctl(ps->fd, IEGD_IOCTL_EXEC_QUEUE_DESTROY, &d2);
-	}
-
-	if (ps->bg_handle) {
-		struct iegd_bo_handle fh = {.handle = ps->bg_handle};
-		ioctl(ps->fd, IEGD_IOCTL_FREE_BO, &fh);
-	}
-
-	if (ps->digits_handle) {
-		struct iegd_bo_handle fh = {.handle = ps->digits_handle};
-		ioctl(ps->fd, IEGD_IOCTL_FREE_BO, &fh);
-	}
-
-	for (int i = 0; i < 2; i++) {
-		if (ps->scanout_handles[i]) {
-			struct iegd_bo_handle fh = {.handle = ps->scanout_handles[i]};
-			ioctl(ps->fd, IEGD_IOCTL_FREE_BO, &fh);
-			ps->scanout_handles[i] = 0;
-			ps->scanout_gpu_addrs[i] = 0;
+		for (int i = 0; i < PRISM_MAX_APPS; i++) {
+			if (mon->windows[i].active || mon->windows[i].pending_cleanup) {
+				mon->windows[i].pending_cleanup = 1;
+				cleanup_window(mon, &mon->windows[i]);
+			}
 		}
+
+		if (mon->eq_id >= 0) {
+			struct iegd_exec_queue_destroy d = {.exec_queue_id = (uint32_t)mon->eq_id};
+			ioctl(comp->fd, IEGD_IOCTL_EXEC_QUEUE_DESTROY, &d);
+		}
+		if (mon->bcs_eq_id >= 0) {
+			struct iegd_exec_queue_destroy d2 = {.exec_queue_id = (uint32_t)mon->bcs_eq_id};
+			ioctl(comp->fd, IEGD_IOCTL_EXEC_QUEUE_DESTROY, &d2);
+		}
+		if (mon->bg_handle) {
+			struct iegd_close_gpuvm fh = {.handle = mon->bg_handle};
+			ioctl(comp->fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
+		}
+		if (mon->digits_handle) {
+			struct iegd_close_gpuvm fh = {.handle = mon->digits_handle};
+			ioctl(comp->fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
+		}
+		for (int i = 0; i < 2; i++) {
+			if (mon->scanout_handles[i]) {
+				struct iegd_close_gpuvm fh = {.handle = mon->scanout_handles[i]};
+				ioctl(comp->fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
+				mon->scanout_handles[i] = 0;
+				mon->scanout_gpu_addrs[i] = 0;
+			}
+		}
+		pthread_mutex_destroy(&mon->mutex);
+		pthread_cond_destroy(&mon->cond);
 	}
 
-	if (ps->fd >= 0) {
-		close(ps->fd);
+	pthread_mutex_destroy(&comp->id_lock);
+
+	if (comp->fd >= 0) {
+		close(comp->fd);
 	}
 	INFO("Prism exited (frames=%u)\n", frame_cnt);
 }
@@ -1704,22 +1921,31 @@ static void prism_cleanup(struct prism_state *ps, uint32_t frame_cnt)
  */
 int main(int argc, char *argv[])
 {
-	struct prism_state ps;
-	pthread_t msg_tid = 0;
+	struct prism_compositor comp;
+	pthread_t dispatcher_tid = 0;
 	uint32_t frame_cnt = 0;
 
+	char target_display[IEGD_DISPLAY_NAME_LEN] = {0};
 	int use_rcs = 0;
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-			printf("Usage: %s [-h] [0|1]\n\n", argv[0]);
+		if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+			snprintf(target_display, sizeof(target_display), "%s", argv[++i]);
+		} else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+			printf("Usage: %s [-h] [-d display] [0|1]\n\n", argv[0]);
 			printf("Prism compositor — IEGD userspace window compositor\n\n");
+			printf("Options:\n");
+			printf("  -h          Show this help message and exit\n");
+			printf("  -d display  Drive only this display (default: all enabled displays)\n\n");
 			printf("Arguments:\n");
 			printf("  0  Use BCS/blitter for composition (default)\n");
 			printf("  1  Use RCS/render engine for composition\n");
 			return 0;
-		}
-		if (argv[i][0] >= '0' && argv[i][0] <= '9') {
-			use_rcs = atoi(argv[i]) != 0;
+		} else if (argv[i][0] >= '0' && argv[i][0] <= '9') {
+			char *endptr = NULL;
+			long val = strtol(argv[i], &endptr, 10);
+			if (*endptr == '\0') {
+				use_rcs = val != 0;
+			}
 		}
 	}
 
@@ -1731,21 +1957,58 @@ int main(int argc, char *argv[])
 
 	INFO("Compose engine: %s\n", use_rcs ? "RCS (render)" : "BCS (blitter)");
 
-	if (prism_init(&ps, argv[0], use_rcs) < 0) {
-		prism_cleanup(&ps, 0);
+	if (prism_init(&comp, argv[0], use_rcs, target_display) < 0) {
+		prism_cleanup(&comp, 0);
 		return 1;
 	}
 
-	if (start_message_server(&ps, &msg_tid) < 0) {
-		prism_cleanup(&ps, 0);
+	if (start_message_server(&comp, &dispatcher_tid) < 0) {
+		prism_cleanup(&comp, 0);
 		return 1;
 	}
 
-	frame_cnt = compositor_loop(&ps);
+	/* Spawn one compositor thread per monitor. */
+	int spawned = 0;
+	int exit_code = 0;
+	for (int i = 0; i < comp.monitor_count; i++) {
+		if (pthread_create(&comp.monitors[i].tid, NULL, monitor_loop, &comp.monitors[i]) != 0) {
+			ERR("pthread_create (monitor %d) failed: %s\n", i, IEGD_TEST_STRERR(errno));
+			exit_code = 1;
+			g_stop = 1;
+			break;
+		}
+		spawned++;
+	}
+
+	INFO("Running (press 'f' to toggle FPS, any other key or Ctrl+C to stop)...\n");
+
+	/* Input loop on the main thread; compositing runs on the monitor threads. */
+	while (!g_stop) {
+		int key = kbhit();
+		if (key) {
+			if (key == 'f' || key == 'F') {
+				for (int i = 0; i < comp.monitor_count; i++) {
+					comp.monitors[i].show_fps = !comp.monitors[i].show_fps;
+				}
+			} else {
+				break;
+			}
+		}
+		struct timespec ts = {.tv_sec = 0, .tv_nsec = 50000000L}; /* 50ms */
+		nanosleep(&ts, NULL);
+	}
 
 	g_stop = 1;
-	pthread_join(msg_tid, NULL);
 
-	prism_cleanup(&ps, frame_cnt);
-	return 0;
+	for (int i = 0; i < spawned; i++) {
+		pthread_join(comp.monitors[i].tid, NULL);
+		frame_cnt += comp.monitors[i].frame_cnt;
+		if (comp.monitors[i].failed) {
+			exit_code = 1;
+		}
+	}
+	pthread_join(dispatcher_tid, NULL);
+
+	prism_cleanup(&comp, frame_cnt);
+	return exit_code;
 }

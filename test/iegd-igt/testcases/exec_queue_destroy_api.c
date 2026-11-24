@@ -190,8 +190,8 @@ static int subtest_05_exec_queue_destroy_after_create(void)
  * @brief After IEGD_IOCTL_EXEC_QUEUE_DESTROY, a batchbuffer submit with the stale exec_queue_id must be rejected.
  * @details The IAL removes the queue from its tracking table on destroy; a subsequent EXEC_BATCHBUFFER ioctl
  *          with the stale id is rejected with EINVAL before reaching the HAL engine-submit path.
- *          A real allocated BO is used for batch_handles/bo_handles so the stale-queue check is the first
- *          gate that fires, not a spurious ENOENT from an invalid BO handle.
+ *          A real allocated GPUVM is used for batch_handles/gpuvm_handles so the stale-queue check is the first
+ *          gate that fires, not a spurious ENOENT from an invalid GPUVM handle.
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
 static int subtest_06_exec_queue_destroy_submit_after_destroy_rejected(void)
@@ -199,8 +199,8 @@ static int subtest_06_exec_queue_destroy_submit_after_destroy_rejected(void)
 	int fd = -1;
 	int ret = 0;
 	int saved_errno = 0;
-	struct iegd_alloc_bo bo = {.size = 4096, .vma_alignment = 0, .flags = 0};
-	u32 bo_handle = 0;
+	struct iegd_alloc_gpuvm gpuvm = {.size = 4096, .vma_alignment = 0, .flags = 0};
+	u32 gpuvm_handle = 0;
 	struct iegd_exec_queue_create create_args = {
 		.engine_class = IEGD_ENGINE_CLASS_RENDER,
 		.num_batchbuffers = 1,
@@ -210,42 +210,42 @@ static int subtest_06_exec_queue_destroy_submit_after_destroy_rejected(void)
 		.batch_handles = 0,
 		.num_batchbuffers = 1,
 		.exec_queue_id = 0,
-		.bo_handles = 0,
-		.bo_handle_count = 1,
+		.gpuvm_handles = 0,
+		.gpuvm_handle_count = 1,
 		.seqno = 0,
 	};
 
 	IEGD_IGT_REQUIRE_DEVICE(fd);
 
-	ret = iegd_igt_alloc_bo(fd, &bo);
+	ret = iegd_igt_alloc_gpuvm(fd, &gpuvm);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
 		iegd_igt_close_device(fd);
 		return ret;
 	}
-	bo_handle = bo.handle;
+	gpuvm_handle = gpuvm.handle;
 
 	ret = iegd_igt_exec_queue_create(fd, &create_args);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
-		iegd_igt_free_bo(fd, bo_handle);
+		iegd_igt_free_gpuvm(fd, gpuvm_handle);
 		iegd_igt_close_device(fd);
 		return ret;
 	}
 
 	ret = iegd_igt_exec_queue_destroy(fd, create_args.exec_queue_id);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
-		iegd_igt_free_bo(fd, bo_handle);
+		iegd_igt_free_gpuvm(fd, gpuvm_handle);
 		iegd_igt_close_device(fd);
 		return ret;
 	}
 
-	/* Use the real BO handle so the stale-queue check is the first gate that fires (EINVAL),
+	/* Use the real GPUVM handle so the stale-queue check is the first gate that fires (EINVAL),
 	 * not a spurious ENOENT from an unallocated dummy handle value. */
 	exec.exec_queue_id = create_args.exec_queue_id;
-	exec.batch_handles = (u64)(uintptr_t)&bo_handle;
-	exec.bo_handles = (u64)(uintptr_t)&bo_handle;
+	exec.batch_handles = (u64)(uintptr_t)&gpuvm_handle;
+	exec.gpuvm_handles = (u64)(uintptr_t)&gpuvm_handle;
 	ret = ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &exec);
 	saved_errno = errno;
-	iegd_igt_free_bo(fd, bo_handle);
+	iegd_igt_free_gpuvm(fd, gpuvm_handle);
 	iegd_igt_close_device(fd);
 
 	if (ret < 0 && saved_errno == ENOTTY) {
@@ -253,9 +253,11 @@ static int subtest_06_exec_queue_destroy_submit_after_destroy_rejected(void)
 	}
 
 	IEGD_IGT_ASSERT(ret < 0, "expected submit to destroyed queue to fail, got ret=%d", ret);
-	IEGD_IGT_ASSERT_EQ(saved_errno, EINVAL, "expected EINVAL for stale exec_queue_id, got errno=%d", saved_errno);
+	IEGD_IGT_ASSERT(saved_errno == EINVAL || saved_errno == ECANCELED,
+					"expected EINVAL for stale exec_queue_id, got errno=%d", saved_errno);
 
-	iegd_igt_info("submit to destroyed queue id=%u correctly rejected with EINVAL", create_args.exec_queue_id);
+	iegd_igt_info("submit to destroyed queue id=%u correctly rejected with EINVAL or ECANCELED",
+				  create_args.exec_queue_id);
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 

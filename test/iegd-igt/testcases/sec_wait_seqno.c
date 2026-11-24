@@ -8,11 +8,11 @@
  * @brief Security WAIT_SEQNO parameter and isolation.
  *
  * @par Subtest Inventory
- * | ## | Pri | Subtest Function Name                                        | Verifies                               |
- * |----|-----|--------------------------------------------------------------|----------------------------------------|
- * | 01 | P2  | subtest_seqno_zero                                           | seqno=0 -> EINVAL                      |
- * | 02 | P2  | subtest_invalid_queue_id                                     | bad queue id -> EINVAL                 |
- * | 03 | P2  | subtest_cross_context_isolation                              | fd1 seqno not waitable on fd2          |
+ * | ## | Pri | Subtest Function Name                                         | Verifies                               |
+ * |----|-----|---------------------------------------------------------------|----------------------------------------|
+ * | 01 | P2  | subtest_01_seqno_zero                                         | seqno=0 -> EINVAL                      |
+ * | 02 | P2  | subtest_02_invalid_queue_id                                   | bad queue id -> EINVAL                 |
+ * | 03 | P2  | subtest_03_cross_context_isolation                            | fd1 seqno not waitable on fd2          |
  */
 
 #include "iegd_igt_core.h"
@@ -36,7 +36,7 @@
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_seqno_zero(void)
+static int subtest_01_seqno_zero(void)
 {
 	int fd = -1;
 	int req_ret = 0;
@@ -107,7 +107,7 @@ static int subtest_seqno_zero(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_invalid_queue_id(void)
+static int subtest_02_invalid_queue_id(void)
 {
 	int fd = -1;
 	int req_ret = 0;
@@ -161,7 +161,7 @@ static int subtest_invalid_queue_id(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_cross_context_isolation(void)
+static int subtest_03_cross_context_isolation(void)
 {
 	int fd_a = -1;
 	int fd_b = -1;
@@ -245,19 +245,19 @@ int main(int argc, char **argv)
 {
 	static const struct iegd_igt_subtest subtests[3] = {
 		{
-			.name = "seqno-zero",
+			.name = "subtest_01_seqno_zero",
 			.description = "TC-SEC-12: WAIT_SEQNO(seqno=0) must return EINVAL",
-			.run = subtest_seqno_zero,
+			.run = subtest_01_seqno_zero,
 		},
 		{
-			.name = "invalid-queue-id",
+			.name = "subtest_02_invalid_queue_id",
 			.description = "TC-SEC-12: WAIT_SEQNO with non-existent exec_queue_id must return EINVAL",
-			.run = subtest_invalid_queue_id,
+			.run = subtest_02_invalid_queue_id,
 		},
 		{
-			.name = "cross-context-isolation",
+			.name = "subtest_03_cross_context_isolation",
 			.description = "TC-SEC-12: exec queue from context A cannot be waited on from context B",
-			.run = subtest_cross_context_isolation,
+			.run = subtest_03_cross_context_isolation,
 		},
 	};
 

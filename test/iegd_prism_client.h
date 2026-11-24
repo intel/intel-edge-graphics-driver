@@ -46,8 +46,9 @@ struct prism_msg
 			uint32_t global_handles[PRISM_BUFS_PER_APP];
 			uint32_t width, height;
 			uint32_t format;
-			uint32_t tiling; /* IEGD_TILING_* */
+			uint32_t tiling;			 /* IEGD_TILING_* */
 			uint32_t compression_format; /* 0 = uncompressed, CMF_* = flat-CCS */
+			char display_name[IEGD_DISPLAY_NAME_LEN]; /* target output; "" = monitor 0 */
 		} reg;
 
 		/* COMMIT: app → compositor */
@@ -110,11 +111,11 @@ struct prism_client
 	mqd_t app_mq;		  /* our reply queue    */
 	char app_mq_name[64]; /* our MQ name        */
 	uint32_t id;		  /* assigned by compositor */
-	struct iegd_alloc_bo bufs_alloc[PRISM_BUFS_PER_APP];
+	struct iegd_alloc_gpuvm bufs_alloc[PRISM_BUFS_PER_APP];
 	void *bufs_map[PRISM_BUFS_PER_APP];
-	uint32_t buf_size; /* per-buffer byte size */
-	uint32_t buf_stride; /* per-buffer stride in bytes */
-	uint32_t buf_tiling; /* IEGD_TILING_* */
+	uint32_t buf_size;				 /* per-buffer byte size */
+	uint32_t buf_stride;			 /* per-buffer stride in bytes */
+	uint32_t buf_tiling;			 /* IEGD_TILING_* */
 	uint32_t buf_compression_format; /* 0 = plain, CMF_* = flat-CCS */
 	uint32_t win_w, win_h;
 	uint8_t avail_mask;		 /* bitmask of buffers available to render */
@@ -122,7 +123,7 @@ struct prism_client
 };
 
 /**
- * @brief Allocate a shared BO (IEGD_ALLOC_GLOBAL) and mmap it.
+ * @brief Allocate a shared GPUVM (IEGD_ALLOC_GLOBAL) and mmap it.
  *
  * When @p *is_compressed is non-zero, adds IEGD_ALLOC_COMPRESSED and
  * IEGD_ALLOC_WB (WB + COMP_EN, PAT 9) so both the client's RCS writer and the
@@ -141,21 +142,21 @@ struct prism_client
  *                     downgrade.  Must be non-NULL.
  * @return 0 on success, -1 on failure.
  */
-static inline int prism_alloc_shared_bo(int fd, uint32_t size, int *is_compressed, struct iegd_alloc_bo *alloc,
-										void **map_out)
+static inline int prism_alloc_shared_gpuvm(int fd, uint32_t size, int *is_compressed, struct iegd_alloc_gpuvm *alloc,
+										   void **map_out)
 {
 	memset(alloc, 0, sizeof(*alloc));
 	alloc->size = size;
 	alloc->vma_alignment = 4096;
-	/* Add IEGD_ALLOC_BIND so pin_ppgtt = BIND^SCANOUT = 1 -- pins the BO in
+	/* Add IEGD_ALLOC_BIND so pin_ppgtt = BIND^SCANOUT = 1 -- pins the GPUVM in
 	 * the client's PPGTT at alloc time.  Combined with the kernel-side pin
-	 * at import (ial/iegd_ioctl.c: iegd_ioctl_import_bo), both ends of the
-	 * shared BO stay bound for its lifetime, avoiding per-submit bind/unbind
+	 * at import (ial/iegd_ioctl.c: iegd_ioctl_import_gpuvm), both ends of the
+	 * shared GPUVM stay bound for its lifetime, avoiding per-submit bind/unbind
 	 * and TLB invalidate. */
 	alloc->flags =
 		IEGD_ALLOC_GLOBAL | IEGD_ALLOC_BIND | (*is_compressed ? (IEGD_ALLOC_COMPRESSED | IEGD_ALLOC_WB) : 0u);
 
-	while (ioctl(fd, IEGD_IOCTL_ALLOC_BO, alloc) < 0) {
+	while (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, alloc) < 0) {
 		int saved_errno = errno;
 		if (saved_errno == EINTR) {
 			continue;
@@ -170,7 +171,7 @@ static inline int prism_alloc_shared_bo(int fd, uint32_t size, int *is_compresse
 			alloc->flags = IEGD_ALLOC_GLOBAL | IEGD_ALLOC_BIND;
 			continue;
 		}
-		fprintf(stderr, "ERROR: ALLOC_BO (shared, %u%s) failed: %s\n", size, *is_compressed ? ", compressed" : "",
+		fprintf(stderr, "ERROR: ALLOC_GPUVM (shared, %u%s) failed: %s\n", size, *is_compressed ? ", compressed" : "",
 				IEGD_TEST_STRERR(saved_errno));
 		return -1;
 	}
@@ -178,23 +179,23 @@ static inline int prism_alloc_shared_bo(int fd, uint32_t size, int *is_compresse
 	*map_out = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)alloc->handle);
 	if (*map_out == MAP_FAILED) {
 		fprintf(stderr, "ERROR: mmap shared handle=0x%x failed: %s\n", alloc->handle, IEGD_TEST_STRERR(errno));
-		struct iegd_bo_handle fh = {.handle = alloc->handle};
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+		struct iegd_close_gpuvm fh = {.handle = alloc->handle};
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 		return -1;
 	}
 	return 0;
 }
 
 /**
- * @brief Unmap and free a buffer object.
+ * @brief Unmap and free a GPUVM.
  */
-static inline void prism_free_bo(int fd, void *addr, uint32_t size, uint32_t handle)
+static inline void prism_free_gpuvm(int fd, void *addr, uint32_t size, uint32_t handle)
 {
 	if (addr && addr != MAP_FAILED) {
 		munmap(addr, size);
 	}
-	struct iegd_bo_handle fh = {.handle = handle};
-	ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+	struct iegd_close_gpuvm fh = {.handle = handle};
+	ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 }
 
 /**
@@ -256,11 +257,12 @@ static inline ssize_t prism_mq_timedrecv(mqd_t mq, struct prism_msg *msg, const 
  * @param tiling   Buffer tiling mode (IEGD_TILING_LINEAR, IEGD_TILING_4, etc.).
  * @param compression_format 0 = plain shared buffers; CMF_* (e.g. CMF_R8_G8_B8_A8)
  *                 = flat-CCS-backed shared buffers (WB + COMP_EN, PAT 9 —
- *                 see prism_alloc_shared_bo()).
+ *                 see prism_alloc_shared_gpuvm()).
+ * @param display_name Target output name (e.g. "HDMI-0"); NULL/"" = monitor 0.
  * @return 0 on success, -1 on failure.
  */
 static inline int prism_connect(int fd, struct prism_client *pc, const char *mq_prefix, int win_x, int win_y, int win_w,
-								int win_h, uint32_t tiling, uint32_t compression_format)
+								int win_h, uint32_t tiling, uint32_t compression_format, const char *display_name)
 {
 	struct prism_msg msg, reply;
 	ssize_t n;
@@ -296,14 +298,14 @@ static inline int prism_connect(int fd, struct prism_client *pc, const char *mq_
 
 	/* Allocate shared buffers before registering.
 	 *
-	 * prism_alloc_shared_bo() may downgrade @is_compressed to 0 on the very
+	 * prism_alloc_shared_gpuvm() may downgrade @is_compressed to 0 on the very
 	 * first alloc if the kernel returns EOPNOTSUPP (BIOS did not enable
 	 * flat-CCS).  Clear compression_format so REGISTER advertises plain
 	 * buffers. */
 	for (int i = 0; i < PRISM_BUFS_PER_APP; i++) {
-		if (prism_alloc_shared_bo(fd, buf_size, &is_compressed, &pc->bufs_alloc[i], &pc->bufs_map[i]) < 0) {
+		if (prism_alloc_shared_gpuvm(fd, buf_size, &is_compressed, &pc->bufs_alloc[i], &pc->bufs_map[i]) < 0) {
 			for (int j = 0; j < i; j++) {
-				prism_free_bo(fd, pc->bufs_map[j], buf_size, pc->bufs_alloc[j].handle);
+				prism_free_gpuvm(fd, pc->bufs_map[j], buf_size, pc->bufs_alloc[j].handle);
 			}
 			goto err_close_app;
 		}
@@ -333,6 +335,9 @@ static inline int prism_connect(int fd, struct prism_client *pc, const char *mq_
 	msg.reg.format = SURFACEFORMAT_B8G8R8A8_UNORM;
 	msg.reg.compression_format = compression_format;
 	msg.reg.tiling = tiling;
+	if (display_name && display_name[0] != '\0') {
+		strncpy(msg.reg.display_name, display_name, sizeof(msg.reg.display_name) - 1);
+	}
 
 	if (prism_mq_send(pc->prism_mq, &msg) < 0) {
 		fprintf(stderr, "ERROR: REGISTER send failed: %s\n", IEGD_TEST_STRERR(errno));
@@ -382,7 +387,7 @@ err_free_bufs:
 	}
 	for (int i = 0; i < PRISM_BUFS_PER_APP; i++) {
 		if (pc->bufs_map[i]) {
-			prism_free_bo(fd, pc->bufs_map[i], buf_size, pc->bufs_alloc[i].handle);
+			prism_free_gpuvm(fd, pc->bufs_map[i], buf_size, pc->bufs_alloc[i].handle);
 		}
 		pc->bufs_map[i] = NULL;
 	}
@@ -490,7 +495,7 @@ static inline void prism_disconnect(int fd, struct prism_client *pc)
 
 	for (int i = 0; i < PRISM_BUFS_PER_APP; i++) {
 		if (pc->bufs_map[i]) {
-			prism_free_bo(fd, pc->bufs_map[i], pc->buf_size, pc->bufs_alloc[i].handle);
+			prism_free_gpuvm(fd, pc->bufs_map[i], pc->buf_size, pc->bufs_alloc[i].handle);
 		}
 		pc->bufs_map[i] = NULL;
 	}

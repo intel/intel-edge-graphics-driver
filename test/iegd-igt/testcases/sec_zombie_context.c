@@ -8,10 +8,10 @@
  * @brief Security zombie-context cleanup and concurrent-open.
  *
  * @par Subtest Inventory
- * | ## | Pri | Subtest Function Name                                        | Verifies                               |
- * |----|-----|--------------------------------------------------------------|----------------------------------------|
- * | 01 | P2  | subtest_zombie_cleanup                                       | fd close cleans all resources          |
- * | 02 | P3  | subtest_concurrent_open                                      | concurrent open/close: stable          |
+ * | ## | Pri | Subtest Function Name                                         | Verifies                               |
+ * |----|-----|---------------------------------------------------------------|----------------------------------------|
+ * | 01 | P2  | subtest_01_zombie_cleanup                                     | fd close cleans all resources          |
+ * | 02 | P3  | subtest_02_concurrent_open                                    | concurrent open/close: stable          |
  */
 
 #include "iegd_igt_core.h"
@@ -25,10 +25,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* Number of exec queues and BOs the child creates before being killed */
+/* Number of exec queues and GPUVMs the child creates before being killed */
 #define ZOMBIE_EXEC_QUEUES 8U
-#define ZOMBIE_BOS 16U
-#define ZOMBIE_BO_SIZE 4096U
+#define ZOMBIE_GPUVMS 16U
+#define ZOMBIE_GPUVM_SIZE 4096U
 
 /* ------------------------------------------------------------------ */
 /* TC-SEC-10: zombie context cleanup                                    */
@@ -38,13 +38,13 @@
  * @brief TC-SEC-10: Context must be fully cleaned up when process is SIGKILLed.
  *
  * Forks a child that opens /dev/iegd, creates ZOMBIE_EXEC_QUEUES exec queues
- * and ZOMBIE_BOS BOs, then signals the parent it is ready.  The parent sends
+ * and ZOMBIE_GPUVMS GPUVMs, then signals the parent it is ready.  The parent sends
  * SIGKILL to the child and waits.  After the child exits, the parent verifies
- * /dev/iegd is operational by issuing GET_INFO, ALLOC_BO, and FREE_BO.
+ * /dev/iegd is operational by issuing GET_INFO, ALLOC_GPUVM, and CLOSE_GPUVM.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_zombie_cleanup(void)
+static int subtest_01_zombie_cleanup(void)
 {
 	int ready_pipe[2]; /* child writes 1 byte when ready; parent reads it */
 	pid_t child = 0;
@@ -53,7 +53,7 @@ static int subtest_zombie_cleanup(void)
 	char ready = 0;
 	unsigned int i = 0;
 	struct iegd_info info;
-	struct iegd_alloc_bo alloc;
+	struct iegd_alloc_gpuvm alloc;
 	int req_ret = 0;
 
 	if (pipe(ready_pipe) < 0) {
@@ -111,31 +111,31 @@ static int subtest_zombie_cleanup(void)
 			_exit(0);
 		}
 
-		/* Create BOs — require at least one to succeed */
+		/* Create GPUVMs — require at least one to succeed */
 		{
-			unsigned int bo_ok = 0;
-			int last_bo_errno = 0;
+			unsigned int gpuvm_ok = 0;
+			int last_gpuvm_errno = 0;
 
-			for (i = 0; i < ZOMBIE_BOS; i++) {
-				struct iegd_alloc_bo bo = {
-					.size = ZOMBIE_BO_SIZE,
+			for (i = 0; i < ZOMBIE_GPUVMS; i++) {
+				struct iegd_alloc_gpuvm gpuvm = {
+					.size = ZOMBIE_GPUVM_SIZE,
 					.vma_alignment = 0,
 					.flags = 0,
 				};
-				if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &bo) < 0) {
-					last_bo_errno = errno;
+				if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &gpuvm) < 0) {
+					last_gpuvm_errno = errno;
 					break;
 				}
 				/* Intentionally do NOT free — let context_fini clean up */
-				bo_ok++;
+				gpuvm_ok++;
 			}
 
-			if (bo_ok == 0) {
+			if (gpuvm_ok == 0) {
 				/*
 				 * Sentinel 2: unsupported (ENOTTY) → parent SKIPs.
 				 * Sentinel 3: unexpected failure → parent FAILs.
 				 */
-				ready = (last_bo_errno == ENOTTY) ? 2 : 3;
+				ready = (last_gpuvm_errno == ENOTTY) ? 2 : 3;
 				(void)write(ready_pipe[1], &ready, 1);
 				close(ready_pipe[1]);
 				close(fd);
@@ -179,8 +179,8 @@ static int subtest_zombie_cleanup(void)
 	 * Pipe sentinel protocol:
 	 *   0 = device could not be opened → SKIP
 	 *   1 = resources created, child is spinning → proceed with SIGKILL
-	 *   2 = ALLOC_BO returned ENOTTY (unsupported) → SKIP
-	 *   3 = ALLOC_BO failed with unexpected error → FAIL
+	 *   2 = ALLOC_GPUVM returned ENOTTY (unsupported) → SKIP
+	 *   3 = ALLOC_GPUVM failed with unexpected error → FAIL
 	 *   4 = EXEC_QUEUE_CREATE failed with unexpected error → FAIL
 	 */
 	if (ready == 0) {
@@ -189,11 +189,11 @@ static int subtest_zombie_cleanup(void)
 	}
 	if (ready == 2) {
 		waitpid(child, &status, 0);
-		IEGD_IGT_SKIP("ALLOC_BO not supported (ENOTTY) — cannot exercise zombie cleanup path");
+		IEGD_IGT_SKIP("ALLOC_GPUVM not supported (ENOTTY) — cannot exercise zombie cleanup path");
 	}
 	if (ready == 3) {
 		waitpid(child, &status, 0);
-		IEGD_IGT_FAIL("child failed to allocate any BOs — unexpected error; TC-SEC-10 coverage lost");
+		IEGD_IGT_FAIL("child failed to allocate any GPUVMs — unexpected error; TC-SEC-10 coverage lost");
 	}
 	if (ready == 4) {
 		waitpid(child, &status, 0);
@@ -230,10 +230,10 @@ static int subtest_zombie_cleanup(void)
 	}
 
 	/*
-	 * Verify ALLOC_BO + FREE_BO work on the same fd.
-	 * The lib wrappers (iegd_igt_alloc_bo / iegd_igt_free_bo) each open
+	 * Verify ALLOC_GPUVM + CLOSE_GPUVM work on the same fd.
+	 * The lib wrappers (iegd_igt_alloc_gpuvm / iegd_igt_free_gpuvm) each open
 	 * their own fd, creating separate contexts.  A handle allocated in one
-	 * context is not visible in another, so FREE_BO would fail with EINVAL.
+	 * context is not visible in another, so CLOSE_GPUVM would fail with EINVAL.
 	 * Use a single persistent fd here so alloc and free share one context.
 	 */
 	{
@@ -241,7 +241,7 @@ static int subtest_zombie_cleanup(void)
 		int alloc_ret = 0;
 		int free_ret = 0;
 		int saved = 0;
-		struct iegd_bo_handle fh;
+		struct iegd_close_gpuvm fh;
 
 		req_ret = iegd_igt_require_device(__FILE__, __LINE__, &verify_fd);
 		if (req_ret == IEGD_IGT_RESULT_SKIP) {
@@ -253,38 +253,38 @@ static int subtest_zombie_cleanup(void)
 
 		// NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
 		memset(&alloc, 0, sizeof(alloc));
-		alloc.size = ZOMBIE_BO_SIZE;
+		alloc.size = ZOMBIE_GPUVM_SIZE;
 
-		alloc_ret = ioctl(verify_fd, IEGD_IOCTL_ALLOC_BO, &alloc);
+		alloc_ret = ioctl(verify_fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc);
 		if (alloc_ret < 0) {
 			saved = errno;
 			iegd_igt_close_device(verify_fd);
 			if (saved == ENOTTY) {
-				IEGD_IGT_SKIP("IEGD_IOCTL_ALLOC_BO not available");
+				IEGD_IGT_SKIP("IEGD_IOCTL_ALLOC_GPUVM not available");
 			}
-			IEGD_IGT_FAIL("TC-SEC-10 FAIL: ALLOC_BO failed after zombie cleanup: %s — "
+			IEGD_IGT_FAIL("TC-SEC-10 FAIL: ALLOC_GPUVM failed after zombie cleanup: %s — "
 						  "IDR table or memory allocator may be corrupted",
 						  IEGD_STRERR(saved));
 		}
 
-		iegd_igt_info("ALLOC_BO size=%u handle=%u gpu_addr=0x%llx", alloc.size, alloc.handle,
+		iegd_igt_info("ALLOC_GPUVM size=%u handle=%u gpu_addr=0x%llx", alloc.size, alloc.handle,
 					  (unsigned long long)alloc.gpu_addr);
 
 		fh.handle = alloc.handle;
 		fh.reserved = 0;
-		free_ret = ioctl(verify_fd, IEGD_IOCTL_FREE_BO, &fh);
+		free_ret = ioctl(verify_fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 		if (free_ret < 0) {
 			saved = errno;
 			iegd_igt_close_device(verify_fd);
-			IEGD_IGT_FAIL("TC-SEC-10 FAIL: FREE_BO failed after zombie cleanup: %s", IEGD_STRERR(saved));
+			IEGD_IGT_FAIL("TC-SEC-10 FAIL: CLOSE_GPUVM failed after zombie cleanup: %s", IEGD_STRERR(saved));
 		}
 
 		iegd_igt_close_device(verify_fd);
 	}
 
 	iegd_igt_info("TC-SEC-10 PASS: driver fully operational after SIGKILL of process holding "
-				  "%u exec queues and %u BOs",
-				  ZOMBIE_EXEC_QUEUES, ZOMBIE_BOS);
+				  "%u exec queues and %u GPUVMs",
+				  ZOMBIE_EXEC_QUEUES, ZOMBIE_GPUVMS);
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
@@ -301,7 +301,7 @@ static int subtest_zombie_cleanup(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_concurrent_open(void)
+static int subtest_02_concurrent_open(void)
 {
 	int fd1 = -1;
 	int fd2 = -1;
@@ -346,14 +346,14 @@ int main(int argc, char **argv)
 {
 	static const struct iegd_igt_subtest subtests[2] = {
 		{
-			.name = "zombie-cleanup",
+			.name = "subtest_01_zombie_cleanup",
 			.description = "TC-SEC-10: context_fini must free all resources on SIGKILL",
-			.run = subtest_zombie_cleanup,
+			.run = subtest_01_zombie_cleanup,
 		},
 		{
-			.name = "concurrent-open",
+			.name = "subtest_02_concurrent_open",
 			.description = "Two concurrent opens must each get an independent context",
-			.run = subtest_concurrent_open,
+			.run = subtest_02_concurrent_open,
 		},
 	};
 

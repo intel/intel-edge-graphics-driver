@@ -19,6 +19,7 @@
  * | 07 | P2  | subtest_07_wait_page_flip_concurrent_query        | concurrent QUERY is safe (stress)     |
  * | 08 | P1  | subtest_08_wait_page_flip_end_to_end_flip         | full pipeline: draw->flip->wait->readback |
  * | 09 | P1  | subtest_09_wait_page_flip_wakes_parked_waiter     | flip wakes a cross-thread blocking waiter |
+ * | 10 | P2  | subtest_10_wait_page_flip_invalid_display_name    | invalid name -> EINVAL, no pipe fallback  |
  *
  * The driver (ial/iegd_ioctl.c) validates flags then pipe, and the QUERY path is
  * a lockless read of the per-pipe completed_seq with no display-active check — so
@@ -40,6 +41,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -192,6 +194,35 @@ static int subtest_02_wait_page_flip_null_user_buf(void)
 	IEGD_IGT_ASSERT_EQ(saved_errno, EFAULT, "expected EFAULT on NULL user buffer, got errno=%d", saved_errno);
 
 	iegd_igt_info("IEGD_IOCTL_WAIT_PAGE_FLIP correctly rejected NULL buffer with EFAULT");
+	return IEGD_IGT_RESULT_SUCCESS;
+}
+
+/**
+ * @brief An invalid explicit display name must not fall back to a valid pipe.
+ * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
+ */
+static int subtest_10_wait_page_flip_invalid_display_name(void)
+{
+	int fd = 0;
+	int ret = 0;
+	int saved_errno = 0;
+	struct iegd_page_flip_wait wait_page_flip = {
+		.pipe = 0,
+		.display_name = "invalid-display",
+		.flags = IEGD_PAGE_FLIP_QUERY,
+	};
+
+	IEGD_IGT_REQUIRE_DEVICE(fd);
+	ret = ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wait_page_flip);
+	saved_errno = errno;
+	iegd_igt_close_device(fd);
+
+	if (ret < 0 && saved_errno == ENOTTY) {
+		IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_WAIT_PAGE_FLIP");
+	}
+	IEGD_IGT_ASSERT(ret < 0, "expected invalid display name to fail, got ret=%d", ret);
+	IEGD_IGT_ASSERT_EQ(saved_errno, EINVAL, "expected EINVAL for invalid display name, got errno=%d", saved_errno);
+
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
@@ -495,7 +526,7 @@ static int subtest_07_wait_page_flip_concurrent_query(void)
 /**
  * @brief End-to-end present pipeline: bring-up, draw, flip, blocking wait, readback.
  *
- * Steps: load-time bring-up on pipe 0 -> GET_DISPLAY_INFO -> ALLOC_BO(SCANOUT) +
+ * Steps: load-time bring-up on pipe 0 -> GET_DISPLAY_INFO -> ALLOC_GPUVM(SCANOUT) +
  * mmap + draw/verify -> QUERY completed_seq -> PAGE_FLIP -> blocking
  * WAIT_PAGE_FLIP, which must return 0 with an advanced sequence, not ETIMEDOUT.
  *
@@ -509,7 +540,7 @@ static int subtest_08_wait_page_flip_end_to_end_flip(void)
 	int count = 0;
 	struct iegd_igt_display_cfg cfg = {0};
 	struct iegd_display_info info = {0};
-	struct iegd_alloc_bo bo = {0};
+	struct iegd_alloc_gpuvm gpuvm = {0};
 	struct iegd_page_flip flip = {0};
 	struct iegd_page_flip_wait pfw = {0};
 	void *map = MAP_FAILED;
@@ -543,8 +574,8 @@ static int subtest_08_wait_page_flip_end_to_end_flip(void)
 		return ret;
 	}
 
-	/* Real scanout geometry: PAGE_FLIP requires the BO stride/tiling to match. */
-	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info) != 0) {
+	/* Real scanout geometry: PAGE_FLIP requires the GPUVM stride/tiling to match. */
+	if (iegd_igt_get_first_display(fd, &info) != 0) {
 		saved_errno = errno;
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		IEGD_IGT_SKIP("GET_DISPLAY_INFO unavailable after bring-up (errno=%d)", saved_errno);
@@ -553,37 +584,38 @@ static int subtest_08_wait_page_flip_end_to_end_flip(void)
 					"display %ux%u smaller than the %ux%u test pattern", info.width, info.height, WAIT_PF_E2E_W,
 					WAIT_PF_E2E_H);
 
-	/* Allocate a scanout BO sized to the reported geometry. Compute in 64-bit so
-	 * the u32 stride*height cannot wrap before assignment to the u32 bo.size. */
+	/* Allocate a scanout GPUVM sized to the reported geometry. Compute in 64-bit so
+	 * the u32 stride*height cannot wrap before assignment to the u32 gpuvm.size. */
 	u64 sz64 = (u64)info.stride * (u64)info.height;
 	IEGD_IGT_ASSERT(sz64 <= UINT32_MAX, "scanout size overflow: stride=%u height=%u", info.stride, info.height);
-	bo.size = (u32)sz64;
-	bo.flags = IEGD_ALLOC_SCANOUT;
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &bo) != 0) {
+	gpuvm.size = (u32)sz64;
+	gpuvm.flags = IEGD_ALLOC_SCANOUT;
+	snprintf(gpuvm.display_name, sizeof(gpuvm.display_name), "%s", info.display_name);
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &gpuvm) != 0) {
 		saved_errno = errno;
 		iegd_igt_close_device(fd);
 		if (saved_errno == EACCES) {
-			IEGD_IGT_SKIP("fd is not the scanout owner; cannot allocate a scanout BO");
+			IEGD_IGT_SKIP("fd is not the scanout owner; cannot allocate a scanout GPUVM");
 		}
 		if (saved_errno == ENOTTY || saved_errno == ENODEV) {
 			IEGD_IGT_SKIP("scanout allocation unavailable (errno=%d)", saved_errno);
 		}
-		IEGD_IGT_FAIL("ALLOC_BO(SCANOUT) failed: errno=%d", saved_errno);
+		IEGD_IGT_FAIL("ALLOC_GPUVM(SCANOUT) failed: errno=%d", saved_errno);
 	}
 
-	map = mmap(NULL, bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)bo.handle);
+	map = mmap(NULL, gpuvm.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)gpuvm.handle);
 	if (map == MAP_FAILED) {
 		saved_errno = errno;
-		(void)iegd_igt_free_bo(fd, bo.handle);
+		(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 		iegd_igt_close_device(fd);
-		IEGD_IGT_SKIP("cannot mmap scanout BO to paint it (errno=%d)", saved_errno);
+		IEGD_IGT_SKIP("cannot mmap scanout GPUVM to paint it (errno=%d)", saved_errno);
 	}
 
 	/* Draw the pattern and prove the tiled write landed before scanning it out. */
 	mismatch = wait_pf_draw_and_verify(map, info.stride, info.tiling);
 	if (mismatch != 0) {
-		(void)munmap(map, bo.size);
-		(void)iegd_igt_free_bo(fd, bo.handle);
+		(void)munmap(map, gpuvm.size);
+		(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 		iegd_igt_close_device(fd);
 		IEGD_IGT_FAIL("scanout readback mismatched in %lu pixel(s) — tiling=%u write is wrong", mismatch, info.tiling);
 	}
@@ -593,8 +625,8 @@ static int subtest_08_wait_page_flip_end_to_end_flip(void)
 	pfw.flags = IEGD_PAGE_FLIP_QUERY;
 	if (ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &pfw) != 0) {
 		saved_errno = errno;
-		(void)munmap(map, bo.size);
-		(void)iegd_igt_free_bo(fd, bo.handle);
+		(void)munmap(map, gpuvm.size);
+		(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 		iegd_igt_close_device(fd);
 		IEGD_IGT_FAIL("pre-flip QUERY failed: errno=%d", saved_errno);
 	}
@@ -604,11 +636,11 @@ static int subtest_08_wait_page_flip_end_to_end_flip(void)
 	 * prior flip is still pending, so this one was not queued — without a queued
 	 * flip there is nothing for the blocking wait below to observe, so SKIP
 	 * rather than fail on the (legitimate) absence of a completion. */
-	flip.handle = bo.handle;
+	flip.handle = gpuvm.handle;
 	if (ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip) != 0) {
 		saved_errno = errno;
-		(void)munmap(map, bo.size);
-		(void)iegd_igt_free_bo(fd, bo.handle);
+		(void)munmap(map, gpuvm.size);
+		(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 		iegd_igt_close_device(fd);
 		if (saved_errno == EBUSY) {
 			IEGD_IGT_SKIP("PAGE_FLIP returned EBUSY (prior flip still pending); no flip to wait on this cycle");
@@ -628,8 +660,8 @@ static int subtest_08_wait_page_flip_end_to_end_flip(void)
 	if (ret == 0) {
 		mismatch = wait_pf_draw_and_verify(map, info.stride, info.tiling);
 	}
-	(void)munmap(map, bo.size);
-	(void)iegd_igt_free_bo(fd, bo.handle);
+	(void)munmap(map, gpuvm.size);
+	(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 	iegd_igt_close_device(fd);
 
 	if (ret != 0 && saved_errno == EINTR) {
@@ -714,7 +746,7 @@ static int subtest_09_wait_page_flip_wakes_parked_waiter(void)
 	int count = 0;
 	struct iegd_igt_display_cfg cfg = {0};
 	struct iegd_display_info info = {0};
-	struct iegd_alloc_bo bo = {0};
+	struct iegd_alloc_gpuvm gpuvm = {0};
 	struct iegd_page_flip flip = {0};
 	struct iegd_page_flip_wait pfw = {0};
 	struct wake_waiter w = {0};
@@ -746,7 +778,7 @@ static int subtest_09_wait_page_flip_wakes_parked_waiter(void)
 		return ret;
 	}
 
-	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info) != 0) {
+	if (iegd_igt_get_first_display(fd, &info) != 0) {
 		saved_errno = errno;
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		IEGD_IGT_SKIP("GET_DISPLAY_INFO unavailable after bring-up (errno=%d)", saved_errno);
@@ -756,18 +788,19 @@ static int subtest_09_wait_page_flip_wakes_parked_waiter(void)
 	 * Compute in 64-bit so the u32 stride*height cannot wrap before assignment. */
 	u64 sz64 = (u64)info.stride * (u64)info.height;
 	IEGD_IGT_ASSERT(sz64 <= UINT32_MAX, "scanout size overflow: stride=%u height=%u", info.stride, info.height);
-	bo.size = (u32)sz64;
-	bo.flags = IEGD_ALLOC_SCANOUT;
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &bo) != 0) {
+	gpuvm.size = (u32)sz64;
+	gpuvm.flags = IEGD_ALLOC_SCANOUT;
+	snprintf(gpuvm.display_name, sizeof(gpuvm.display_name), "%s", info.display_name);
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &gpuvm) != 0) {
 		saved_errno = errno;
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		if (saved_errno == EACCES) {
-			IEGD_IGT_SKIP("fd is not the scanout owner; cannot allocate a scanout BO");
+			IEGD_IGT_SKIP("fd is not the scanout owner; cannot allocate a scanout GPUVM");
 		}
 		if (saved_errno == ENOTTY || saved_errno == ENODEV) {
 			IEGD_IGT_SKIP("scanout allocation unavailable (errno=%d)", saved_errno);
 		}
-		IEGD_IGT_FAIL("ALLOC_BO(SCANOUT) failed: errno=%d", saved_errno);
+		IEGD_IGT_FAIL("ALLOC_GPUVM(SCANOUT) failed: errno=%d", saved_errno);
 	}
 
 	/* Snapshot completed_seq; the waiter parks on exactly this value. */
@@ -775,14 +808,14 @@ static int subtest_09_wait_page_flip_wakes_parked_waiter(void)
 	pfw.flags = IEGD_PAGE_FLIP_QUERY;
 	if (ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &pfw) != 0) {
 		saved_errno = errno;
-		(void)iegd_igt_free_bo(fd, bo.handle);
+		(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		IEGD_IGT_FAIL("pre-flip QUERY failed: errno=%d", saved_errno);
 	}
 	w.target = pfw.sequence;
 
 	if (pthread_create(&tid, NULL, wake_waiter_fn, &w) != 0) {
-		(void)iegd_igt_free_bo(fd, bo.handle);
+		(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		IEGD_IGT_SKIP("could not create waiter thread (errno=%d)", errno);
 	}
@@ -790,11 +823,11 @@ static int subtest_09_wait_page_flip_wakes_parked_waiter(void)
 	/* Let the waiter park in the blocking wait before the flip lands. */
 	(void)nanosleep(&req, NULL);
 
-	flip.handle = bo.handle;
+	flip.handle = gpuvm.handle;
 	if (ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip) != 0) {
 		saved_errno = errno;
 		(void)pthread_join(tid, NULL);
-		(void)iegd_igt_free_bo(fd, bo.handle);
+		(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		/* EBUSY means the wake flip was not queued (a prior flip is still
 		 * pending), so the parked waiter has nothing to wake it — SKIP rather
@@ -806,7 +839,7 @@ static int subtest_09_wait_page_flip_wakes_parked_waiter(void)
 	}
 
 	(void)pthread_join(tid, NULL);
-	(void)iegd_igt_free_bo(fd, bo.handle);
+	(void)iegd_igt_free_gpuvm(fd, gpuvm.handle);
 	iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 
 	if (w.ret != 0 && w.err == EINTR) {
@@ -869,6 +902,11 @@ int main(int argc, char **argv)
 			.name = "subtest_09_wait_page_flip_wakes_parked_waiter",
 			.description = "a flip wakes a blocking waiter parked in another thread (ISR wakeup path)",
 			.run = subtest_09_wait_page_flip_wakes_parked_waiter,
+		},
+		{
+			.name = "subtest_10_wait_page_flip_invalid_display_name",
+			.description = "invalid explicit display name must return EINVAL without pipe fallback",
+			.run = subtest_10_wait_page_flip_invalid_display_name,
 		},
 	};
 

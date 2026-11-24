@@ -23,7 +23,7 @@
  * @brief Verify what a just-rendered frame actually shows on the monitor.
  *
  * Call this from a display testcase *after* it has rendered a known full-screen
- * colour (INIT_DISPLAY + ALLOC_BO(SCANOUT) + fill + PAGE_FLIP) and is holding it
+ * colour (INIT_DISPLAY + ALLOC_GPUVM(SCANOUT) + fill + PAGE_FLIP) and is holding it
  * on screen. It drives the external capture pipeline
  * (tools/display_verify/visual_verify.sh), which provisions the NUC camera
  * endpoint if needed, pulls one frame, and compares its dominant colour to
@@ -66,7 +66,7 @@ int iegd_igt_verify_snapshot(const char *testcase, const char *pattern);
  * pixels is the caller's job: content varies per test, this only presents it.
  *
  * @param fd       Open scanout-owner fd.
- * @param handle   BO handle already painted with the expected content.
+ * @param handle   GPUVM handle already painted with the expected content.
  * @param pipe     Pipe the buffer was presented on.
  * @param snapname Snapshot file name (see iegd_igt_verify_snapshot()).
  * @param colour   Expected dominant colour (see iegd_igt_verify_snapshot()).

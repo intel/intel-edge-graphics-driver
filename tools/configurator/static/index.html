@@ -203,6 +203,10 @@
 			color: #9b2226;
 		}
 
+		.component.unavailable {
+			opacity: 0.5;
+		}
+
 		.footnote {
 			margin-top: 20px;
 			color: var(--muted);
@@ -281,6 +285,99 @@
 			statusEl.classList.toggle('error', isError);
 		}
 
+		let componentList = [];
+		let requiredOneOf = [];
+
+		function escapeHtml(text) {
+			const span = document.createElement('span');
+			span.textContent = text;
+			return span.innerHTML;
+		}
+
+		// Expressions are ["sym", key] | ["const", bool] | ["not", e] | ["and", a, b] | ["or", a, b].
+		function evalExpr(expr, values) {
+			switch (expr[0]) {
+				case 'const': return expr[1];
+				case 'sym': return values[expr[1]];
+				case 'not': return !evalExpr(expr[1], values);
+				case 'and': return evalExpr(expr[1], values) && evalExpr(expr[2], values);
+				default: return evalExpr(expr[1], values) || evalExpr(expr[2], values);
+			}
+		}
+
+		function inputFor(key) {
+			return formEl.querySelector(`input[name="${key}"]`);
+		}
+
+		// What the user ticked, kept separately so that a component switched off by an
+		// unmet dependency comes back as the user had it when the dependency returns.
+		const wanted = {};
+
+		// Components whose dependencies are not met cannot be chosen and are off.
+		// Dependencies are declared in any order, so settle until nothing changes.
+		function applyDependencies() {
+			// Recompute every value from `wanted` on each pass (not only clearing), so a
+			// component that was off because of a since-cleared dependency (e.g. one
+			// that depends on !B) recovers as the values settle.  Dependencies are
+			// acyclic, so this converges.
+			let values = { ...wanted };
+			for (let pass = 0; pass <= componentList.length; pass++) {
+				const next = {};
+				for (const component of componentList) {
+					// A hidden prompt (prompt condition false) leaves the default.
+					const shown = !component.promptIf || evalExpr(component.promptIf, values);
+					next[component.key] = (shown ? wanted[component.key] : component.default)
+						&& (!component.dependsOn || evalExpr(component.dependsOn, values));
+				}
+				const stable = componentList.every((component) => next[component.key] === values[component.key]);
+				values = next;
+				if (stable) break;
+			}
+			for (const component of componentList) {
+				const met = (!component.dependsOn || evalExpr(component.dependsOn, values))
+					&& (!component.promptIf || evalExpr(component.promptIf, values));
+				const input = inputFor(component.key);
+				input.checked = values[component.key];
+				input.disabled = !met;
+				input.closest('.component').classList.toggle('unavailable', !met);
+			}
+			return values;
+		}
+
+		function labelOf(key) {
+			return componentList.find((component) => component.key === key).label;
+		}
+
+		function updateForm(event) {
+			if (event && event.target && event.target.name) {
+				wanted[event.target.name] = event.target.checked;
+			}
+			const values = applyDependencies();
+			const violated = requiredOneOf.find(([first, second]) => !values[first] && !values[second]);
+			if (violated) {
+				setStatus(`At least one of ${labelOf(violated[0])} or ${labelOf(violated[1])} must remain enabled.`, true);
+			} else {
+				setStatus('Select the components to include, then generate the customer bundle.');
+			}
+			selectionValid = !violated;
+			syncGenerateButton();
+		}
+
+		// Generate is enabled only for a valid selection with no request in flight.
+		let selectionValid = false;
+		let generating = false;
+
+		function syncGenerateButton() {
+			generateButton.disabled = generating || !selectionValid;
+		}
+
+		function savingsText(component) {
+			if (component.removalMode !== 'physical-prune') {
+				return 'Disabling this removes no source files; it is applied through the generated build configuration.';
+			}
+			return `Disabling this saves ${component.linesSaved.toLocaleString()} lines of code.`;
+		}
+
 		function renderComponents(components) {
 			componentGrid.innerHTML = '';
 
@@ -289,13 +386,14 @@
 				wrapper.className = 'component';
 				wrapper.innerHTML = `
           <div class="component-header">
-            <input type="checkbox" name="${component.key}" ${component.default ? 'checked' : ''}>
+            <input type="checkbox" name="${escapeHtml(component.key)}" ${component.default ? 'checked' : ''}>
             <div>
-              <h2 class="component-title">${component.label}</h2>
-              <p class="component-copy">${component.description}</p>
+              <h2 class="component-title">${escapeHtml(component.label)}</h2>
+              <p class="component-copy">${escapeHtml(component.description)}</p>
             </div>
           </div>
-          <p class="component-copy">${component.note}</p>
+          ${component.note ? `<p class="component-copy">${escapeHtml(component.note)}</p>` : ''}
+          <p class="component-copy lines-saved">${escapeHtml(savingsText(component))}</p>
           <span class="badge">${component.removalMode === 'physical-prune' ? 'Physically pruned when disabled' : 'Build-gated when disabled'}</span>
         `;
 				componentGrid.appendChild(wrapper);
@@ -310,9 +408,13 @@
 				}
 
 				const payload = await response.json();
-				renderComponents(payload.components);
-				generateButton.disabled = false;
-				setStatus('Select the components to include, then generate the customer bundle.');
+				componentList = payload.components;
+				requiredOneOf = payload.requiredOneOf || [];
+				renderComponents(componentList);
+				for (const component of componentList) {
+					wanted[component.key] = component.default;
+				}
+				updateForm();
 			} catch (error) {
 				setStatus(error.message, true);
 			}
@@ -320,7 +422,9 @@
 
 		async function submitForm(event) {
 			event.preventDefault();
-			generateButton.disabled = true;
+			if (generating || !selectionValid) return;
+			generating = true;
+			syncGenerateButton();
 			setStatus('Generating source tarball…');
 
 			const components = {};
@@ -357,10 +461,12 @@
 			} catch (error) {
 				setStatus(error.message, true);
 			} finally {
-				generateButton.disabled = false;
+				generating = false;
+				syncGenerateButton();
 			}
 		}
 
+		formEl.addEventListener('change', updateForm);
 		formEl.addEventListener('submit', submitForm);
 		loadComponents();
 	</script>

@@ -23,7 +23,7 @@
 #include "iegd.h"
 #include "hal.h"
 #include "wopcm.h"
-#include "regs/xe_guc_regs.h"
+#include "regs/cmn_guc_regs.h"
 
 #define IEGD_WOPCM_SIZE SZ_2M
 #define IEGD_MAX_WOPCM_SIZE SZ_8M

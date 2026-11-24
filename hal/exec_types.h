@@ -14,6 +14,7 @@
 #include "iegd_ioctl.h"
 
 struct iegd_file_private;
+struct iegd_gpuvm;
 
 enum iegd_hw_engine_id
 {
@@ -33,14 +34,14 @@ enum iegd_hw_engine_id
 #define IEGD_HW_ENGINE_MAX_INSTANCE 9
 
 /*
- * Upper bound on the number of buffer-object handles a single
+ * Upper bound on the number of gpuvm handles a single
  * IEGD_IOCTL_EXEC_BATCHBUFFER call may reference.  Validated at the IAL
  * boundary before any allocation/copy_from_user, so a userspace caller
  * cannot trigger arbitrary kernel allocations via these counts.  1024
  * is comfortably above any realistic workload while keeping the
  * worst-case allocation small (1024 * sizeof(u32) = 4 KiB).
  */
-#define IEGD_EXEC_MAX_BO_HANDLES 1024U
+#define IEGD_EXEC_MAX_GPUVM_HANDLES 1024U
 
 enum iegd_guc_action
 {
@@ -80,16 +81,16 @@ enum iegd_guc_action
 
 /**
  * struct iegd_lrc - Logical ring context backing one exec queue instance
- * @bo: Buffer holding the ring image
+ * @buf: Buffer holding the ring image
  * @ggtt: GGTT mapping used for the ring
- * @ppgtt: PPGTT used for bound BOs
+ * @ppgtt: PPGTT used for bound GPUVMs
  * @ring: Ring size and tail bookkeeping
  * @desc: GuC descriptor address
  * @fence_ctx: Per-LRC fence context for IRQ-driven completion tracking
  */
 struct iegd_lrc
 {
-	struct iegd_buffer *bo;
+	struct iegd_buffer_object *buf;
 	struct iegd_ggtt *ggtt;
 	struct iegd_ppgtt *ppgtt;
 	struct
@@ -123,24 +124,24 @@ struct iegd_guc_exec_context
 /**
  * struct iegd_guc_job - One submitted GuC batchbuffer job
  * @q: Owning exec queue
- * @bos: Buffer objects referenced by the job
+ * @gpuvms: GPUVMs referenced by the job
  * @iegd_priv: File-private context that submitted the job
  * @job_done_work: Deferred completion work item
  * @fence: Fence used to signal job completion
  * @fence_cb: Fence callback hook
- * @num_bos: Number of BO references in @bos
+ * @num_gpuvms: Number of GPUVM references in @gpuvms
  * @seqno: Completion seqno for the job
  * @batch_addr: Batchbuffer addresses copied inline after the struct
  */
 struct iegd_guc_job
 {
 	struct iegd_exec_queue *q;
-	struct iegd_buffer_object **bos;
+	struct iegd_gpuvm **gpuvms;
 	struct iegd_file_private *iegd_priv;
 	oal_work_t job_done_work;
 	struct iegd_hw_fence *fence;
 	struct iegd_hw_fence_cb fence_cb;
-	u32 num_bos;
+	u32 num_gpuvms;
 	u32 seqno;
 	u64 batch_addr[];
 };
@@ -280,6 +281,39 @@ struct iegd_exec_queue
 	 */
 	oal_work_t guc_reset_work;
 	const char *guc_reset_reason;
+	/*
+	 * Async exec-queue teardown work.  EXEC_QUEUE_DESTROY defers the GuC
+	 * context DISABLE/DEREGISTER (blocking CT round-trips + SCHED_DONE wait,
+	 * up to ~1 s) to a generic system-wq worker so the destroy ioctl returns
+	 * immediately and per-scene context churn does not stall the client.
+	 */
+	oal_work_t destroy_work;
+	/** @destroy_work_queued: IDR queue reference belongs to async destroy work. */
+	bool destroy_work_queued;
+	/**
+	 * @seqno_kva: kernel VA of the first u32 in the per-queue seqno page.
+	 *
+	 * Written by fence_signal_locked() (under irq->lock) with the seqno of
+	 * every completed job, giving userspace a zero-syscall completion
+	 * indicator.  NULL after exec_queue_release() as a safety sentinel.
+	 */
+	u32 *seqno_kva;
+	/**
+	 * @seqno_gpuvm: queue-owned reference to the seqno page GPUVM handle object.
+	 *
+	 * Keeps the underlying buffer and vmap alive even if userspace closes
+	 * seqno_bo_handle before the queue is destroyed. Released in
+	 * exec_queue_release().
+	 */
+	struct iegd_gpuvm *seqno_gpuvm;
+	/**
+	 * @id: per-file exec_queue_idr handle. Normal EXEC_QUEUE_DESTROY keeps the
+	 * IDR slot reserved until the last queue reference drains; fd close detaches
+	 * the slot early because no further userspace operation can use it.
+	 */
+	u32 id;
+	/** @iegd_priv: owning file-private, held until queue release completes. */
+	struct iegd_file_private *iegd_priv;
 	struct iegd_lrc lrc[];
 };
 

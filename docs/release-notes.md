@@ -23,7 +23,7 @@ source snapshot, not as a historical changelog.
 
 ## Platform Scope
 
-- Supported platforms: PTL and WCL iGPUs.
+- Supported platforms: TGL, PTL, and WCL iGPUs.
 - Validated Linux kernel versions: v6.17 and v7.1. Other recent Linux kernel
   versions are expected to work but have not been validated for this release.
 - Supported build environment: Linux host with compatible kernel headers and a C

@@ -38,7 +38,7 @@ struct render_surface
 	uint32_t format; /* HW surface format (SURFACEFORMAT_*) */
 	uint32_t tiling; /* 0=linear, 2=X, 3=Y/Yf/Ys, 1=Tile64 */
 	uint32_t mocs_index;
-	uint64_t gpu_addr;			 /* GPU virtual address of the BO */
+	uint64_t gpu_addr;			 /* GPU virtual address of the GPUVM */
 	uint32_t compression_format; /* UNIFIED_COMPRESSION_FORMAT for DW12;
 									0 if surface is not backed by a COMP_EN PAT entry.
 									Ignored by HW unless the underlying PPGTT PAT has
@@ -436,8 +436,8 @@ static BB_UNUSED uint32_t render_build_batch(uint32_t *batch, uint64_t batch_add
 		batch[si + 0] = ((uint32_t)SURFACE_2D << 29) | (fmt << 18) | (1u << 16) | /* vertical_alignment = 1 */
 						(1u << 14) |											  /* horizontal_alignment = 1 */
 						((uint32_t)dst->tiling << 12);
-		/* ss1: mocs */
-		batch[si + 1] = (uint32_t)dst->mocs_index << 25;
+		/* ss1: mocs — Xe2 RSS DW1[28:24] */
+		batch[si + 1] = ((uint32_t)dst->mocs_index & 0x1fu) << 24;
 		/* ss2: width-1, height-1 */
 		batch[si + 2] = ((dst->height - 1) << 16) | (dst->width - 1);
 		/* ss3: pitch-1 (bytes) */
@@ -465,7 +465,7 @@ static BB_UNUSED uint32_t render_build_batch(uint32_t *batch, uint64_t batch_add
 		uint32_t fmt = src->format;
 		batch[si + 0] =
 			((uint32_t)SURFACE_2D << 29) | (fmt << 18) | (1u << 16) | (1u << 14) | ((uint32_t)src->tiling << 12);
-		batch[si + 1] = (uint32_t)src->mocs_index << 25;
+		batch[si + 1] = ((uint32_t)src->mocs_index & 0x1fu) << 24;
 		batch[si + 2] = ((src->height - 1) << 16) | (src->width - 1);
 		batch[si + 3] = src->stride - 1;
 		/* ss5: mip_tail_start_lod = 0xf for Tile64 */
@@ -1879,7 +1879,7 @@ static BB_UNUSED int build_blit_start(struct blit_ctx *ctx, uint32_t *batch, uin
 		uint32_t fmt = dst->format;
 		batch[s + 0] =
 			((uint32_t)SURFACE_2D << 29) | (fmt << 18) | (1u << 16) | (1u << 14) | ((uint32_t)dst->tiling << 12);
-		batch[s + 1] = (uint32_t)dst->mocs_index << 25;
+		batch[s + 1] = ((uint32_t)dst->mocs_index & 0x1fu) << 24;
 		batch[s + 2] = ((dst->height - 1) << 16) | (dst->width - 1);
 		batch[s + 3] = dst->stride - 1;
 		if (dst->tiling == TILEMODE_TILE64) {
@@ -2333,7 +2333,7 @@ static BB_UNUSED int build_blit(struct blit_ctx *ctx, const struct blit_op *op)
 		uint32_t fmt = src->format;
 		batch[s + 0] =
 			((uint32_t)SURFACE_2D << 29) | (fmt << 18) | (1u << 16) | (1u << 14) | ((uint32_t)src->tiling << 12);
-		batch[s + 1] = (uint32_t)src->mocs_index << 25;
+		batch[s + 1] = ((uint32_t)src->mocs_index & 0x1fu) << 24;
 		batch[s + 2] = ((src->height - 1) << 16) | (src->width - 1);
 		batch[s + 3] = src->stride - 1;
 		if (src->tiling == TILEMODE_TILE64) {

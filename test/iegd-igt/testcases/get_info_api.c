@@ -24,6 +24,7 @@
 #include <sys/ioctl.h>
 
 static const unsigned int known_device_ids[] = {
+	/* TGL */ 0x9A40, 0x9A49, 0x9A59, 0x9A60, 0x9A68, 0x9A70, 0x9A78, 0x9AC0, 0x9AC9, 0x9AD9, 0x9AF8,
 	/* PTL */ 0xB080, 0xB081, 0xB082, 0xB083, 0xB084, 0xB085, 0xB086, 0xB087, 0xB08F, 0xB090, 0xB0A0, 0xB0B0,
 	/* WCL */ 0xFD80, 0xFD81,
 };
@@ -123,7 +124,7 @@ static int subtest_03_get_info_version_encoding(void)
 }
 
 /**
- * @brief iegd_info.device_id must match a known PTL or WCL PCI device ID listed in hal/pciids.h.
+ * @brief iegd_info.device_id must match a known TGL, PTL, or WCL PCI device ID listed in hal/pciids.h.
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
 static int subtest_04_get_info_device_id_known_pci(void)
@@ -145,7 +146,7 @@ static int subtest_04_get_info_device_id_known_pci(void)
 		}
 	}
 
-	IEGD_IGT_FAIL("device_id 0x%04x is not a known PTL or WCL device ID", (unsigned int)info.device_id);
+	IEGD_IGT_FAIL("device_id 0x%04x is not a known TGL/PTL/WCL device ID", (unsigned int)info.device_id);
 }
 
 int main(int argc, char **argv)
@@ -168,7 +169,7 @@ int main(int argc, char **argv)
 		},
 		{
 			.name = "subtest_04_get_info_device_id_known_pci",
-			.description = "device_id is a known PTL or WCL PCI ID",
+			.description = "device_id is a known TGL, PTL, or WCL PCI ID",
 			.run = subtest_04_get_info_device_id_known_pci,
 		},
 	};

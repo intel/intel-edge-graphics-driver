@@ -22,10 +22,10 @@
 #include "ggtt.h"
 #include "file_priv.h"
 #include "iegd.h"
-#include "regs/xe_guc_regs.h"
-#include "regs/xe_irq_regs.h"
-#include "regs/xe_gt_regs.h"
-#include "regs/xe_display_regs.h"
+#include "regs/cmn_guc_regs.h"
+#include "regs/cmn_irq_regs.h"
+#include "regs/cmn_gt_regs.h"
+#include "regs/cmn_display_regs.h"
 
 /*
  * _MASKED_BIT_ENABLE / _MASKED_BIT_DISABLE
@@ -239,25 +239,25 @@ static int guc_fw_fetch(struct iegd_device *dev)
 		goto out_release;
 	}
 
-	gfw->bo = alloc_buffer(dev, oal_firmware_size(fw), PAGE_SIZE, false);
-	if (oal_is_err(gfw->bo)) {
+	gfw->buf = alloc_buffer(dev, oal_firmware_size(fw), PAGE_SIZE, false);
+	if (oal_is_err(gfw->buf)) {
 		ERR("GUC: failed to alloc firmware buffer\n");
-		ret = oal_ptr_err(gfw->bo);
-		gfw->bo = NULL;
+		ret = (int)oal_ptr_err(gfw->buf);
+		gfw->buf = NULL;
 		goto out_release;
 	}
 
-	if (!vmap_buffer(gfw->bo)) {
+	if (!vmap_buffer(gfw->buf)) {
 		ERR("GUC: failed to vmap firmware buffer\n");
 		ret = -ENOMEM;
 		goto out_free_buf;
 	}
 
-	memcpy(BUFFER_VIRT_ADDR(gfw->bo), oal_firmware_data(fw), oal_firmware_size(fw));
+	memcpy(BUFFER_VIRT_ADDR(gfw->buf), oal_firmware_data(fw), oal_firmware_size(fw));
 
 	oal_wmb();
 
-	if (!bind_buffer_to_ggtt(&dev->ggtt, gfw->bo)) {
+	if (!bind_buffer_to_ggtt(&dev->ggtt, gfw->buf)) {
 		ERR("GUC: failed to bind firmware buffer to GGTT\n");
 		ret = -ENOMEM;
 		goto out_free_buf;
@@ -269,15 +269,15 @@ static int guc_fw_fetch(struct iegd_device *dev)
 	ret = iegd_wopcm_init(dev, sizeof(struct uc_css_header) + gfw->ucode_size);
 	if (ret) {
 		ERR("GUC: WOPCM init failed: %d\n", ret);
-		unbind_buffer_from_ggtt(&dev->ggtt, gfw->bo);
+		unbind_buffer_from_ggtt(&dev->ggtt, gfw->buf);
 		goto out_free_buf;
 	}
 
 	return 0;
 
 out_free_buf:
-	free_buffer(gfw->bo);
-	gfw->bo = NULL;
+	free_buffer(gfw->buf);
+	gfw->buf = NULL;
 out_release:
 	oal_release_firmware(fw);
 	return ret;
@@ -343,33 +343,33 @@ static int guc_ads_init(struct iegd_device *dev)
 
 	ads_size = PAGE_ALIGN(sizeof(struct iegd_ads_blob)) + PAGE_ALIGN(priv_size) + golden_lrc_size;
 
-	dev->guc.ads_bo = alloc_buffer(dev, ads_size, PAGE_SIZE, false);
-	if (oal_is_err(dev->guc.ads_bo)) {
-		int err = oal_ptr_err(dev->guc.ads_bo);
+	dev->guc.ads_buf = alloc_buffer(dev, ads_size, PAGE_SIZE, false);
+	if (oal_is_err(dev->guc.ads_buf)) {
+		int err = (int)oal_ptr_err(dev->guc.ads_buf);
 
 		ERR("GUC: failed to allocate ADS buffer (%zu bytes)\n", ads_size);
-		dev->guc.ads_bo = NULL;
+		dev->guc.ads_buf = NULL;
 		return err;
 	}
 
-	if (!vmap_buffer(dev->guc.ads_bo)) {
+	if (!vmap_buffer(dev->guc.ads_buf)) {
 		ERR("GUC: failed to vmap ADS buffer\n");
 		goto err_free_buf;
 	}
 
-	memset(BUFFER_VIRT_ADDR(dev->guc.ads_bo), 0, ads_size);
+	memset(BUFFER_VIRT_ADDR(dev->guc.ads_buf), 0, ads_size);
 
-	if (!bind_buffer_to_ggtt(&dev->ggtt, dev->guc.ads_bo)) {
+	if (!bind_buffer_to_ggtt(&dev->ggtt, dev->guc.ads_buf)) {
 		ERR("GUC: failed to bind ADS buffer to GGTT\n");
 		goto err_free_buf;
 	}
 
-	dev->guc.ads_ggtt_addr = (u32)BUFFER_GGTT_ADDR(dev->guc.ads_bo);
+	dev->guc.ads_ggtt_addr = (u32)BUFFER_GGTT_ADDR(dev->guc.ads_buf);
 	return 0;
 
 err_free_buf:
-	free_buffer(dev->guc.ads_bo);
-	dev->guc.ads_bo = NULL;
+	free_buffer(dev->guc.ads_buf);
+	dev->guc.ads_buf = NULL;
 	return -ENOMEM;
 }
 
@@ -385,8 +385,14 @@ static void guc_ads_populate_minimal(struct iegd_device *dev)
 {
 	const struct iegd_guc_fw *gfw = &dev->guc.fw;
 	size_t priv_size = gfw->private_data_size ? gfw->private_data_size : SZ_4K;
-	u8 *base = (u8 *)BUFFER_VIRT_ADDR(dev->guc.ads_bo);
+	u8 *base = NULL;
 	u32 ggtt_base = dev->guc.ads_ggtt_addr;
+
+	/* Only reached on the guc_ads_init() success path, so the ADS is bound. */
+	if (OAL_WARN_ON(!dev->guc.ads_buf)) {
+		return;
+	}
+	base = (u8 *)BUFFER_VIRT_ADDR(dev->guc.ads_buf);
 
 	struct guc_ads *ads = (struct guc_ads *)(base + offsetof(struct iegd_ads_blob, ads));
 	struct guc_policies *policies = (struct guc_policies *)(base + offsetof(struct iegd_ads_blob, policies));
@@ -458,7 +464,7 @@ static void guc_ads_populate_minimal(struct iegd_device *dev)
 
 	INFO("GUC: ADS golden_lrc: RCS0=0x%08x(0x2E80) BCS0=0x%08x(0x0E80)\n", ads->golden_context_lrca[GUC_RENDER_CLASS],
 		 ads->golden_context_lrca[GUC_BLITTER_CLASS]);
-	INFO("GUC: ADS golden_lrc total: %u bytes (off=0x%x in ADS BO)\n", lrc_offset, off_golden_lrc);
+	INFO("GUC: ADS golden_lrc total: %u bytes (off=0x%x in ADS buffer)\n", lrc_offset, off_golden_lrc);
 
 	oal_wmb();
 }
@@ -471,10 +477,10 @@ static void guc_ads_populate_minimal(struct iegd_device *dev)
  */
 static void guc_ads_fini(struct iegd_device *dev)
 {
-	if (dev->guc.ads_bo) {
-		unbind_buffer_from_ggtt(&dev->ggtt, dev->guc.ads_bo);
-		free_buffer(dev->guc.ads_bo);
-		dev->guc.ads_bo = NULL;
+	if (dev->guc.ads_buf) {
+		unbind_buffer_from_ggtt(&dev->ggtt, dev->guc.ads_buf);
+		free_buffer(dev->guc.ads_buf);
+		dev->guc.ads_buf = NULL;
 		dev->guc.ads_ggtt_addr = 0;
 	}
 }
@@ -487,38 +493,38 @@ static void guc_ads_fini(struct iegd_device *dev)
  */
 static int slpc_init(struct iegd_device *dev)
 {
-	dev->guc.slpc_bo = alloc_buffer(dev, SLPC_SHARED_DATA_SIZE, PAGE_SIZE, false);
-	if (oal_is_err(dev->guc.slpc_bo)) {
-		int err = (int)oal_ptr_err(dev->guc.slpc_bo);
+	dev->guc.slpc_buf = alloc_buffer(dev, SLPC_SHARED_DATA_SIZE, PAGE_SIZE, false);
+	if (oal_is_err(dev->guc.slpc_buf)) {
+		int err = (int)oal_ptr_err(dev->guc.slpc_buf);
 
 		ERR("SLPC: failed to allocate shared data (%lu bytes)\n", (unsigned long)SLPC_SHARED_DATA_SIZE);
-		dev->guc.slpc_bo = NULL;
+		dev->guc.slpc_buf = NULL;
 		return err;
 	}
 
-	if (!vmap_buffer(dev->guc.slpc_bo)) {
+	if (!vmap_buffer(dev->guc.slpc_buf)) {
 		ERR("SLPC: failed to vmap shared data\n");
 		goto err_free;
 	}
 
-	memset(BUFFER_VIRT_ADDR(dev->guc.slpc_bo), 0, SLPC_SHARED_DATA_SIZE);
+	memset(BUFFER_VIRT_ADDR(dev->guc.slpc_buf), 0, SLPC_SHARED_DATA_SIZE);
 
-	if (!bind_buffer_to_ggtt(&dev->ggtt, dev->guc.slpc_bo)) {
+	if (!bind_buffer_to_ggtt(&dev->ggtt, dev->guc.slpc_buf)) {
 		ERR("SLPC: failed to bind shared data to GGTT\n");
 		goto err_free;
 	}
 
-	dev->guc.slpc_ggtt_addr = (u32)BUFFER_GGTT_ADDR(dev->guc.slpc_bo);
+	dev->guc.slpc_ggtt_addr = (u32)BUFFER_GGTT_ADDR(dev->guc.slpc_buf);
 
 	/* Write size into header.size (offset 0) */
-	*(u32 *)BUFFER_VIRT_ADDR(dev->guc.slpc_bo) = SLPC_SHARED_DATA_SIZE;
+	*(u32 *)BUFFER_VIRT_ADDR(dev->guc.slpc_buf) = SLPC_SHARED_DATA_SIZE;
 
 	INFO("SLPC: shared data at GGTT 0x%08x\n", dev->guc.slpc_ggtt_addr);
 	return 0;
 
 err_free:
-	free_buffer(dev->guc.slpc_bo);
-	dev->guc.slpc_bo = NULL;
+	free_buffer(dev->guc.slpc_buf);
+	dev->guc.slpc_buf = NULL;
 	return -ENOMEM;
 }
 
@@ -528,10 +534,10 @@ err_free:
  */
 static void slpc_fini(struct iegd_device *dev)
 {
-	if (dev->guc.slpc_bo) {
-		unbind_buffer_from_ggtt(&dev->ggtt, dev->guc.slpc_bo);
-		free_buffer(dev->guc.slpc_bo);
-		dev->guc.slpc_bo = NULL;
+	if (dev->guc.slpc_buf) {
+		unbind_buffer_from_ggtt(&dev->ggtt, dev->guc.slpc_buf);
+		free_buffer(dev->guc.slpc_buf);
+		dev->guc.slpc_buf = NULL;
 		dev->guc.slpc_ggtt_addr = 0;
 	}
 }
@@ -584,7 +590,7 @@ static int slpc_start(struct iegd_device *dev)
 	int ret = 0;
 
 	/* Clear shared data before reset (keep header.size) */
-	state_ptr = (u32 *)((u8 *)BUFFER_VIRT_ADDR(dev->guc.slpc_bo) + SLPC_GLOBAL_STATE_OFFSET);
+	state_ptr = (u32 *)((u8 *)BUFFER_VIRT_ADDR(dev->guc.slpc_buf) + SLPC_GLOBAL_STATE_OFFSET);
 	WRITE_ONCE(*state_ptr, 0);
 	oal_wmb();
 
@@ -785,18 +791,18 @@ static void guc_xfer_rsa(struct iegd_device *dev)
 	u32 rsa_offset = sizeof(struct uc_css_header) + gfw->ucode_size + gfw->css_offset;
 
 	if (gfw->rsa_size > UOS_RSA_SCRATCH_COUNT * sizeof(u32)) {
-		u32 rsa_ggtt = (u32)(BUFFER_GGTT_ADDR(gfw->bo) + rsa_offset);
+		u32 rsa_ggtt = (u32)(BUFFER_GGTT_ADDR(gfw->buf) + rsa_offset);
 
 		mmio_write32(dev->mmio_base, UOS_RSA_SCRATCH(0), rsa_ggtt);
 	} else {
-		const u8 *rsa_ptr = (const u8 *)BUFFER_VIRT_ADDR(gfw->bo) + rsa_offset;
+		const u8 *rsa_ptr = (const u8 *)BUFFER_VIRT_ADDR(gfw->buf) + rsa_offset;
 		int i = 0;
 
 		for (i = 0; i < UOS_RSA_SCRATCH_COUNT; i++) {
 			u32 dw = 0;
 
 			if ((i * sizeof(u32)) < gfw->rsa_size) {
-				memcpy(&dw, rsa_ptr + i * sizeof(u32), sizeof(u32));
+				memcpy(&dw, rsa_ptr + (i * sizeof(u32)), sizeof(u32));
 			}
 			mmio_write32(dev->mmio_base, UOS_RSA_SCRATCH(i), dw);
 		}
@@ -815,7 +821,7 @@ static void guc_xfer_rsa(struct iegd_device *dev)
 static int guc_upload(struct iegd_device *dev)
 {
 	const struct iegd_guc_fw *gfw = &dev->guc.fw;
-	u64 ggtt_addr = BUFFER_GGTT_ADDR(gfw->bo) + gfw->css_offset;
+	u64 ggtt_addr = BUFFER_GGTT_ADDR(gfw->buf) + gfw->css_offset;
 	u32 copy_size = sizeof(struct uc_css_header) + gfw->ucode_size;
 	oal_ktime_t deadline = 0;
 	u32 ctrl = 0;
@@ -898,6 +904,8 @@ static int guc_wait_ucode(struct iegd_device *dev)
 		case GUC_LOAD_STATUS_KLV_WORKAROUND_INIT_ERROR:
 			ERR("GUC: illegal workaround KLV data\n");
 			goto err;
+		default:
+			break;
 		}
 
 		switch (bootrom) {
@@ -923,6 +931,8 @@ static int guc_wait_ucode(struct iegd_device *dev)
 			ERR("GUC: bootrom production key check failure "
 				"(firmware signed for different HW or stale WOPCM)\n");
 			goto err;
+		default:
+			break;
 		}
 
 		oal_usleep_range(10000, 11000);
@@ -997,7 +1007,11 @@ int iegd_guc_init(struct iegd_device *dev)
 
 	memset(&dev->guc, 0, sizeof(dev->guc));
 
-	force_wake_get(dev, XE_GT_TYPE_MAIN);
+	ret = force_wake_get(dev, XE_GT_TYPE_MAIN);
+	if (ret) {
+		ERR("GUC: failed to acquire forcewake: %d\n", ret);
+		return ret;
+	}
 
 	ret = guc_fw_fetch(dev);
 	if (ret) {
@@ -1104,7 +1118,11 @@ int iegd_guc_reload(struct iegd_device *dev)
 	 * full GT reset because the hardware is asleep, and guc_wait_ucode()
 	 * then times out with bootrom=0x00.
 	 */
-	force_wake_get(dev, XE_GT_TYPE_MAIN);
+	ret = force_wake_get(dev, XE_GT_TYPE_MAIN);
+	if (ret) {
+		ERR("GUC: failed to acquire forcewake for reload: %d\n", ret);
+		return ret;
+	}
 
 	ret = guc_reset(dev);
 	if (ret) {
@@ -1178,9 +1196,9 @@ void iegd_guc_fini(struct iegd_device *dev)
 	/* Release ADS buffer */
 	guc_ads_fini(dev);
 
-	if (gfw->bo) {
-		unbind_buffer_from_ggtt(&dev->ggtt, gfw->bo);
-		free_buffer(gfw->bo);
-		gfw->bo = NULL;
+	if (gfw->buf) {
+		unbind_buffer_from_ggtt(&dev->ggtt, gfw->buf);
+		free_buffer(gfw->buf);
+		gfw->buf = NULL;
 	}
 }

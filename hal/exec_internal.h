@@ -16,13 +16,34 @@
 #define MAX_JOB_SIZE_BYTES (MAX_JOB_SIZE_DW * 4)
 
 /**
+ * struct iegd_file_private_render - Render-only per-file state
+ * @ppgtt: Per-file GPU virtual address space
+ * @exec_queue_lock: serialises idr_find+kref_get and idr_remove so that a
+ *   concurrent EXEC_QUEUE_DESTROY cannot free the queue between the lookup
+ *   and the reference acquisition
+ * @exec_queue_idr: Per-file exec-queue handle table
+ * @exec_queue_count: Number of live exec queues for this file
+ *
+ * Allocated by iegd_render_file_priv_init() and hung off
+ * iegd_file_private.render; full definition is confined to render-only
+ * translation units.
+ */
+struct iegd_file_private_render
+{
+	struct iegd_ppgtt ppgtt;
+	oal_mutex_t exec_queue_lock;
+	struct oal_idr exec_queue_idr;
+	oal_atomic_t exec_queue_count;
+};
+
+/**
  * iegd_exec_queue_lookup - look up an exec queue by ID and acquire a reference.
  * @iegd_priv: per-file private data that owns the IDR
  * @exec_queue_id: user-visible handle
  *
- * Holds iegd_priv->exec_queue_lock across the find+get so that a concurrent
- * EXEC_QUEUE_DESTROY cannot remove and free the queue between the IDR
- * lookup and the kref acquisition.  Returns NULL if the handle is not
+ * Holds iegd_priv->render->exec_queue_lock across the find+get so that a
+ * concurrent EXEC_QUEUE_DESTROY cannot remove and free the queue between the
+ * IDR lookup and the kref acquisition.  Returns NULL if the handle is not
  * found or if the queue is already being destroyed (kref == 0).
  *
  * The caller must call iegd_exec_queue_put() when done.
@@ -53,6 +74,7 @@ static inline void set_exec_queue_banned(struct iegd_exec_queue *q)
 static inline void set_exec_queue_wedged(struct iegd_exec_queue *q)
 {
 	oal_atomic_or(EXEC_QUEUE_STATE_WEDGED, &q->gctx->state);
+	oal_wake_up_all(&q->inflight_wq);
 }
 
 static inline void clear_exec_queue_wedged(struct iegd_exec_queue *q)
@@ -67,8 +89,8 @@ static inline bool exec_queue_killed_or_banned_or_wedged(struct iegd_exec_queue 
 	return oal_atomic_read(&q->gctx->state) & mask;
 }
 
-struct iegd_exec_queue *iegd_exec_queue_create(struct iegd_device *dev, struct iegd_hw_engine *hwe,
-											   struct iegd_ppgtt *ppgtt, uint32_t num_batchbuffers);
+struct iegd_exec_queue *iegd_exec_queue_create(struct iegd_device *dev, struct iegd_file_private *iegd_priv,
+											   struct iegd_hw_engine *hwe, uint32_t num_batchbuffers);
 void iegd_exec_queue_destroy(struct iegd_exec_queue *q);
 
 int iegd_lrc_init(struct iegd_lrc *lrc, struct iegd_hw_engine *hwe, struct iegd_ppgtt *ppgtt, size_t ring_size);

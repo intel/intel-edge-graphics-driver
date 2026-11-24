@@ -14,7 +14,7 @@
  *   - Display (default): full-screen with vblank-synced page flips.
  *   - Offscreen: allocates a private framebuffer, no display output.
  *   - Window (Prism): if the Prism compositor is running, auto-registers
- *     as a composited window with triple-buffered shared BOs.
+ *     as a composited window with triple-buffered shared GPUVMs.
  *
  * Usage:
  *   ./iegd_render_test [num_rects] [mode [x y w h]]
@@ -35,10 +35,10 @@
 #include <time.h>
 #include <dirent.h>
 #include <sys/random.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <mqueue.h>
 #include <signal.h>
+#include <pthread.h>
 #include <iegd_ioctl.h>
 #include <debug.h>
 
@@ -53,7 +53,7 @@
 #include <libgen.h>
 #include <limits.h>
 
-static volatile sig_atomic_t g_quit;
+static atomic_int g_quit;
 
 /**
  * @brief SIGINT/SIGTERM handler — requests graceful shutdown.
@@ -85,26 +85,28 @@ static void quit_handler(int sig)
 #define PRISM_CLIENT_IMPLEMENTATION
 #include "iegd_prism_client.h"
 
-/**
- * @brief Page-flip synchronization context.
- *
- * The render thread signals frame_ready after submitting all blits
- * for a frame.  The flip thread does a page flip and clears
- * frame_ready so the render thread can proceed with the next frame.
- *
- * Batch buffers are freed immediately after submission because the
- * kernel holds its own reference on every BO passed to
- * IEGD_IOCTL_EXEC_BATCHBUFFER.
- */
-struct flip_ctx
+static int discover_all_displays(int fd, struct iegd_display_info *displays, int max_displays)
 {
-	int fd;
-	int eq_id;
-	atomic_int stop;
+	struct iegd_display_list list = {0};
+	int count = 0;
 
-	atomic_int frame_ready;
-	atomic_uint pending_flip_handle;
-	int offscreen;
+	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_LIST, &list) < 0) {
+		return -1;
+	}
+	count = (int)list.count;
+	if (count > max_displays) {
+		count = max_displays;
+	}
+	memcpy(displays, list.displays, (size_t)count * sizeof(*displays));
+	return count;
+}
+
+struct render_display
+{
+	struct iegd_display_info disp;
+	struct iegd_alloc_gpuvm scan_alloc[2];
+	struct render_surface scanout_surf[2];
+	int front_scanout;
 };
 
 /**
@@ -123,12 +125,12 @@ struct bouncing_rect
  *
  * @param fd       Device file descriptor.
  * @param size     Requested buffer size in bytes.
- * @param alloc    Output: filled iegd_alloc_bo struct on success.
+ * @param alloc    Output: filled iegd_alloc_gpuvm struct on success.
  * @param map_out  Output: user-space pointer on success.
  * @param flags    IEGD_ALLOC_* flags (e.g. IEGD_ALLOC_BIND for long-lived buffers).
  * @return 0 on success, -1 on failure.
  */
-static int alloc_and_map(int fd, uint32_t size, struct iegd_alloc_bo *alloc, void **map_out, uint32_t flags)
+static int alloc_and_map(int fd, uint32_t size, struct iegd_alloc_gpuvm *alloc, void **map_out, uint32_t flags)
 {
 	int ret = 0;
 
@@ -138,13 +140,13 @@ static int alloc_and_map(int fd, uint32_t size, struct iegd_alloc_bo *alloc, voi
 		alloc->vma_alignment = 4096;
 		alloc->flags = flags;
 
-		ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, alloc);
+		ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, alloc);
 		if (ret < 0) {
 			if (attempt < ALLOC_RETRIES - 1) {
 				usleep(ALLOC_RETRY_MS * 1000);
 				continue;
 			}
-			ERR("IEGD_IOCTL_ALLOC_BO (%u bytes) failed after %d retries: %s\n", size, ALLOC_RETRIES,
+			ERR("IEGD_IOCTL_ALLOC_GPUVM (%u bytes) failed after %d retries: %s\n", size, ALLOC_RETRIES,
 				IEGD_TEST_STRERR(errno));
 			return -1;
 		}
@@ -152,8 +154,8 @@ static int alloc_and_map(int fd, uint32_t size, struct iegd_alloc_bo *alloc, voi
 		*map_out = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, alloc->handle);
 		if (*map_out == MAP_FAILED) {
 			ERR("mmap (handle=0x%x) failed: %s\n", alloc->handle, IEGD_TEST_STRERR(errno));
-			struct iegd_bo_handle fh = {.handle = alloc->handle};
-			ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+			struct iegd_close_gpuvm fh = {.handle = alloc->handle};
+			ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 			return -1;
 		}
 
@@ -177,8 +179,8 @@ static void unmap_and_free(int fd, void *addr, uint32_t size, uint32_t handle)
 		munmap(addr, size);
 	}
 
-	struct iegd_bo_handle fh = {.handle = handle};
-	ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+	struct iegd_close_gpuvm fh = {.handle = handle};
+	ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 }
 
 /**
@@ -223,33 +225,33 @@ static void iegd_exec_queue_destroy_fn(int fd, uint32_t exec_queue_id)
  * @param fd           Device file descriptor.
  * @param eq_id        Execution queue ID.
  * @param bb_gpu_addr  GPU address of the batchbuffer.
- * @param bb_handle    BO handle of the batchbuffer.
- * @param src_handle   Source BO handle (0 if none).
- * @param dst_handle   Destination BO handle (0 if none).
+ * @param bb_handle    GPUVM handle of the batchbuffer.
+ * @param src_handle   Source GPUVM handle (0 if none).
+ * @param dst_handle   Destination GPUVM handle (0 if none).
  * @param seqno        Output sequence number (NULL to ignore).
  * @return 0 on success, -1 on ioctl failure.
  */
 static int iegd_submit(int fd, int eq_id, uint64_t bb_gpu_addr, uint32_t bb_handle, uint32_t src_handle,
 					   uint32_t dst_handle, uint32_t *seqno)
 {
-	uint32_t bo_handles[3];
-	uint32_t bo_handle_count = 0;
+	uint32_t gpuvm_handles[3];
+	uint32_t gpuvm_handle_count = 0;
 	(void)bb_gpu_addr;
 
-	bo_handles[bo_handle_count++] = bb_handle;
+	gpuvm_handles[gpuvm_handle_count++] = bb_handle;
 	if (src_handle && src_handle != bb_handle) {
-		bo_handles[bo_handle_count++] = src_handle;
+		gpuvm_handles[gpuvm_handle_count++] = src_handle;
 	}
 	if (dst_handle && dst_handle != bb_handle && dst_handle != src_handle) {
-		bo_handles[bo_handle_count++] = dst_handle;
+		gpuvm_handles[gpuvm_handle_count++] = dst_handle;
 	}
 
 	struct iegd_exec_batchbuffer exec = {
 		.batch_handles = (uintptr_t)&bb_handle,
 		.num_batchbuffers = 1,
 		.exec_queue_id = (uint32_t)eq_id,
-		.bo_handles = (uintptr_t)bo_handles,
-		.bo_handle_count = bo_handle_count,
+		.gpuvm_handles = (uintptr_t)gpuvm_handles,
+		.gpuvm_handle_count = gpuvm_handle_count,
 	};
 
 	int ret = ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &exec);
@@ -274,16 +276,16 @@ static int iegd_wait(int fd, int eq_id, uint32_t seqno, int timeout_ms, uint32_t
 }
 
 /**
- * @brief Add a BO handle to a de-duplicated handle list.
+ * @brief Add a GPUVM handle to a de-duplicated handle list.
  *
  * Scans the existing list and only appends if the handle is not already
- * present.  Used to build the BO handle array for iegd_submit_multi().
+ * present.  Used to build the GPUVM handle array for iegd_submit_multi().
  *
  * @param handles Array of handles (caller must size for worst-case).
  * @param count   Pointer to the current number of entries.
  * @param handle  Handle to add.
  */
-static void bo_handles_add(uint32_t *handles, uint32_t *count, uint32_t handle)
+static void gpuvm_handles_add(uint32_t *handles, uint32_t *count, uint32_t handle)
 {
 	for (uint32_t i = 0; i < *count; i++) {
 		if (handles[i] == handle) {
@@ -294,30 +296,30 @@ static void bo_handles_add(uint32_t *handles, uint32_t *count, uint32_t handle)
 }
 
 /**
- * @brief Submit a batch buffer with an explicit BO handles array.
+ * @brief Submit a batch buffer with an explicit GPUVM handles array.
  *
- * Unlike iegd_submit() which takes exactly two BO handles (src + dst),
- * this variant passes an arbitrary-length array of BO handles that the
+ * Unlike iegd_submit() which takes exactly two GPUVM handles (src + dst),
+ * this variant passes an arbitrary-length array of GPUVM handles that the
  * batch buffer references.  Used by the multi-blit path where a single
  * batch may reference many source surfaces.
  *
  * @param fd              Device file descriptor.
  * @param eq_id           Exec queue ID.
- * @param bb_handle       Batch buffer BO handle.
- * @param bo_handles      Array of referenced BO handles.
- * @param bo_handle_count Number of entries in @p bo_handles.
+ * @param bb_handle       Batch buffer GPUVM handle.
+ * @param gpuvm_handles      Array of referenced GPUVM handles.
+ * @param gpuvm_handle_count Number of entries in @p gpuvm_handles.
  * @param seqno           [out] Submission sequence number (may be NULL).
  * @return 0 on success, -1 on failure (errno set).
  */
-static int iegd_submit_multi(int fd, int eq_id, uint32_t bb_handle, const uint32_t *bo_handles,
-							 uint32_t bo_handle_count, uint32_t *seqno)
+static int iegd_submit_multi(int fd, int eq_id, uint32_t bb_handle, const uint32_t *gpuvm_handles,
+							 uint32_t gpuvm_handle_count, uint32_t *seqno)
 {
 	struct iegd_exec_batchbuffer exec = {
 		.batch_handles = (uintptr_t)&bb_handle,
 		.num_batchbuffers = 1,
 		.exec_queue_id = (uint32_t)eq_id,
-		.bo_handles = (uintptr_t)bo_handles,
-		.bo_handle_count = bo_handle_count,
+		.gpuvm_handles = (uintptr_t)gpuvm_handles,
+		.gpuvm_handle_count = gpuvm_handle_count,
 	};
 
 	int ret = ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &exec);
@@ -331,7 +333,7 @@ static int iegd_submit_multi(int fd, int eq_id, uint32_t bb_handle, const uint32
  * @brief Allocate a fresh batch buffer, build a render batch, submit it,
  *        then free the batch buffer.
  *
- * The kernel holds its own kref on every BO passed to
+ * The kernel holds its own kref on every GPUVM passed to
  * IEGD_IOCTL_EXEC_BATCHBUFFER, so the BB can be freed immediately
  * after submission without waiting for GPU completion.
  *
@@ -342,15 +344,15 @@ static int iegd_submit_multi(int fd, int eq_id, uint32_t bb_handle, const uint32
  * @param src_rect   Source rectangle.
  * @param dst        Destination surface descriptor.
  * @param dst_rect   Destination rectangle.
- * @param src_handle Source buffer handle (for BO residency tracking).
- * @param dst_handle Destination buffer handle (for BO residency tracking).
+ * @param src_handle Source buffer handle (for GPUVM residency tracking).
+ * @param dst_handle Destination buffer handle (for GPUVM residency tracking).
  * @return 0 on success, -1 on failure.
  */
 static int build_submit_wait(int fd, int eq_id, enum render_mode mode, const struct render_surface *src,
 							 const struct render_rect *src_rect, const struct render_surface *dst,
 							 const struct render_rect *dst_rect, uint32_t src_handle, uint32_t dst_handle)
 {
-	struct iegd_alloc_bo bb_alloc;
+	struct iegd_alloc_gpuvm bb_alloc;
 	uint32_t seqno = 0;
 	void *bb_map = NULL;
 	int ret = 0;
@@ -372,69 +374,6 @@ static int build_submit_wait(int fd, int eq_id, enum render_mode mode, const str
 	/* Kernel holds a kref on the BB through GPU execution — free now */
 	unmap_and_free(fd, bb_map, BB_SIZE, bb_alloc.handle);
 	return 0;
-}
-
-/**
- * @brief Initialize a flip_ctx.
- */
-static void flip_ctx_init(struct flip_ctx *ctx, int fd, int eq_id, int offscreen)
-{
-	memset(ctx, 0, sizeof(*ctx));
-	ctx->fd = fd;
-	ctx->eq_id = eq_id;
-	ctx->offscreen = offscreen;
-	atomic_init(&ctx->pending_flip_handle, 0);
-}
-
-/**
- * @brief Flip thread: waits for frame_ready, then does a vblank-synced
- *        page flip.
- */
-static void *flip_thread(void *arg)
-{
-	struct flip_ctx *ctx = (struct flip_ctx *)arg;
-	int ret = 0;
-
-	struct iegd_page_flip_wait wb = {.pipe = 0, .flags = 0, .sequence = 0};
-	struct iegd_page_flip flip = {.handle = 0, .pad = 0};
-
-	while (!atomic_load(&ctx->stop)) {
-		if (!atomic_load(&ctx->frame_ready)) {
-			usleep(500);
-			continue;
-		}
-
-		if (!ctx->offscreen) {
-			wb.flags = IEGD_PAGE_FLIP_QUERY;
-			ret = ioctl(ctx->fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb);
-			if (ret < 0) {
-				ERR("WAIT_PAGE_FLIP query failed: %s\n", IEGD_TEST_STRERR(errno));
-				atomic_store(&ctx->stop, 1);
-				break;
-			}
-			wb.flags = 0;
-			flip.handle = atomic_load(&ctx->pending_flip_handle);
-			if (!flip.handle) {
-				ERR("PAGE_FLIP requested with invalid handle 0\n");
-				atomic_store(&ctx->stop, 1);
-				break;
-			}
-			if (ioctl(ctx->fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
-				ERR("PAGE_FLIP failed: %s\n", IEGD_TEST_STRERR(errno));
-				atomic_store(&ctx->stop, 1);
-				break;
-			}
-			ret = ioctl(ctx->fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb);
-			if (ret < 0) {
-				ERR("WAIT_PAGE_FLIP failed: %s\n", IEGD_TEST_STRERR(errno));
-				atomic_store(&ctx->stop, 1);
-				break;
-			}
-		}
-		atomic_store(&ctx->frame_ready, 0);
-	}
-
-	return NULL;
 }
 
 /**
@@ -489,7 +428,7 @@ static int kbhit(void)
  */
 struct image_buf
 {
-	struct iegd_alloc_bo alloc;
+	struct iegd_alloc_gpuvm alloc;
 	void *map;
 	uint32_t width;
 	uint32_t height;
@@ -501,7 +440,7 @@ struct image_buf
 /**
  * @brief Load a JPEG, decode to BGRA, and upload into a GPU buffer.
  *
- * The image BO is a plain WC allocation (IEGD_ALLOC_BIND, no comp_en) and
+ * The image GPUVM is a plain WC allocation (IEGD_ALLOC_BIND, no comp_en) and
  * the pixels are laid out into Tile-4 by the CPU.  We intentionally do not
  * try to compress source textures: CPU mmap writes never mark blocks as
  * compressed, and a GPU render-copy upload path (staging → comp_en dst) is
@@ -529,7 +468,7 @@ static int load_image(int fd, const char *path, struct image_buf *buf)
 	buf->size = compute_buf_size(buf->stride, buf->height, IEGD_TILING_4);
 
 	/* WB (PAT 2, no COMP_EN) so the CPU tile-4 fill and the subsequent
-	 * BCS/RCS block-copy read of this staging BO are L3-cached. */
+	 * BCS/RCS block-copy read of this staging GPUVM are L3-cached. */
 	if (alloc_and_map(fd, buf->size, &buf->alloc, &buf->map, IEGD_ALLOC_BIND | IEGD_ALLOC_WB) < 0) {
 		stbi_image_free(data);
 		return -1;
@@ -587,7 +526,7 @@ static int create_red_fallback(int fd, struct image_buf *buf)
 }
 
 /**
- * @brief Promote an uncompressed staging image_buf to a flat-CCS BO via RCS.
+ * @brief Promote an uncompressed staging image_buf to a flat-CCS GPUVM via RCS.
  *
  * Uses the render engine's texture-copy pipeline (build_blit) with a
  * COMP_EN destination surface — same builder the framebuffer uses to
@@ -596,7 +535,7 @@ static int create_red_fallback(int fd, struct image_buf *buf)
  * Alloc uses WC + COMP_EN PAT 12 and MOCS 2 (IG_PAT → defer to PAT).
  *
  * On success the input buf is repointed at the new compressed alloc and
- * the original staging BO/mapping is released; on any failure the
+ * the original staging GPUVM/mapping is released; on any failure the
  * staging buf is left untouched.
  *
  * @param fd  Device file descriptor.
@@ -612,25 +551,25 @@ static int promote_to_compressed_rcs(int fd, struct image_buf *buf)
 		return -1;
 	}
 
-	struct iegd_alloc_bo staging = buf->alloc;
+	struct iegd_alloc_gpuvm staging = buf->alloc;
 	int had_map = (buf->map != NULL);
 
 	/* Drop the staging mapping before promotion: on success the helper frees
-	 * the source BO handle, so keeping an active mmap would leave a stale VMA. */
+	 * the source GPUVM handle, so keeping an active mmap would leave a stale VMA. */
 	if (had_map) {
 		munmap(buf->map, buf->size);
 		buf->map = NULL;
 	}
 
-	if (iegd_ccs_promote_bo_to_compressed_rcs(fd, buf->width, buf->height, buf->stride, buf->size, &staging) < 0) {
-		/* Promotion failed, source BO is still valid. Restore the staging mapping
+	if (iegd_ccs_promote_gpuvm_to_compressed_rcs(fd, buf->width, buf->height, buf->stride, buf->size, &staging) < 0) {
+		/* Promotion failed, source GPUVM is still valid. Restore the staging mapping
 		 * so callers retain the current uncompressed-buffer contract. */
 		if (had_map) {
 			buf->map = mmap(NULL, buf->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)buf->alloc.handle);
 			if (buf->map == MAP_FAILED) {
 				int saved_errno = errno;
 				buf->map = NULL;
-				INFO("  promote-rcs: failed to remap uncompressed staging BO after promote failure: %s\n",
+				INFO("  promote-rcs: failed to remap uncompressed staging GPUVM after promote failure: %s\n",
 					 IEGD_TEST_STRERR(saved_errno));
 			}
 		}
@@ -659,6 +598,214 @@ static int is_jpg(const char *name)
 	return (strcasecmp(name + len - 4, ".jpg") == 0);
 }
 
+/* ── Shared render inputs + per-frame render helper ──────────────────── */
+/**
+ * @brief Read-only render inputs shared across every render target/thread.
+ */
+struct rt_render_shared
+{
+	int fd;
+	struct image_buf *images;
+	int num_images;
+	struct image_buf *bg_img;
+	struct render_surface bg_surf;
+	struct render_rect bg_rect;
+	struct image_buf *digits_img;
+	int digits_loaded;
+	int num_rects;
+};
+
+/**
+ * @brief Advance the rectangles, build one composed frame, submit it, and wait.
+ *
+ * Renders background + bouncing rectangles + optional FPS overlay into
+ * @p dst_surf using @p eq_id and @p frame_bb. Does not present (the caller
+ * page-flips or commits). Mutates @p rects (position/velocity).
+ *
+ * @return 0 on success, -1 on failure.
+ */
+static int rt_render_frame(const struct rt_render_shared *sh, int eq_id, struct iegd_alloc_gpuvm *frame_bb,
+						   void *frame_bb_map, struct render_surface *dst_surf, uint32_t dst_handle,
+						   struct bouncing_rect *rects, int show_fps, uint32_t cur_fps)
+{
+	for (int r = 0; r < sh->num_rects; r++) {
+		struct bouncing_rect *rect = &rects[r];
+		int max_x = (int)(dst_surf->width - rect->size);
+		int max_y = (int)(dst_surf->height - rect->size);
+
+		rect->x += rect->dx;
+		rect->y += rect->dy;
+		if (rect->x < 0) {
+			rect->x = 0;
+			rect->dx = -rect->dx;
+		} else if (rect->x > max_x) {
+			rect->x = max_x;
+			rect->dx = -rect->dx;
+		}
+		if (rect->y < 0) {
+			rect->y = 0;
+			rect->dy = -rect->dy;
+		} else if (rect->y > max_y) {
+			rect->y = max_y;
+			rect->dy = -rect->dy;
+		}
+	}
+
+	struct render_rect target_rect = {.x = 0, .y = 0, .w = dst_surf->width, .h = dst_surf->height};
+	struct render_surface bg = sh->bg_surf;
+	struct render_rect bgr = sh->bg_rect;
+	struct blit_ctx bctx;
+
+	if (build_blit_start(&bctx, (uint32_t *)frame_bb_map, frame_bb->gpu_addr, BB_SIZE, dst_surf) < 0 ||
+		build_blit(&bctx, &(struct blit_op){.src = &bg,
+											.src_rect = &bgr,
+											.dst_rect = &target_rect,
+											.mode = RENDER_MODE_TEXTURE,
+											.alpha = 1.0f}) < 0) {
+		return -1;
+	}
+
+	for (int r = 0; r < sh->num_rects; r++) {
+		struct bouncing_rect *rect = &rects[r];
+		struct image_buf *rimg = &sh->images[rect->img_idx];
+		struct render_surface rsrc = {.width = rimg->width,
+									  .height = rimg->height,
+									  .stride = rimg->stride,
+									  .format = SURFACEFORMAT_B8G8R8A8_UNORM,
+									  .tiling = TILEMODE_TILE64,
+									  .mocs_index = 2,
+									  .gpu_addr = rimg->alloc.gpu_addr,
+									  .compression_format = rimg->compressed ? CMF_R8_G8_B8_A8 : 0};
+		struct render_rect rsrc_rect = {.x = 0, .y = 0, .w = rimg->width, .h = rimg->height};
+		uint32_t width = rect->size < dst_surf->width ? rect->size : dst_surf->width;
+		uint32_t height = rect->size < dst_surf->height ? rect->size : dst_surf->height;
+		struct render_rect rdst = {
+			.x = (uint32_t)rect->x > dst_surf->width - width ? dst_surf->width - width : (uint32_t)rect->x,
+			.y = (uint32_t)rect->y > dst_surf->height - height ? dst_surf->height - height : (uint32_t)rect->y,
+			.w = width,
+			.h = height};
+		if (build_blit(&bctx, &(struct blit_op){.src = &rsrc,
+												.src_rect = &rsrc_rect,
+												.dst_rect = &rdst,
+												.mode = RENDER_MODE_TEXTURE,
+												.alpha = 0.9f}) < 0) {
+			return -1;
+		}
+	}
+
+	if (sh->digits_loaded && show_fps && cur_fps > 0) {
+		struct render_surface dig_surf = {.width = sh->digits_img->width,
+										  .height = sh->digits_img->height,
+										  .stride = sh->digits_img->stride,
+										  .format = SURFACEFORMAT_B8G8R8A8_UNORM,
+										  .tiling = TILEMODE_TILE64,
+										  .gpu_addr = sh->digits_img->alloc.gpu_addr};
+		if (fps_overlay_blit(&bctx, &dig_surf, cur_fps, dst_surf->width, dst_surf->height, 0.5f) < 0) {
+			return -1;
+		}
+	}
+
+	if (build_blit_end(&bctx) < 0) {
+		return -1;
+	}
+
+	uint32_t gpuvm_handles[4 + MAX_IMAGES], gpuvm_count = 0, seqno = 0;
+	gpuvm_handles_add(gpuvm_handles, &gpuvm_count, frame_bb->handle);
+	gpuvm_handles_add(gpuvm_handles, &gpuvm_count, dst_handle);
+	gpuvm_handles_add(gpuvm_handles, &gpuvm_count, sh->bg_img->alloc.handle);
+	for (int i = 0; i < sh->num_images; i++) {
+		gpuvm_handles_add(gpuvm_handles, &gpuvm_count, sh->images[i].alloc.handle);
+	}
+	if (sh->digits_loaded) {
+		gpuvm_handles_add(gpuvm_handles, &gpuvm_count, sh->digits_img->alloc.handle);
+	}
+	atomic_thread_fence(memory_order_seq_cst);
+	if (iegd_submit_multi(sh->fd, eq_id, frame_bb->handle, gpuvm_handles, gpuvm_count, &seqno) < 0) {
+		ERR("iegd_submit_multi failed: %s\n", IEGD_TEST_STRERR(errno));
+		return -1;
+	}
+	if (seqno == 0) {
+		ERR("iegd_submit_multi returned seqno==0 (driver contract violation)\n");
+		return -1;
+	}
+	if (iegd_wait(sh->fd, eq_id, seqno, -1, NULL) < 0) {
+		ERR("WAIT_SEQNO failed: %s\n", IEGD_TEST_STRERR(errno));
+		return -1;
+	}
+	return 0;
+}
+
+/* ── Per-monitor render thread (full-screen mode) ────────────────────── */
+/**
+ * @brief Per-display thread context for full-screen multi-monitor rendering.
+ */
+struct rt_thread_ctx
+{
+	const struct rt_render_shared *sh;
+	struct render_display *disp; /* owns scanout surfaces + front_scanout */
+	struct bouncing_rect *rects; /* this display's rectangles */
+	atomic_int *p_show_fps;		 /* shared FPS toggle */
+	int eq_id;					 /* own exec queue */
+	struct iegd_alloc_gpuvm frame_bb;
+	void *frame_bb_map; /* own batch buffer */
+	int index;
+	int failed;
+};
+
+/**
+ * @brief Render loop for one monitor: compose, page-flip, repeat until g_quit.
+ */
+static void *rt_display_thread(void *arg)
+{
+	struct rt_thread_ctx *c = arg;
+	uint32_t cur_fps = 0, frames_since_fps = 0;
+	struct timespec last_fps_update;
+
+	INFO("Monitor %d: render thread started on %s\n", c->index, c->disp->disp.display_name);
+	clock_gettime(CLOCK_MONOTONIC, &last_fps_update);
+
+	while (!g_quit) {
+		int back = 1 - c->disp->front_scanout;
+		struct render_surface dst = c->disp->scanout_surf[back];
+		uint32_t dst_handle = c->disp->scan_alloc[back].handle;
+
+		if (rt_render_frame(c->sh, c->eq_id, &c->frame_bb, c->frame_bb_map, &dst, dst_handle, c->rects,
+							atomic_load(c->p_show_fps), cur_fps) < 0) {
+			c->failed = 1;
+			g_quit = 1;
+			break;
+		}
+
+		struct iegd_page_flip_wait wb = {.pipe = 0, .flags = IEGD_PAGE_FLIP_QUERY, .sequence = 0};
+		struct iegd_page_flip flip = {.handle = dst_handle, .flags = 0};
+		snprintf(wb.display_name, sizeof(wb.display_name), "%s", c->disp->disp.display_name);
+		snprintf(flip.display_name, sizeof(flip.display_name), "%s", c->disp->disp.display_name);
+		if (ioctl(c->sh->fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb) < 0 || ioctl(c->sh->fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
+			c->failed = 1;
+			g_quit = 1;
+			break;
+		}
+		wb.flags = 0;
+		if (ioctl(c->sh->fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb) < 0) {
+			c->failed = 1;
+			g_quit = 1;
+			break;
+		}
+		c->disp->front_scanout = 1 - c->disp->front_scanout;
+
+		frames_since_fps++;
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		double elapsed = (now.tv_sec - last_fps_update.tv_sec) + (now.tv_nsec - last_fps_update.tv_nsec) / 1e9;
+		if (elapsed >= 1.0) {
+			cur_fps = (uint32_t)(frames_since_fps / elapsed + 0.5);
+			last_fps_update = now;
+			frames_since_fps = 0;
+		}
+	}
+	return NULL;
+}
+
 /**
  * @brief Main entry point for the IEGD render test.
  *
@@ -679,16 +826,21 @@ int main(int argc, char *argv[])
 	int exit_code = 1;
 	int num_rects = DEFAULT_NUM_RECTS;
 	int offscreen = 0; /* 1 if using offscreen FB */
-	int window = 0;	   /* 1 if window mode */
 	int win_x = DEFAULT_WIN_X, win_y = DEFAULT_WIN_Y;
 	int win_w = DEFAULT_WIN_W, win_h = DEFAULT_WIN_H;
 	int use_prism = 0; /* 1 if Prism compositor detected */
+	char target_display[IEGD_DISPLAY_NAME_LEN] = {0};
 
+	int pos_args[6];
+	int npos = 0;
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-			printf("Usage: %s [-h|--help] [num_rects] [mode [x y w h]]\n\n", argv[0]);
+		if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+			snprintf(target_display, sizeof(target_display), "%s", argv[++i]);
+		} else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+			printf("Usage: %s [-h|--help] [-d display] [num_rects] [mode [x y w h]]\n\n", argv[0]);
 			printf("Options:\n");
-			printf("  -h, --help  Show this help message and exit\n\n");
+			printf("  -h, --help  Show this help message and exit\n");
+			printf("  -d display  Target display name (e.g. HDMI-0, DP-1)\n\n");
 			printf("Arguments:\n");
 			printf("  num_rects   Number of bouncing rectangles (1-%d, default %d)\n", MAX_RECTS, DEFAULT_NUM_RECTS);
 			printf("  mode        0=display (default), 1=offscreen\n");
@@ -699,15 +851,18 @@ int main(int argc, char *argv[])
 			printf("in a composited window; otherwise runs full-screen.\n");
 			printf("\nExamples:\n");
 			printf("  %s              # %d rects, display mode\n", argv[0], DEFAULT_NUM_RECTS);
+			printf("  %s -d HDMI-0    # %d rects, display mode on HDMI-0\n", argv[0], DEFAULT_NUM_RECTS);
 			printf("  %s 10           # 10 rects, display mode\n", argv[0]);
 			printf("  %s 10 1         # 10 rects, offscreen mode\n", argv[0]);
 			printf("  %s 10 0 100 100 640 480  # display, Prism window at (100,100)\n", argv[0]);
 			return 0;
+		} else if (npos < 6) {
+			pos_args[npos++] = (int)strtol(argv[i], NULL, 10);
 		}
 	}
 
-	if (argc > 1) {
-		num_rects = atoi(argv[1]);
+	if (npos > 0) {
+		num_rects = pos_args[0];
 		if (num_rects < 1) {
 			num_rects = 1;
 		}
@@ -715,16 +870,16 @@ int main(int argc, char *argv[])
 			num_rects = MAX_RECTS;
 		}
 	}
-	if (argc > 2) {
-		int mode = atoi(argv[2]);
+	if (npos > 1) {
+		int mode = pos_args[1];
 		if (mode == 1) {
 			offscreen = 1;
 		}
-		if (!offscreen && argc > 6) {
-			win_x = atoi(argv[3]);
-			win_y = atoi(argv[4]);
-			win_w = atoi(argv[5]);
-			win_h = atoi(argv[6]);
+		if (!offscreen && npos > 5) {
+			win_x = pos_args[2];
+			win_y = pos_args[3];
+			win_w = pos_args[4];
+			win_h = pos_args[5];
 			if (win_x < 0) {
 				win_x = 0;
 			}
@@ -740,10 +895,8 @@ int main(int argc, char *argv[])
 		}
 	}
 
-	struct iegd_display_info disp;
-	struct iegd_alloc_bo scan_alloc[2];
-	struct render_surface scanout_surf[2];
-	int front_scanout = 0;
+	struct render_display displays[IEGD_MAX_DISPLAYS] = {{{0}}};
+	int display_count = 0;
 
 	struct
 	{
@@ -759,7 +912,7 @@ int main(int argc, char *argv[])
 	struct render_surface fb_surf;
 	uint32_t fb_handle = 0;
 
-	struct iegd_alloc_bo offscreen_alloc;
+	struct iegd_alloc_gpuvm offscreen_alloc;
 	void *offscreen_map = NULL;
 	int fb_compressed = 0; /* 1 if offscreen_alloc used IEGD_ALLOC_COMPRESSED */
 
@@ -831,9 +984,8 @@ int main(int argc, char *argv[])
 		if (ccs_env && ccs_env[0] && strcmp(ccs_env, "0") == 0) {
 			prism_cf = 0;
 		}
-		if (prism_connect(fd, &pc, "rt", win_x, win_y, win_w, win_h, IEGD_TILING_4, prism_cf) == 0) {
+		if (prism_connect(fd, &pc, "rt", win_x, win_y, win_w, win_h, IEGD_TILING_4, prism_cf, target_display) == 0) {
 			use_prism = 1;
-			window = 1;
 			INFO("✓ Connected to Prism (id=%u, shared buf cf=0x%x)\n", pc.id, pc.buf_compression_format);
 		} else {
 			INFO("  Prism not running, using display mode\n");
@@ -849,8 +1001,6 @@ int main(int argc, char *argv[])
 
 	/* ── Step 2: Get framebuffer info (double-buffer aware) ──── */
 	INFO("\n[2/6] Getting framebuffer info...\n");
-	memset(&disp, 0, sizeof(disp));
-	memset(scan_alloc, 0, sizeof(scan_alloc));
 	memset(&fb, 0, sizeof(fb));
 	if (use_prism) {
 		/*
@@ -880,62 +1030,96 @@ int main(int argc, char *argv[])
 		fb_handle = pc.bufs_alloc[0].handle;
 		INFO("✓ Prism window: %ux%u (rendering to shared buffers)\n", fb.width, fb.height);
 	} else if (!offscreen) {
-		ret = ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &disp);
-		if (ret < 0 || disp.width == 0 || disp.height == 0) {
-			INFO("  IEGD_IOCTL_GET_DISPLAY_INFO unavailable (%s), creating offscreen FB\n",
-				 ret < 0 ? IEGD_TEST_STRERR(errno) : "zero dimensions");
-			offscreen = 1;
+		if (target_display[0] != '\0') {
+			struct iegd_display_info found[IEGD_MAX_DISPLAYS] = {{0}};
+
+			display_count = discover_all_displays(fd, found, IEGD_MAX_DISPLAYS);
+			if (display_count < 0) {
+				ERR("GET_DISPLAY_LIST failed: %s\n", IEGD_TEST_STRERR(errno));
+				exit_code = 1;
+				goto out_free_fb;
+			}
+			for (int d = 0; d < display_count; d++) {
+				if (strcmp(found[d].display_name, target_display) == 0) {
+					displays[0].disp = found[d];
+					display_count = 1;
+					break;
+				}
+			}
+			if (display_count != 1 || strcmp(displays[0].disp.display_name, target_display) != 0 ||
+				displays[0].disp.width == 0 || displays[0].disp.height == 0) {
+				ERR("Display %s not found\n", target_display);
+				exit_code = 1;
+				goto out_free_fb;
+			}
 		} else {
+			struct iegd_display_info found[IEGD_MAX_DISPLAYS] = {{0}};
+
+			display_count = discover_all_displays(fd, found, IEGD_MAX_DISPLAYS);
+			if (display_count < 0) {
+				ERR("GET_DISPLAY_LIST failed: %s\n", IEGD_TEST_STRERR(errno));
+				exit_code = 1;
+				goto out_free_fb;
+			}
+			for (int d = 0; d < display_count; d++) {
+				displays[d].disp = found[d];
+			}
+		}
+		if (display_count == 0) {
+			INFO("  No active display available, creating offscreen FB\n");
+			offscreen = 1;
+		}
+		for (int d = 0; d < display_count && !offscreen; d++) {
+			struct render_display *rdisp = &displays[d];
+			char display_name[IEGD_DISPLAY_NAME_LEN];
 			int scanout_compressed = 1;
 
+			snprintf(display_name, sizeof(display_name), "%s", rdisp->disp.display_name);
+			INFO("Output display: %s (index %u)%s\n", rdisp->disp.display_name, rdisp->disp.display_index,
+				 target_display[0] != '\0' ? "" : " [all enabled]");
 		retry_display_scanout:
 			for (int i = 0; i < 2; i++) {
-				scan_alloc[i].size = 0; /* ignored for IEGD_ALLOC_SCANOUT */
-				scan_alloc[i].vma_alignment = 1;
-				scan_alloc[i].flags =
+				rdisp->scan_alloc[i].size = 0;
+				rdisp->scan_alloc[i].vma_alignment = 1;
+				rdisp->scan_alloc[i].flags =
 					scanout_compressed ? (IEGD_ALLOC_SCANOUT | IEGD_ALLOC_COMPRESSED) : IEGD_ALLOC_SCANOUT;
-				scan_alloc[i].pad = 0;
-
-				ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &scan_alloc[i]);
+				snprintf(rdisp->scan_alloc[i].display_name, sizeof(rdisp->scan_alloc[i].display_name), "%s",
+						 display_name);
+				rdisp->scan_alloc[i].pad = 0;
+				ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &rdisp->scan_alloc[i]);
 				if (ret < 0) {
 					int saved_errno = errno;
-
 					if (scanout_compressed && saved_errno == EOPNOTSUPP) {
 						for (int j = 0; j < i; j++) {
-							struct iegd_bo_handle fh = {.handle = scan_alloc[j].handle};
-							ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
-							scan_alloc[j].handle = 0;
+							struct iegd_close_gpuvm fh = {.handle = rdisp->scan_alloc[j].handle};
+							ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
+							rdisp->scan_alloc[j].handle = 0;
 						}
 						scanout_compressed = 0;
 						goto retry_display_scanout;
 					}
-
-					if (saved_errno == EACCES) {
-						ERR("IEGD_IOCTL_ALLOC_BO(SCANOUT)[%d] denied: not the display owner "
-							"(another process holds scanout/page-flip permission); "
-							"falling back to offscreen mode\n",
-							i);
-					} else {
-						ERR("IEGD_IOCTL_ALLOC_BO(SCANOUT)[%d] failed: %s\n", i, IEGD_TEST_STRERR(saved_errno));
+					if (target_display[0] != '\0') {
+						ERR("IEGD_IOCTL_ALLOC_GPUVM(SCANOUT)[%d] failed for %s: %s\n", i, display_name,
+							IEGD_TEST_STRERR(saved_errno));
+						exit_code = 1;
+						goto out_free_fb;
 					}
-					for (int j = 0; j < i; j++) {
-						struct iegd_bo_handle fh = {.handle = scan_alloc[j].handle};
-						ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
-					}
+					ERR("IEGD_IOCTL_ALLOC_GPUVM(SCANOUT)[%d] failed: %s; falling back to offscreen mode\n", i,
+						IEGD_TEST_STRERR(saved_errno));
 					offscreen = 1;
 					break;
 				}
-
-				scanout_surf[i] = (struct render_surface){
-					.width = disp.width,
-					.height = disp.height,
-					.stride = disp.stride,
+				rdisp->scanout_surf[i] = (struct render_surface){
+					.width = rdisp->disp.width,
+					.height = rdisp->disp.height,
+					.stride = rdisp->disp.stride,
 					.format = SURFACEFORMAT_B8G8R8A8_UNORM,
-					.tiling = iegd_tiling_to_tilemode(disp.tiling),
-					.gpu_addr = scan_alloc[i].gpu_addr,
+					.tiling = iegd_tiling_to_tilemode(rdisp->disp.tiling),
+					.gpu_addr = rdisp->scan_alloc[i].gpu_addr,
 					.compression_format = scanout_compressed ? CMF_R8_G8_B8_A8 : 0,
 				};
 			}
+			rdisp->front_scanout = 0;
 		}
 	}
 
@@ -953,16 +1137,16 @@ int main(int argc, char *argv[])
 
 		memset(&offscreen_alloc, 0, sizeof(offscreen_alloc));
 		/* Try flat-CCS compressed alloc first when compression is allowed;
-		 * on failure fall back to a plain WC BO.  Same policy as load_image(). */
+		 * on failure fall back to a plain WC GPUVM.  Same policy as load_image(). */
 		if (try_compress) {
 			offscreen_alloc.size = fb.size;
 			offscreen_alloc.vma_alignment = 4096;
 			offscreen_alloc.flags = IEGD_ALLOC_BIND | IEGD_ALLOC_COMPRESSED;
-			if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &offscreen_alloc) == 0) {
+			if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &offscreen_alloc) == 0) {
 				offscreen_map = mmap(NULL, fb.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, offscreen_alloc.handle);
 				if (offscreen_map == MAP_FAILED) {
-					struct iegd_bo_handle fh = {.handle = offscreen_alloc.handle};
-					ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+					struct iegd_close_gpuvm fh = {.handle = offscreen_alloc.handle};
+					ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 					offscreen_map = NULL;
 					memset(&offscreen_alloc, 0, sizeof(offscreen_alloc));
 				} else {
@@ -995,13 +1179,13 @@ int main(int argc, char *argv[])
 		INFO("✓ Offscreen FB: %ux%u, stride=%u, gpu_addr=0x%016lx%s\n", fb.width, fb.height, fb.stride,
 			 (unsigned long)fb.gpu_addr, fb_compressed ? " (flat-CCS)" : "");
 	} else if (!use_prism) {
-		fb.width = disp.width;
-		fb.height = disp.height;
-		fb.stride = disp.stride;
-		fb.size = scan_alloc[0].size;
-		fb.tiling = disp.tiling;
-		fb_surf = scanout_surf[0];
-		fb_handle = scan_alloc[0].handle;
+		fb.width = displays[0].disp.width;
+		fb.height = displays[0].disp.height;
+		fb.stride = displays[0].disp.stride;
+		fb.size = displays[0].scan_alloc[0].size;
+		fb.tiling = displays[0].disp.tiling;
+		fb_surf = displays[0].scanout_surf[0];
+		fb_handle = displays[0].scan_alloc[0].handle;
 		INFO("✓ Framebuffer: %ux%u, stride=%u, size=%u\n", fb.width, fb.height, fb.stride, fb.size);
 	}
 
@@ -1097,8 +1281,24 @@ int main(int argc, char *argv[])
 				.h = images[0].height,
 			};
 
-			if (build_submit_wait(fd, eq_id, RENDER_MODE_TEXTURE, &red_surf, &red_rect, &fb_surf, &fb_rect,
-								  images[0].alloc.handle, fb_handle) < 0) {
+			if (!use_prism && !offscreen) {
+				for (int d = 0; d < display_count; d++) {
+					struct render_surface *target_surf = &displays[d].scanout_surf[0];
+					struct render_rect target_rect = {
+						.x = 0,
+						.y = 0,
+						.w = target_surf->width,
+						.h = target_surf->height,
+					};
+
+					if (build_submit_wait(fd, eq_id, RENDER_MODE_TEXTURE, &red_surf, &red_rect, target_surf,
+										  &target_rect, images[0].alloc.handle, displays[d].scan_alloc[0].handle) < 0) {
+						ERR("Failed to blit red buffer to framebuffer\n");
+						goto out_free_images;
+					}
+				}
+			} else if (build_submit_wait(fd, eq_id, RENDER_MODE_TEXTURE, &red_surf, &red_rect, &fb_surf, &fb_rect,
+										 images[0].alloc.handle, fb_handle) < 0) {
 				ERR("Failed to blit red buffer to framebuffer\n");
 				goto out_free_images;
 			}
@@ -1112,18 +1312,23 @@ int main(int argc, char *argv[])
 				goto out_free_images;
 			}
 		} else if (!offscreen) {
-			struct iegd_page_flip_wait wb = {.pipe = 0, .flags = IEGD_PAGE_FLIP_QUERY, .sequence = 0};
-			struct iegd_page_flip flip = {.handle = scan_alloc[0].handle, .pad = 0};
-			if (ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb) < 0) {
-				ERR("WAIT_PAGE_FLIP query failed: %s\n", IEGD_TEST_STRERR(errno));
-				goto out_free_images;
-			} else if (ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
-				ERR("PAGE_FLIP failed after fallback blit: %s\n", IEGD_TEST_STRERR(errno));
-				goto out_free_images;
-			} else {
+			for (int d = 0; d < display_count; d++) {
+				struct iegd_page_flip_wait wb = {.pipe = 0, .flags = IEGD_PAGE_FLIP_QUERY, .sequence = 0};
+				struct iegd_page_flip flip = {.handle = displays[d].scan_alloc[0].handle, .flags = 0};
+				snprintf(wb.display_name, sizeof(wb.display_name), "%s", displays[d].disp.display_name);
+				snprintf(flip.display_name, sizeof(flip.display_name), "%s", displays[d].disp.display_name);
+				if (ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb) < 0) {
+					ERR("WAIT_PAGE_FLIP query failed for %s: %s\n", displays[d].disp.display_name,
+						IEGD_TEST_STRERR(errno));
+					goto out_free_images;
+				} else if (ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
+					ERR("PAGE_FLIP failed after fallback blit for %s: %s\n", displays[d].disp.display_name,
+						IEGD_TEST_STRERR(errno));
+					goto out_free_images;
+				}
 				wb.flags = 0;
 				if (ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb) < 0) {
-					ERR("WAIT_PAGE_FLIP failed: %s\n", IEGD_TEST_STRERR(errno));
+					ERR("WAIT_PAGE_FLIP failed for %s: %s\n", displays[d].disp.display_name, IEGD_TEST_STRERR(errno));
 					goto out_free_images;
 				}
 			}
@@ -1156,67 +1361,102 @@ int main(int argc, char *argv[])
 		};
 
 		/* ── Step 6: Initialize bouncing rectangles ────────── */
-		uint32_t min_dim = fb.width < fb.height ? fb.width : fb.height;
-		uint32_t rect_size = min_dim / 2;
-		struct bouncing_rect rects[MAX_RECTS];
+		int render_targets = use_prism || offscreen ? 1 : display_count;
+		struct bouncing_rect rects[IEGD_MAX_DISPLAYS][MAX_RECTS];
 
 		INFO("\n[5/6] Initializing %d bouncing rectangles...\n", num_rects);
 
-		for (int r = 0; r < num_rects; r++) {
-			rects[r].size = rect_size;
-			uint32_t max_x = (fb.width > rects[r].size) ? fb.width - rects[r].size : 0;
-			uint32_t max_y = (fb.height > rects[r].size) ? fb.height - rects[r].size : 0;
-			rects[r].x = max_x ? (int)(rand_r(&rand_state) % max_x) : 0;
-			rects[r].y = max_y ? (int)(rand_r(&rand_state) % max_y) : 0;
-			rects[r].dx = (rand_r(&rand_state) % 10) + 1;
-			rects[r].dy = (rand_r(&rand_state) % 10) + 1;
-			if (rand_r(&rand_state) & 1) {
-				rects[r].dx = -rects[r].dx;
-			}
-			if (rand_r(&rand_state) & 1) {
-				rects[r].dy = -rects[r].dy;
-			}
-			/* Round-robin images first, then random for overflow */
-			rects[r].img_idx = (r < num_images) ? r : rand_r(&rand_state) % num_images;
+		for (int d = 0; d < render_targets; d++) {
+			uint32_t target_width = use_prism || offscreen ? fb.width : displays[d].disp.width;
+			uint32_t target_height = use_prism || offscreen ? fb.height : displays[d].disp.height;
+			uint32_t min_dim = target_width < target_height ? target_width : target_height;
+			uint32_t rect_size = min_dim / 2;
 
-			INFO("  Rect %d: %ux%u at (%d,%d) speed=(%d,%d) image=#%d\n", r + 1, rects[r].size, rects[r].size,
-				 rects[r].x, rects[r].y, rects[r].dx, rects[r].dy, rects[r].img_idx + 1);
+			for (int r = 0; r < num_rects; r++) {
+				rects[d][r].size = rect_size;
+				uint32_t max_x = (target_width > rects[d][r].size) ? target_width - rects[d][r].size : 0;
+				uint32_t max_y = (target_height > rects[d][r].size) ? target_height - rects[d][r].size : 0;
+				rects[d][r].x = max_x ? (int)(rand_r(&rand_state) % max_x) : 0;
+				rects[d][r].y = max_y ? (int)(rand_r(&rand_state) % max_y) : 0;
+				rects[d][r].dx = (rand_r(&rand_state) % 10) + 1;
+				rects[d][r].dy = (rand_r(&rand_state) % 10) + 1;
+				if (rand_r(&rand_state) & 1) {
+					rects[d][r].dx = -rects[d][r].dx;
+				}
+				if (rand_r(&rand_state) & 1) {
+					rects[d][r].dy = -rects[d][r].dy;
+				}
+				/* Round-robin images first, then random for overflow */
+				rects[d][r].img_idx = (r < num_images) ? r : rand_r(&rand_state) % num_images;
+
+				INFO("  Target %d rect %d: %ux%u at (%d,%d) speed=(%d,%d) image=#%d\n", d + 1, r + 1, rects[d][r].size,
+					 rects[d][r].size, rects[d][r].x, rects[d][r].y, rects[d][r].dx, rects[d][r].dy,
+					 rects[d][r].img_idx + 1);
+			}
 		}
 
-		/* ── Step 7: Animation loop with flip thread ──────── */
+		/* ── Step 7: Animation ────────────────────────────── */
+		struct rt_render_shared sh = {
+			.fd = fd,
+			.images = images,
+			.num_images = num_images,
+			.bg_img = bg_img,
+			.bg_surf = bg_surf,
+			.bg_rect = bg_rect,
+			.digits_img = &digits_img,
+			.digits_loaded = digits_loaded,
+			.num_rects = num_rects,
+		};
+
 		INFO("\n[6/6] Starting animation (press 'f' to toggle FPS, any other key to stop)...\n");
-
-		struct flip_ctx fctx;
-		pthread_t flipper = 0;
-
-		flip_ctx_init(&fctx, fd, eq_id, offscreen || window);
-
-		int flipper_running = 0;
-
-		if (!window) {
-			ret = pthread_create(&flipper, NULL, flip_thread, &fctx);
-			if (ret) {
-				ERR("pthread_create failed: %s\n", IEGD_TEST_STRERR(ret));
-				atomic_store(&fctx.stop, 1);
-				goto cleanup_animation;
-			}
-			flipper_running = 1;
-		}
-
-		uint32_t frame_cnt = 0;
-		uint32_t cur_fps = 0;
-		int show_fps = 1;
-		struct timespec last_fps_update, last_log;
-		clock_gettime(CLOCK_MONOTONIC, &last_fps_update);
-		last_log = last_fps_update;
-		uint32_t frames_since_fps = 0;
-
 		/* Catch SIGINT/SIGTERM so cleanup (incl. Prism UNREGISTER) runs */
 		signal(SIGINT, quit_handler);
 		signal(SIGTERM, quit_handler);
+		atomic_int show_fps = 1;
+		exit_code = 0;
 
-		while (!g_quit) {
-			{
+		if (!use_prism && !offscreen) {
+			/* ── Full-screen: one render thread per monitor ── */
+			struct rt_thread_ctx ctx[IEGD_MAX_DISPLAYS];
+			pthread_t tids[IEGD_MAX_DISPLAYS];
+			int spawned = 0;
+
+			memset(ctx, 0, sizeof(ctx));
+			for (int d = 0; d < display_count; d++) {
+				ctx[d].sh = &sh;
+				ctx[d].disp = &displays[d];
+				ctx[d].rects = rects[d];
+				ctx[d].p_show_fps = &show_fps;
+				ctx[d].index = d;
+				ctx[d].eq_id = iegd_exec_queue_create_fn(fd);
+				if (ctx[d].eq_id < 0) {
+					ERR("Failed to create exec queue for display %d\n", d);
+					exit_code = 1;
+					g_quit = 1;
+					break;
+				}
+				if (alloc_and_map(fd, BB_SIZE, &ctx[d].frame_bb, &ctx[d].frame_bb_map, IEGD_ALLOC_BIND) < 0) {
+					ERR("alloc_and_map(BB) failed for display %d\n", d);
+					iegd_exec_queue_destroy_fn(fd, (uint32_t)ctx[d].eq_id);
+					ctx[d].eq_id = -1;
+					exit_code = 1;
+					g_quit = 1;
+					break;
+				}
+				if (pthread_create(&tids[d], NULL, rt_display_thread, &ctx[d]) != 0) {
+					ERR("pthread_create failed for display %d: %s\n", d, IEGD_TEST_STRERR(errno));
+					unmap_and_free(fd, ctx[d].frame_bb_map, BB_SIZE, ctx[d].frame_bb.handle);
+					iegd_exec_queue_destroy_fn(fd, (uint32_t)ctx[d].eq_id);
+					ctx[d].eq_id = -1;
+					exit_code = 1;
+					g_quit = 1;
+					break;
+				}
+				spawned++;
+			}
+
+			/* Main thread: keyboard only; compositing runs on monitor threads. */
+			while (!g_quit) {
 				int key = kbhit();
 				if (key) {
 					if (key == 'f' || key == 'F') {
@@ -1225,326 +1465,110 @@ int main(int argc, char *argv[])
 						break;
 					}
 				}
+				struct timespec ts = {.tv_sec = 0, .tv_nsec = 50000000L}; /* 50ms */
+				nanosleep(&ts, NULL);
 			}
-			struct timespec now;
-			clock_gettime(CLOCK_MONOTONIC, &now);
+			g_quit = 1;
 
-			/* Update overlay FPS every ~1 second */
-			double fps_elapsed = (now.tv_sec - last_fps_update.tv_sec) + (now.tv_nsec - last_fps_update.tv_nsec) / 1e9;
-			if (fps_elapsed >= 1.0) {
-				cur_fps = (uint32_t)(frames_since_fps / fps_elapsed + 0.5);
-				last_fps_update = now;
-				frames_since_fps = 0;
-			}
-
-			/* Periodic log every ~5 seconds (offscreen only) */
-			if (offscreen && (now.tv_sec - last_log.tv_sec) >= 5) {
-				INFO("FPS: %u\n", cur_fps);
-				last_log = now;
-			}
-			/* Update positions and bounce off borders before rendering */
-			for (int r = 0; r < num_rects; r++) {
-				rects[r].x += rects[r].dx;
-				rects[r].y += rects[r].dy;
-
-				int max_x = (int)(fb.width - rects[r].size);
-				int max_y = (int)(fb.height - rects[r].size);
-
-				if (rects[r].x < 0) {
-					rects[r].x = 0;
-					rects[r].dx = -rects[r].dx;
-				} else if (rects[r].x > max_x) {
-					rects[r].x = max_x;
-					rects[r].dx = -rects[r].dx;
-				}
-				if (rects[r].y < 0) {
-					rects[r].y = 0;
-					rects[r].dy = -rects[r].dy;
-				} else if (rects[r].y > max_y) {
-					rects[r].y = max_y;
-					rects[r].dy = -rects[r].dy;
+			for (int d = 0; d < spawned; d++) {
+				pthread_join(tids[d], NULL);
+				if (ctx[d].failed) {
+					exit_code = 1;
 				}
 			}
-
-			/*
-			 * Determine the render target for this frame.
-			 *
-			 * Prism mode:  get buffer index → render → COMMIT
-			 * Display:     alternate between two userspace-managed scanout BOs
-			 * Offscreen:   render to fb_surf (fixed allocation)
-			 */
-			struct render_surface prism_surf;
-			struct render_surface frame_surf;
-			struct render_surface *dst_surf = NULL;
-			uint32_t dst_handle = 0;
-			int dst_handle_is_transient = 0;
-			int prism_buf_idx = -1;
-
-			if (use_prism) {
-				/* Request next available buffer from Prism */
-				int rc = prism_next_buffer(&pc, &prism_buf_idx);
-				if (rc == 1) {
-					usleep(1000);
-					continue;
-				}
-
-				/* Set up render target to point at this buffer */
-				prism_surf = (struct render_surface){
-					.width = (uint32_t)win_w,
-					.height = (uint32_t)win_h,
-					.stride = pc.buf_stride,
-					.format = SURFACEFORMAT_B8G8R8A8_UNORM,
-					.tiling = iegd_tiling_to_tilemode(pc.buf_tiling),
-					.mocs_index = 2, /* IG_PAT: defer to PAT (WB or WB+COMP_EN) */
-					.gpu_addr = pc.bufs_alloc[prism_buf_idx].gpu_addr,
-					.compression_format = pc.buf_compression_format,
-				};
-				dst_surf = &prism_surf;
-				dst_handle = pc.bufs_alloc[prism_buf_idx].handle;
-			} else if (!offscreen) {
-				int back_scanout = 1 - front_scanout;
-				frame_surf = scanout_surf[back_scanout];
-				dst_surf = &frame_surf;
-				dst_handle = scan_alloc[back_scanout].handle;
-			} else {
-				dst_surf = &fb_surf;
-				dst_handle = fb_handle;
+			for (int d = 0; d < spawned; d++) {
+				unmap_and_free(fd, ctx[d].frame_bb_map, BB_SIZE, ctx[d].frame_bb.handle);
+				iegd_exec_queue_destroy_fn(fd, (uint32_t)ctx[d].eq_id);
 			}
-
-			/* Allocate a single batch buffer for the entire frame */
-			struct iegd_alloc_bo frame_bb;
+			INFO("Stopping animation...\n");
+		} else {
+			/* ── Single target: Prism window or offscreen ── */
+			struct iegd_alloc_gpuvm frame_bb;
 			void *frame_bb_map = NULL;
-			if (alloc_and_map(fctx.fd, BB_SIZE, &frame_bb, &frame_bb_map, 0) < 0) {
-				if (errno == ENOMEM) {
-					if (dst_handle_is_transient) {
-						struct iegd_bo_handle fh = {.handle = dst_handle};
-						ioctl(fctx.fd, IEGD_IOCTL_FREE_BO, &fh);
+
+			/* Single batch GPUVM reused every frame — WAIT_SEQNO in the loop
+			 * guarantees the GPU is done before build_blit_start() rewrites it.
+			 * BIND keeps it PPGTT-mapped across submits. */
+			if (alloc_and_map(fd, BB_SIZE, &frame_bb, &frame_bb_map, IEGD_ALLOC_BIND) < 0) {
+				ERR("alloc_and_map(BB) failed: %s\n", IEGD_TEST_STRERR(errno));
+				goto out_free_images;
+			}
+
+			uint32_t cur_fps = 0;
+			struct timespec last_fps_update, last_log;
+			clock_gettime(CLOCK_MONOTONIC, &last_fps_update);
+			last_log = last_fps_update;
+			uint32_t frames_since_fps = 0;
+
+			while (!g_quit) {
+				int key = kbhit();
+				if (key) {
+					if (key == 'f' || key == 'F') {
+						show_fps = !show_fps;
+					} else {
+						break;
 					}
-					goto skip_frame;
 				}
-				if (dst_handle_is_transient) {
-					struct iegd_bo_handle fh = {.handle = dst_handle};
-					ioctl(fctx.fd, IEGD_IOCTL_FREE_BO, &fh);
+				struct timespec now;
+				clock_gettime(CLOCK_MONOTONIC, &now);
+
+				double fps_elapsed =
+					(now.tv_sec - last_fps_update.tv_sec) + (now.tv_nsec - last_fps_update.tv_nsec) / 1e9;
+				if (fps_elapsed >= 1.0) {
+					cur_fps = (uint32_t)(frames_since_fps / fps_elapsed + 0.5);
+					last_fps_update = now;
+					frames_since_fps = 0;
 				}
-				goto skip_frame_done;
-			}
-
-			/* Build all blits into one batch */
-			struct blit_ctx bctx;
-			if (build_blit_start(&bctx, (uint32_t *)frame_bb_map, frame_bb.gpu_addr, BB_SIZE, dst_surf) < 0) {
-				unmap_and_free(fctx.fd, frame_bb_map, BB_SIZE, frame_bb.handle);
-				if (dst_handle_is_transient) {
-					struct iegd_bo_handle fh = {.handle = dst_handle};
-					ioctl(fctx.fd, IEGD_IOCTL_FREE_BO, &fh);
+				if (offscreen && (now.tv_sec - last_log.tv_sec) >= 5) {
+					INFO("FPS: %u\n", cur_fps);
+					last_log = now;
 				}
-				goto skip_frame_done;
-			}
 
-			/* Background blit */
-			if (build_blit(&bctx, &(struct blit_op){.src = &bg_surf,
-													.src_rect = &bg_rect,
-													.dst_rect = &fb_rect,
-													.mode = RENDER_MODE_TEXTURE,
-													.alpha = 1.0f}) < 0) {
-				unmap_and_free(fctx.fd, frame_bb_map, BB_SIZE, frame_bb.handle);
-				if (dst_handle_is_transient) {
-					struct iegd_bo_handle fh = {.handle = dst_handle};
-					ioctl(fctx.fd, IEGD_IOCTL_FREE_BO, &fh);
+				struct render_surface prism_surf;
+				struct render_surface *dst_surf = NULL;
+				uint32_t dst_handle = 0;
+				int prism_buf_idx = -1;
+				if (use_prism) {
+					/* Return 1 means the next buffer isn't released yet —
+					 * retry on the next frame rather than treating it as fatal. */
+					if (prism_next_buffer(&pc, &prism_buf_idx) != 0) {
+						usleep(1000);
+						continue;
+					}
+					prism_surf = (struct render_surface){.width = (uint32_t)win_w,
+														 .height = (uint32_t)win_h,
+														 .stride = pc.buf_stride,
+														 .format = SURFACEFORMAT_B8G8R8A8_UNORM,
+														 .tiling = iegd_tiling_to_tilemode(pc.buf_tiling),
+														 .mocs_index = 2,
+														 .gpu_addr = pc.bufs_alloc[prism_buf_idx].gpu_addr,
+														 .compression_format = pc.buf_compression_format};
+					dst_surf = &prism_surf;
+					dst_handle = pc.bufs_alloc[prism_buf_idx].handle;
+				} else {
+					dst_surf = &fb_surf;
+					dst_handle = fb_handle;
 				}
-				goto skip_frame_done;
-			}
 
-			/* Blit each bouncing rect */
-			int blit_failed = 0;
-			for (int r = 0; r < num_rects; r++) {
-				struct image_buf *rimg = &images[rects[r].img_idx];
-
-				struct render_surface rsrc = {
-					.width = rimg->width,
-					.height = rimg->height,
-					.stride = rimg->stride,
-					.format = SURFACEFORMAT_B8G8R8A8_UNORM,
-					.tiling = TILEMODE_TILE64,
-					.mocs_index = 2,
-					.gpu_addr = rimg->alloc.gpu_addr,
-					.compression_format = rimg->compressed ? CMF_R8_G8_B8_A8 : 0,
-				};
-
-				struct render_rect rsrc_rect = {
-					.x = 0,
-					.y = 0,
-					.w = rimg->width,
-					.h = rimg->height,
-				};
-
-				struct render_rect rdst = {
-					.x = (uint32_t)rects[r].x,
-					.y = (uint32_t)rects[r].y,
-					.w = rects[r].size,
-					.h = rects[r].size,
-				};
-
-				if (build_blit(&bctx, &(struct blit_op){.src = &rsrc,
-														.src_rect = &rsrc_rect,
-														.dst_rect = &rdst,
-														.mode = RENDER_MODE_TEXTURE,
-														.alpha = 0.9f}) < 0) {
-					blit_failed = 1;
+				if (rt_render_frame(&sh, eq_id, &frame_bb, frame_bb_map, dst_surf, dst_handle, rects[0], show_fps,
+									cur_fps) < 0) {
+					if (prism_buf_idx >= 0) {
+						pc.avail_mask |= 1u << prism_buf_idx;
+					}
+					exit_code = 1;
 					break;
 				}
-			}
 
-			/* FPS overlay (semi-transparent) */
-			if (!blit_failed && digits_loaded && show_fps && cur_fps > 0) {
-				struct render_surface dig_surf = {
-					.width = digits_img.width,
-					.height = digits_img.height,
-					.stride = digits_img.stride,
-					.format = SURFACEFORMAT_B8G8R8A8_UNORM,
-					.tiling = TILEMODE_TILE64,
-					.gpu_addr = digits_img.alloc.gpu_addr,
-					.compression_format = 0,
-				};
-				if (fps_overlay_blit(&bctx, &dig_surf, cur_fps, dst_surf->width, dst_surf->height, 0.5f) < 0) {
-					blit_failed = 1;
-				}
-			}
-
-			if (blit_failed || build_blit_end(&bctx) < 0) {
-				unmap_and_free(fctx.fd, frame_bb_map, BB_SIZE, frame_bb.handle);
-				if (dst_handle_is_transient) {
-					struct iegd_bo_handle fh = {.handle = dst_handle};
-					ioctl(fctx.fd, IEGD_IOCTL_FREE_BO, &fh);
-				}
-				if (prism_buf_idx >= 0) {
-					pc.avail_mask |= (1u << prism_buf_idx);
-				}
-				goto animation_done;
-			}
-
-			/* Unmap before submit (GPU reads from physical backing) */
-			munmap(frame_bb_map, BB_SIZE);
-
-			/* Build BO handles array: bb + dst + all unique image handles */
-			uint32_t bo_handles[4 + MAX_IMAGES];
-			uint32_t bo_count = 0;
-			bo_handles_add(bo_handles, &bo_count, frame_bb.handle);
-			if (dst_handle) {
-				bo_handles_add(bo_handles, &bo_count, dst_handle);
-			}
-			bo_handles_add(bo_handles, &bo_count, bg_img->alloc.handle);
-			for (int i = 0; i < num_images; i++) {
-				bo_handles_add(bo_handles, &bo_count, images[i].alloc.handle);
-			}
-			if (digits_loaded) {
-				bo_handles_add(bo_handles, &bo_count, digits_img.alloc.handle);
-			}
-
-			/* Single submit for the entire frame */
-			uint32_t seqno = 0;
-			if (iegd_submit_multi(fctx.fd, fctx.eq_id, frame_bb.handle, bo_handles, bo_count, &seqno) < 0) {
-				int submit_errno = errno;
-				ERR("iegd_submit_multi failed: %s\n", IEGD_TEST_STRERR(submit_errno));
-				struct iegd_bo_handle fh = {.handle = frame_bb.handle};
-				ioctl(fctx.fd, IEGD_IOCTL_FREE_BO, &fh);
-				if (dst_handle_is_transient) {
-					struct iegd_bo_handle dh = {.handle = dst_handle};
-					ioctl(fctx.fd, IEGD_IOCTL_FREE_BO, &dh);
-				}
-				if (submit_errno == ENOMEM) {
-					goto skip_frame;
-				}
-				goto animation_done;
-			}
-
-			/* Free BB immediately — kernel holds kref */
-			{
-				struct iegd_bo_handle fh = {.handle = frame_bb.handle};
-				ioctl(fctx.fd, IEGD_IOCTL_FREE_BO, &fh);
-			}
-
-			/* Free per-frame display handle — kernel holds its own ref */
-			if (dst_handle_is_transient) {
-				struct iegd_bo_handle fh = {.handle = dst_handle};
-				ioctl(fctx.fd, IEGD_IOCTL_FREE_BO, &fh);
-			}
-
-			/* Wait for the last submission to complete before presenting */
-			if (seqno) {
-				ret = iegd_wait(fctx.fd, fctx.eq_id, seqno, -1, NULL);
-				if (ret < 0) {
-					ERR("WAIT_SEQNO failed: %s\n", IEGD_TEST_STRERR(errno));
-					goto animation_done;
-				}
-			}
-
-			if (use_prism) {
-				if (prism_commit_buffer(&pc, prism_buf_idx) < 0) {
+				if (use_prism && prism_commit_buffer(&pc, prism_buf_idx) < 0) {
+					exit_code = 1;
 					break;
 				}
-			} else {
-				if (!offscreen) {
-					atomic_store(&fctx.pending_flip_handle, dst_handle);
-				}
-				/*
-				 * Signal the flip thread that this frame is complete.
-				 * GPU work is already done (WAIT_SEQNO above).
-				 */
-				atomic_store(&fctx.frame_ready, 1);
-
-				/* Wait for flip thread to flip before starting next frame */
-				while (atomic_load(&fctx.frame_ready) && !atomic_load(&fctx.stop)) {
-					usleep(1000);
-					if (g_quit) {
-						goto animation_done;
-					}
-					{
-						int key = kbhit();
-						if (key) {
-							if (key == 'f' || key == 'F') {
-								show_fps = !show_fps;
-							} else {
-								goto animation_done;
-							}
-						}
-					}
-				}
-				if (!offscreen && !atomic_load(&fctx.stop)) {
-					front_scanout = 1 - front_scanout;
-				}
+				frames_since_fps++;
 			}
-
-			frame_cnt++;
-			frames_since_fps++;
-			goto next_frame;
-		skip_frame:
-			/* Return unreleased prism buffer to the available pool */
-			if (prism_buf_idx >= 0) {
-				pc.avail_mask |= (1u << prism_buf_idx);
-			}
-			continue;
-		skip_frame_done:
-			/* Fatal: return buffer and exit the animation loop */
-			if (prism_buf_idx >= 0) {
-				pc.avail_mask |= (1u << prism_buf_idx);
-			}
-			goto animation_done;
-		next_frame:
-			(void)0; /* label needs a statement */
+			INFO("Stopping animation...\n");
+			unmap_and_free(fd, frame_bb_map, BB_SIZE, frame_bb.handle);
 		}
-	animation_done:
-		INFO("Key pressed — stopping animation...\n");
-
-		/* Stop flip thread */
-		atomic_store(&fctx.stop, 1);
-		if (flipper_running) {
-			pthread_join(flipper, NULL);
-		}
-	cleanup_animation:
-		(void)0;
 	}
-
-	exit_code = 0;
 
 out_free_images:
 	INFO("\nCleaning up...\n");
@@ -1560,11 +1584,13 @@ out_free_fb:
 		INFO("✓ Prism disconnected\n");
 	}
 
-	if (!offscreen && !use_prism) {
-		for (int i = 0; i < 2; i++) {
-			if (scan_alloc[i].handle) {
-				struct iegd_bo_handle fh = {.handle = scan_alloc[i].handle};
-				ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+	if (!use_prism) {
+		for (int d = 0; d < display_count; d++) {
+			for (int i = 0; i < 2; i++) {
+				if (displays[d].scan_alloc[i].handle) {
+					struct iegd_close_gpuvm fh = {.handle = displays[d].scan_alloc[i].handle};
+					ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
+				}
 			}
 		}
 	}

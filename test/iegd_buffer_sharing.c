@@ -11,7 +11,7 @@
  *   value at offset 0.
  *
  * Thread 1 & 2 (importers): each opens /dev/iegd independently,
- *   imports the shared buffer via IEGD_IOCTL_IMPORT_BO, then uses
+ *   imports the shared buffer via IEGD_IOCTL_IMPORT_GPUVM, then uses
  *   MI_STORE_DWORD_IMM to write a per-thread value at per-thread
  *   offsets (dword 1 and dword 2).
  *
@@ -50,7 +50,7 @@ static const uint32_t sdi_values[NUM_THREADS] = {
 	0xCCCC2222,
 };
 
-struct iegd_bo
+struct iegd_gpuvm
 {
 	uint32_t handle;
 	uint32_t size;
@@ -69,102 +69,102 @@ static int g_verify_pass;			/* set by exporter after verification */
 /* ------------------------------------------------------------------ */
 
 /**
- * @brief Allocate and mmap a buffer object.
+ * @brief Allocate and mmap a GPUVM.
  * @param fd    Device file descriptor.
  * @param size  Allocation size in bytes.
  * @param flags Allocation flags (e.g., IEGD_ALLOC_GLOBAL).
- * @return Allocated iegd_bo on success, NULL on failure.
+ * @return Allocated iegd_gpuvm on success, NULL on failure.
  */
-static struct iegd_bo *bo_alloc(int fd, uint32_t size, uint32_t flags)
+static struct iegd_gpuvm *gpuvm_alloc(int fd, uint32_t size, uint32_t flags)
 {
-	struct iegd_alloc_bo alloc = {
+	struct iegd_alloc_gpuvm alloc = {
 		.size = size,
 		.vma_alignment = 4096,
 		.flags = flags,
 	};
-	struct iegd_bo *bo = NULL;
+	struct iegd_gpuvm *gpuvm = NULL;
 
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc) < 0) {
-		(void)dprintf(STDERR_FILENO, "  ERROR: ALLOC_BO failed: %s\n", IEGD_TEST_STRERR(errno));
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc) < 0) {
+		(void)dprintf(STDERR_FILENO, "  ERROR: ALLOC_GPUVM failed: %s\n", IEGD_TEST_STRERR(errno));
 		return NULL;
 	}
 
-	bo = calloc(1, sizeof(*bo));
-	if (!bo) {
-		struct iegd_bo_handle h = {.handle = alloc.handle};
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &h);
+	gpuvm = calloc(1, sizeof(*gpuvm));
+	if (!gpuvm) {
+		struct iegd_close_gpuvm h = {.handle = alloc.handle};
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &h);
 		return NULL;
 	}
 
-	bo->handle = alloc.handle;
-	bo->size = size;
-	bo->gpu_addr = alloc.gpu_addr;
+	gpuvm->handle = alloc.handle;
+	gpuvm->size = size;
+	gpuvm->gpu_addr = alloc.gpu_addr;
 
 	/* Propagate global_handle for shared allocs */
 	if (flags & IEGD_ALLOC_GLOBAL) {
 		g_global_handle = alloc.global_handle;
 	}
 
-	return bo;
+	return gpuvm;
 }
 
 /**
- * @brief Import a shared buffer object by global handle.
+ * @brief Import a shared GPUVM by global handle.
  * @param fd            Device file descriptor.
  * @param global_handle Global handle from the exporting context.
- * @return Imported iegd_bo on success, NULL on failure.
+ * @return Imported iegd_gpuvm on success, NULL on failure.
  */
-static struct iegd_bo *bo_import(int fd, uint32_t global_handle)
+static struct iegd_gpuvm *gpuvm_import(int fd, uint32_t global_handle)
 {
-	struct iegd_import_bo imp = {
+	struct iegd_import_gpuvm imp = {
 		.global_handle = global_handle,
 	};
-	struct iegd_bo *bo = NULL;
+	struct iegd_gpuvm *gpuvm = NULL;
 
-	if (ioctl(fd, IEGD_IOCTL_IMPORT_BO, &imp) < 0) {
-		(void)dprintf(STDERR_FILENO, "  ERROR: IMPORT_BO failed: %s\n", IEGD_TEST_STRERR(errno));
+	if (ioctl(fd, IEGD_IOCTL_IMPORT_GPUVM, &imp) < 0) {
+		(void)dprintf(STDERR_FILENO, "  ERROR: IMPORT_GPUVM failed: %s\n", IEGD_TEST_STRERR(errno));
 		return NULL;
 	}
 
-	bo = calloc(1, sizeof(*bo));
-	if (!bo) {
-		struct iegd_bo_handle h = {.handle = imp.handle};
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &h);
+	gpuvm = calloc(1, sizeof(*gpuvm));
+	if (!gpuvm) {
+		struct iegd_close_gpuvm h = {.handle = imp.handle};
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &h);
 		return NULL;
 	}
 
-	bo->handle = imp.handle;
-	bo->size = 4096; /* same size as exporter's alloc */
-	bo->gpu_addr = imp.gpu_addr;
-	return bo;
+	gpuvm->handle = imp.handle;
+	gpuvm->size = 4096; /* same size as exporter's alloc */
+	gpuvm->gpu_addr = imp.gpu_addr;
+	return gpuvm;
 }
 
 /**
- * @brief Unmap and free a buffer object.
+ * @brief Unmap and free a GPUVM.
  * @param fd Device file descriptor.
- * @param bo Buffer object to free.
+ * @param gpuvm GPUVM to free.
  */
-static void bo_free(int fd, struct iegd_bo *bo)
+static void gpuvm_free(int fd, struct iegd_gpuvm *gpuvm)
 {
-	struct iegd_bo_handle h = {.handle = bo->handle};
+	struct iegd_close_gpuvm h = {.handle = gpuvm->handle};
 
-	if (ioctl(fd, IEGD_IOCTL_FREE_BO, &h) < 0) {
-		(void)dprintf(STDERR_FILENO, "  ERROR: FREE_BO handle 0x%x: %s\n", bo->handle, IEGD_TEST_STRERR(errno));
+	if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &h) < 0) {
+		(void)dprintf(STDERR_FILENO, "  ERROR: CLOSE_GPUVM handle 0x%x: %s\n", gpuvm->handle, IEGD_TEST_STRERR(errno));
 	}
-	free(bo);
+	free(gpuvm);
 }
 
 /**
- * @brief Map a buffer object into userspace.
+ * @brief Map a GPUVM into userspace.
  * @param fd Device file descriptor.
- * @param bo Buffer object to map.
+ * @param gpuvm GPUVM to map.
  * @return Mapped pointer on success, NULL on failure.
  */
-static void *bo_mmap(int fd, struct iegd_bo *bo)
+static void *gpuvm_mmap(int fd, struct iegd_gpuvm *gpuvm)
 {
-	void *ptr = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)bo->handle);
+	void *ptr = mmap(NULL, gpuvm->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)gpuvm->handle);
 	if (ptr == MAP_FAILED) {
-		(void)dprintf(STDERR_FILENO, "  ERROR: mmap handle 0x%x: %s\n", bo->handle, IEGD_TEST_STRERR(errno));
+		(void)dprintf(STDERR_FILENO, "  ERROR: mmap handle 0x%x: %s\n", gpuvm->handle, IEGD_TEST_STRERR(errno));
 		return NULL;
 	}
 	return ptr;
@@ -218,12 +218,12 @@ static inline void bb_out(uint32_t **p, uint32_t dw)
 /**
  * emit_sdi - Build a batch buffer that writes @value at @gpu_addr + @dword_offset*4
  */
-static int emit_sdi(int fd, struct iegd_bo *bb, uint64_t gpu_addr, uint32_t dword_offset, uint32_t value)
+static int emit_sdi(int fd, struct iegd_gpuvm *bb, uint64_t gpu_addr, uint32_t dword_offset, uint32_t value)
 {
 	uint32_t *base = NULL, *ptr = NULL;
 	uint64_t target = gpu_addr + (uint64_t)dword_offset * 4;
 
-	base = bo_mmap(fd, bb);
+	base = gpuvm_mmap(fd, bb);
 	if (!base) {
 		return -1;
 	}
@@ -243,19 +243,19 @@ static int emit_sdi(int fd, struct iegd_bo *bb, uint64_t gpu_addr, uint32_t dwor
  * @brief Execute a batchbuffer on the GPU.
  * @param fd      Device file descriptor.
  * @param eq_id   Execution queue ID.
- * @param bb      Batchbuffer BO.
- * @param handles Array of BO handles referenced by the batchbuffer.
+ * @param bb      Batchbuffer GPUVM.
+ * @param handles Array of GPUVM handles referenced by the batchbuffer.
  * @param nhandle Number of handles.
  * @return 0 on success, -1 on failure.
  */
-static int exec_bb(int fd, uint32_t eq_id, struct iegd_bo *bb, uint32_t *handles, uint32_t num_handles)
+static int exec_bb(int fd, uint32_t eq_id, struct iegd_gpuvm *bb, uint32_t *handles, uint32_t num_handles)
 {
 	struct iegd_exec_batchbuffer exec = {
 		.batch_handles = (uintptr_t)&bb->handle,
 		.num_batchbuffers = 1,
 		.exec_queue_id = eq_id,
-		.bo_handles = (uintptr_t)handles,
-		.bo_handle_count = num_handles,
+		.gpuvm_handles = (uintptr_t)handles,
+		.gpuvm_handle_count = num_handles,
 	};
 
 	if (ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &exec) < 0) {
@@ -289,8 +289,8 @@ static int exec_bb(int fd, uint32_t eq_id, struct iegd_bo *bb, uint32_t *handles
 static void *thread_fn(void *arg)
 {
 	int tid = (int)(intptr_t)arg;
-	struct iegd_bo *shared_bo = NULL;
-	struct iegd_bo *bb = NULL;
+	struct iegd_gpuvm *shared_gpuvm = NULL;
+	struct iegd_gpuvm *bb = NULL;
 	uint32_t handles[2];
 	int fd = -1, eq_id = -1;
 
@@ -305,14 +305,14 @@ static void *thread_fn(void *arg)
 	if (tid == 0) {
 		/* --- Exporter --- */
 		printf("  T%d: allocating shared buffer...\n", tid);
-		shared_bo = bo_alloc(fd, 4096, IEGD_ALLOC_GLOBAL);
-		if (!shared_bo) {
+		shared_gpuvm = gpuvm_alloc(fd, 4096, IEGD_ALLOC_GLOBAL);
+		if (!shared_gpuvm) {
 			g_global_handle = 0;
 			pthread_barrier_wait(&g_barrier);
 			goto out;
 		}
 		printf("  T%d: global_handle=0x%x gpu_addr=0x%llx\n", tid, g_global_handle,
-			   (unsigned long long)shared_bo->gpu_addr);
+			   (unsigned long long)shared_gpuvm->gpu_addr);
 
 		/* Signal importers that global_handle is ready */
 		pthread_barrier_wait(&g_barrier);
@@ -321,16 +321,16 @@ static void *thread_fn(void *arg)
 		pthread_barrier_wait(&g_barrier);
 
 		printf("  T%d: importing global_handle=0x%x...\n", tid, g_global_handle);
-		shared_bo = bo_import(fd, g_global_handle);
-		if (!shared_bo) {
+		shared_gpuvm = gpuvm_import(fd, g_global_handle);
+		if (!shared_gpuvm) {
 			goto out;
 		}
-		printf("  T%d: imported handle=0x%x gpu_addr=0x%llx\n", tid, shared_bo->handle,
-			   (unsigned long long)shared_bo->gpu_addr);
+		printf("  T%d: imported handle=0x%x gpu_addr=0x%llx\n", tid, shared_gpuvm->handle,
+			   (unsigned long long)shared_gpuvm->gpu_addr);
 	}
 
 	/* Allocate a per-thread batch buffer */
-	bb = bo_alloc(fd, 4096, 0);
+	bb = gpuvm_alloc(fd, 4096, 0);
 	if (!bb) {
 		goto out;
 	}
@@ -342,12 +342,12 @@ static void *thread_fn(void *arg)
 	}
 
 	/* Build SDI: write sdi_values[tid] at dword offset tid */
-	if (emit_sdi(fd, bb, shared_bo->gpu_addr, tid, sdi_values[tid]) < 0) {
+	if (emit_sdi(fd, bb, shared_gpuvm->gpu_addr, tid, sdi_values[tid]) < 0) {
 		goto out;
 	}
 
 	/* Submit */
-	handles[0] = shared_bo->handle;
+	handles[0] = shared_gpuvm->handle;
 	handles[1] = bb->handle;
 	if (exec_bb(fd, eq_id, bb, handles, 2) < 0) {
 		goto out;
@@ -364,7 +364,7 @@ static void *thread_fn(void *arg)
 	if (tid == 0) {
 		uint32_t *ptr = NULL;
 
-		ptr = bo_mmap(fd, shared_bo);
+		ptr = gpuvm_mmap(fd, shared_gpuvm);
 		if (!ptr) {
 			(void)dprintf(STDERR_FILENO, "  T0: mmap for verify failed\n");
 			g_verify_pass = 0;
@@ -381,7 +381,7 @@ static void *thread_fn(void *arg)
 					g_verify_pass = 0;
 				}
 			}
-			munmap(ptr, shared_bo->size);
+			munmap(ptr, shared_gpuvm->size);
 		}
 	}
 
@@ -404,10 +404,10 @@ out_cleanup:
 		eq_destroy(fd, eq_id);
 	}
 	if (bb) {
-		bo_free(fd, bb);
+		gpuvm_free(fd, bb);
 	}
-	if (shared_bo) {
-		bo_free(fd, shared_bo);
+	if (shared_gpuvm) {
+		gpuvm_free(fd, shared_gpuvm);
 	}
 	if (fd >= 0) {
 		close(fd);

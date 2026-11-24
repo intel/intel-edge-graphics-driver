@@ -1,0 +1,467 @@
+From 70e9086e270397e9262bc8c16a03ff608c391548 Mon Sep 17 00:00:00 2001
+From: Intel Edge Graphics Driver <intel-edge-graphics-driver@intel.com>
+Date: Tue, 7 Jul 2026 10:49:16 -0700
+Subject: [PATCH] kmscube: add IEGD (/dev/iegd) display support via standard
+ GBM+eglSwapBuffers
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Adds a new backend for the IEGD kernel display driver (/dev/iegd) that
+uses the standard Linux GBM + EGL display path, so applications keep
+their normal render design and only update the display code path:
+
+  gbm_create_device(/dev/iegd)
+  gbm_surface_create_with_modifiers(..., IEGD_FORMAT_MOD_TILE64_XE2)
+  eglGetPlatformDisplay(EGL_PLATFORM_GBM_MESA, gbm_device)
+  eglCreateWindowSurface(gbm_surface)
+  render loop:
+    cube->draw()
+    eglSwapBuffers()
+    gbm_surface_lock_front_buffer()
+    IEGD_IOCTL_PAGE_FLIP(gbm_bo_get_handle())
+    IEGD_IOCTL_WAIT_PAGE_FLIP()
+    gbm_surface_release_buffer(prev)
+
+New files:
+  drm-iegd-gbm.c  — IEGD GBM+eglSwapBuffers backend
+
+Modified files:
+  kmscube.c    — add --iegd-gbm / -G option that opens /dev/iegd,
+                 calls init_gbm + init_egl (standard paths), and runs
+                 iegd_gbm_run
+  drm-common.h — declare init_drm_iegd_gbm()
+  common.h     — iegd_ioctl.h include for IEGD_FORMAT_MOD_TILE64_XE2
+  meson.build  — add drm-iegd-gbm.c to sources
+
+The only IEGD-specific deltas vs standard drm-legacy.c:
+  - open /dev/iegd instead of a DRM card node
+  - IEGD_IOCTL_PAGE_FLIP + IEGD_IOCTL_WAIT_PAGE_FLIP instead of
+    drmModePageFlip / drmHandleEvent
+  - GBM surface created with IEGD_FORMAT_MOD_TILE64_XE2 modifier
+
+Verified: 3000 frames at ~60fps, no glitches, clean exit.
+
+The IEGD UAPI include path is a -Diegd-headers option rather than a walk up
+from meson.current_build_dir(), which only resolved when the build directory
+sat at one exact depth inside the driver tree.
+---
+ drm-common.h      |   3 +
+ drm-iegd-gbm.c    | 206 ++++++++++++++++++++++++++++++++++++++++++++++
+ kmscube.c         |  75 +++++++++++------
+ meson.build       |  14 +++-
+ meson_options.txt |   7 ++
+ 5 files changed, 281 insertions(+), 24 deletions(-)
+ create mode 100644 drm-iegd-gbm.c
+
+diff --git a/drm-common.h b/drm-common.h
+index ba4bd35..3a3aa9a 100644
+--- a/drm-common.h
++++ b/drm-common.h
+@@ -85,4 +85,7 @@ const struct drm * init_drm_legacy(const char *device, const char *mode_str, int
+ const struct drm * init_drm_atomic(const char *device, const char *mode_str, int connector_id, unsigned int vrefresh, unsigned int count, bool nonblocking);
+ const struct drm * init_drm_offscreen(const char *device, const char *mode_str, unsigned int count, bool write);
+ 
++/* IEGD (/dev/iegd) backend — standard GBM + eglSwapBuffers path */
++const struct drm * init_drm_iegd_gbm(unsigned int count);
++
+ #endif /* _DRM_COMMON_H */
+diff --git a/drm-iegd-gbm.c b/drm-iegd-gbm.c
+new file mode 100644
+index 0000000..da5da84
+--- /dev/null
++++ b/drm-iegd-gbm.c
+@@ -0,0 +1,206 @@
++/*
++ * Copyright (c) 2024 Intel Corporation
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sub license,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the
++ * next paragraph) shall be included in all copies or substantial portions
++ * of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ * drm-iegd-gbm.c — IEGD GBM+eglSwapBuffers backend for kmscube
++ *
++ * Standard Linux display path on the IEGD (/dev/iegd) character device:
++ *
++ *   gbm_create_device(/dev/iegd)
++ *     → mesa GBM DRI backend detects IEGD, forces iris driver
++ *   gbm_surface_create_with_modifiers(..., IEGD_FORMAT_MOD_TILE64_XE2)
++ *   eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm_device)
++ *     → mesa EGL DRM platform detects IEGD (ioctl probe), shares GBM screen
++ *   eglCreateWindowSurface(gbm_surface)
++ *     → creates dri2 window surface with color_buffers[] swapchain
++ *   render loop:
++ *     cube->draw(); eglSwapBuffers(); gbm_surface_lock_front_buffer();
++ *     IEGD_IOCTL_PAGE_FLIP(gbm_bo_get_handle()); WAIT_PAGE_FLIP();
++ *     gbm_surface_release_buffer(prev);
++ *
++ * The only IEGD-specific deltas vs standard drm-legacy.c:
++ *   - open /dev/iegd instead of a DRM card node
++ *   - use IEGD_IOCTL_PAGE_FLIP + IEGD_IOCTL_WAIT_PAGE_FLIP instead of
++ *     drmModePageFlip / drmHandleEvent
++ *   - gbm_bo_get_handle() returns the IEGD global_handle (allocated by
++ *     Mesa's IEGD GBM path via IEGD_IOCTL_ALLOC_GPUVM + IMPORT_GPUVM)
++ */
++
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include "iegd_ioctl.h"
++
++#include "common.h"
++#include "drm-common.h"
++
++static struct drm iegd_gbm_drm;
++
++/*
++ * Minimal DRM mode info: filled from IEGD_IOCTL_GET_DISPLAY_LIST so that
++ * kmscube main() can read hdisplay/vdisplay for cube/EGL init.
++ */
++static drmModeModeInfo iegd_gbm_mode;
++
++/* ---------------------------------------------------------------------------
++ * Page-flip helpers
++ * ---------------------------------------------------------------------------*/
++
++static int
++iegd_gbm_flip(int fd, uint32_t handle)
++{
++	struct iegd_page_flip_wait wb = { .pipe = 0, .flags = 0, .sequence = 0 };
++	struct iegd_page_flip       pf = { .handle = handle, .flags = 0 };
++
++	/* Drain any in-flight flip (non-blocking query). */
++	wb.flags = IEGD_PAGE_FLIP_QUERY;
++	ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb);
++	wb.flags = 0;
++
++	/* Schedule next vblank flip. */
++	if (ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &pf) != 0) {
++		fprintf(stderr, "iegd-gbm: PAGE_FLIP failed: %s\n", strerror(errno));
++		return -1;
++	}
++
++	/* Block until the flip completes; retry on signal. */
++	int r;
++	do {
++		r = ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb);
++	} while (r < 0 && errno == EINTR);
++
++	if (r < 0) {
++		fprintf(stderr, "iegd-gbm: WAIT_PAGE_FLIP failed: %s\n", strerror(errno));
++		return -1;
++	}
++
++	return 0;
++}
++
++/* ---------------------------------------------------------------------------
++ * Main render + flip loop
++ * ---------------------------------------------------------------------------*/
++
++static int
++iegd_gbm_run(const struct gbm *gbm, const struct egl *egl,
++             const struct cube *cube)
++{
++	int fd = iegd_gbm_drm.fd;
++	uint32_t i = 0;
++	struct gbm_bo *prev_bo = NULL;
++
++	start_fpscntrs();
++
++	while (i < iegd_gbm_drm.count) {
++		/* Render into the EGL back buffer. */
++		cube->draw(i++);
++
++		/*
++		 * eglSwapBuffers: flushes the back buffer to the GPU, then
++		 * rotates the swapchain (back becomes front, iris fetches a new
++		 * back buffer on the next draw call via image_get_buffers).
++		 */
++		eglSwapBuffers(egl->display, egl->surface);
++
++		/*
++		 * Lock the front buffer — the BO that eglSwapBuffers just made
++		 * the front.  gbm_bo_get_handle() returns the IEGD global_handle
++		 * that was stored by our gbm_dri_bo_create IEGD path; pass it
++		 * directly to IEGD_IOCTL_PAGE_FLIP.
++		 */
++		struct gbm_bo *next_bo = gbm_surface_lock_front_buffer(gbm->surface);
++		if (!next_bo) {
++			fprintf(stderr, "iegd-gbm: gbm_surface_lock_front_buffer failed\n");
++			gbm_surface_release_buffer(gbm->surface, prev_bo);
++			return -1;
++		}
++
++		uint32_t handle = gbm_bo_get_handle(next_bo).u32;
++
++		if (iegd_gbm_flip(fd, handle) != 0) {
++			gbm_surface_release_buffer(gbm->surface, prev_bo);
++			gbm_surface_release_buffer(gbm->surface, next_bo);
++			return -1;
++		}
++
++		end_fpscntrs();
++
++		/* Release the previously displayed BO back to the swapchain. */
++		if (prev_bo)
++			gbm_surface_release_buffer(gbm->surface, prev_bo);
++		prev_bo = next_bo;
++	}
++
++	finish_fpscntrs();
++	return 0;
++}
++
++/* ---------------------------------------------------------------------------
++ * Initialisation
++ * ---------------------------------------------------------------------------*/
++
++const struct drm *
++init_drm_iegd_gbm(unsigned int count)
++{
++	/* Open IEGD device. */
++	int fd = open("/dev/iegd", O_RDWR | O_CLOEXEC);
++	if (fd < 0) {
++		fprintf(stderr, "iegd-gbm: failed to open /dev/iegd: %s\n",
++		        strerror(errno));
++		return NULL;
++	}
++
++	/* Query display geometry to populate the DRM mode info struct. */
++	struct iegd_display_list disp_list = {0};
++	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_LIST, &disp_list) < 0 || disp_list.count == 0) {
++		fprintf(stderr, "iegd-gbm: GET_DISPLAY_LIST failed: %s\n",
++		        strerror(errno));
++		close(fd);
++		return NULL;
++	}
++	struct iegd_display_info disp = disp_list.displays[0];
++
++	uint32_t actual_h = disp.actual_height ? disp.actual_height : disp.height;
++	printf("iegd-gbm: display %ux%u (alloc-h=%u stride=%u tiling=%u"
++	       " modifier=0x%"PRIx64")\n",
++	       disp.width, actual_h, disp.height, disp.stride, disp.tiling,
++	       IEGD_FORMAT_MOD_TILE64_XE2);
++
++	/* Fill in a fake DRM mode so kmscube's main() can read hdisplay/vdisplay. */
++	memset(&iegd_gbm_mode, 0, sizeof(iegd_gbm_mode));
++	iegd_gbm_mode.hdisplay = (uint16_t)disp.width;
++	iegd_gbm_mode.vdisplay = (uint16_t)actual_h;
++	snprintf(iegd_gbm_mode.name, sizeof(iegd_gbm_mode.name),
++	         "%ux%u", disp.width, actual_h);
++
++	iegd_gbm_drm.fd    = fd;
++	iegd_gbm_drm.mode  = &iegd_gbm_mode;
++	iegd_gbm_drm.count = count;
++	iegd_gbm_drm.run   = iegd_gbm_run;
++
++	return &iegd_gbm_drm;
++}
+diff --git a/kmscube.c b/kmscube.c
+index 605f0bb..87a962a 100644
+--- a/kmscube.c
++++ b/kmscube.c
+@@ -31,6 +31,7 @@
+ 
+ #include "common.h"
+ #include "drm-common.h"
++#include "iegd_ioctl.h"
+ 
+ #ifdef HAVE_GST
+ #include <gst/gst.h>
+@@ -42,7 +43,7 @@ static const struct gbm *gbm;
+ static const struct drm *drm;
+ static const struct cube *cube;
+ 
+-static const char *shortopts = "Ac:D:f:gM:m:n:NOp:S:s:V:v:wx";
++static const char *shortopts = "Ac:D:f:gIM:m:n:NOp:S:s:V:v:wx";
+ 
+ static const struct option longopts[] = {
+ 	{"atomic", no_argument,       0, 'A'},
+@@ -50,6 +51,7 @@ static const struct option longopts[] = {
+ 	{"device", required_argument, 0, 'D'},
+ 	{"format", required_argument, 0, 'f'},
+ 	{"gears",  no_argument,       0, 'g'},
++	{"iegd-gbm", no_argument,       0, 'I'},
+ 	{"mode",   required_argument, 0, 'M'},
+ 	{"modifier", required_argument, 0, 'm'},
+ 	{"connector_id", required_argument, 0, 'n'},
+@@ -74,6 +76,7 @@ static void usage(const char *name)
+ 			"    -D, --device=DEVICE      use the given device\n"
+ 			"    -f, --format=FOURCC      framebuffer format\n"
+ 			"    -g, --gears              render gears on each cube face\n"
++			"    -I, --iegd-gbm           use IEGD (/dev/iegd) GPU-direct render+display\n"
+ 			"    -M, --mode=MODE          specify mode, one of:\n"
+ 			"        smooth    -  smooth shaded cube (default)\n"
+ 			"        rgba      -  rgba textured cube\n"
+@@ -112,6 +115,7 @@ int main(int argc, char *argv[])
+ 	int atomic = 0;
+ 	int gears = 0;
+ 	int offscreen = 0;
++	int use_iegd_gbm = 0;
+ 	int connector_id = -1;
+ 	int opt;
+ 	unsigned int len;
+@@ -182,6 +186,9 @@ int main(int argc, char *argv[])
+ 		case 'O':
+ 			offscreen = 1;
+ 			break;
++		case 'I':
++			use_iegd_gbm = 1;
++			break;
+ 		case 'p':
+ 			perfcntr = optarg;
+ 			break;
+@@ -235,30 +242,52 @@ int main(int argc, char *argv[])
+ 		return -1;
+ 	}
+ 
+-	if (offscreen)
+-		drm = init_drm_offscreen(device, mode_str, count, write);
+-	else if (atomic)
+-		drm = init_drm_atomic(device, mode_str, connector_id, vrefresh, count, nonblocking);
+-	else
+-		drm = init_drm_legacy(device, mode_str, connector_id, vrefresh, count, nonblocking);
+-	if (!drm) {
+-		printf("failed to initialize %s DRM\n",
+-		       offscreen ? "offscreen" :
+-		       atomic ? "atomic" : "legacy");
+-		return -1;
+-	}
++	if (use_iegd_gbm) {
++		/* IEGD GBM path: standard gbm_create_device + eglSwapBuffers.
++		 * init_gbm opens /dev/iegd via drm->fd; init_egl uses the GBM
++		 * platform and creates a real window surface + swapchain. */
++		drm = init_drm_iegd_gbm(count);
++		if (!drm) {
++			printf("failed to initialize IEGD GBM\n");
++			return -1;
++		}
++		gbm = init_gbm(drm->fd, drm->mode->hdisplay, drm->mode->vdisplay,
++		               format, IEGD_FORMAT_MOD_TILE64_XE2, false);
++		if (!gbm) {
++			printf("failed to initialize GBM for IEGD\n");
++			return -1;
++		}
++		egl = init_egl(gbm, samples);
++		if (!egl) {
++			printf("failed to initialize EGL for IEGD GBM\n");
++			return -1;
++		}
++	} else {
++		if (offscreen)
++			drm = init_drm_offscreen(device, mode_str, count, write);
++		else if (atomic)
++			drm = init_drm_atomic(device, mode_str, connector_id, vrefresh, count, nonblocking);
++		else
++			drm = init_drm_legacy(device, mode_str, connector_id, vrefresh, count, nonblocking);
++		if (!drm) {
++			printf("failed to initialize %s DRM\n",
++			       offscreen ? "offscreen" :
++			       atomic ? "atomic" : "legacy");
++			return -1;
++		}
+ 
+-	gbm = init_gbm(drm->fd, drm->mode->hdisplay, drm->mode->vdisplay,
+-			format, modifier, surfaceless);
+-	if (!gbm) {
+-		printf("failed to initialize GBM\n");
+-		return -1;
+-	}
++		gbm = init_gbm(drm->fd, drm->mode->hdisplay, drm->mode->vdisplay,
++				format, modifier, surfaceless);
++		if (!gbm) {
++			printf("failed to initialize GBM\n");
++			return -1;
++		}
+ 
+-	egl = init_egl(gbm, samples);
+-	if (!egl) {
+-		printf("failed to initialize EGL\n");
+-		return -1;
++		egl = init_egl(gbm, samples);
++		if (!egl) {
++			printf("failed to initialize EGL\n");
++			return -1;
++		}
+ 	}
+ 
+ 	if (gears)
+diff --git a/meson.build b/meson.build
+index d53b204..0b9fe99 100644
+--- a/meson.build
++++ b/meson.build
+@@ -40,6 +40,7 @@ sources = files(
+   'cube-tex.c',
+   'drm-atomic.c',
+   'drm-common.c',
++  'drm-iegd-gbm.c',
+   'drm-legacy.c',
+   'drm-offscreen.c',
+   'esTransform.c',
+@@ -75,6 +76,14 @@ endif
+ 
+ dep_common = [dep_m, dep_threads, dep_libdrm, dep_gbm, dep_egl, dep_gles2, dep_libpng]
+ 
++# IEGD UAPI headers live in the kernel driver tree, so the path has to come in
++# from outside; -Diegd-headers points at its cmn/ directory.
++iegd_headers = get_option('iegd-headers')
++if iegd_headers == ''
++  error('kmscube IEGD support needs -Diegd-headers=<path to drivers.gpu.iegd/cmn>')
++endif
++iegd_incs = include_directories(iegd_headers)
++
+ dep_gst = []
+ foreach _dep : [
+   'gstreamer-1.0',
+@@ -106,7 +115,10 @@ else
+   message('Building without gstreamer support')
+ endif
+ 
+-executable('kmscube', sources, dependencies : dep_common, install : true)
++executable('kmscube', sources,
++           dependencies : dep_common,
++           include_directories : iegd_incs,
++           install : true)
+ 
+ if with_gles3
+   executable('texturator', files(
+diff --git a/meson_options.txt b/meson_options.txt
+index 1ed8abc..fb1b2d9 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -3,3 +3,10 @@ option(
+   type : 'feature',
+   description : 'Enable support for gstreamer and cube-video'
+ )
++
++option(
++  'iegd-headers',
++  type : 'string',
++  value : '',
++  description : 'Path to the IEGD kernel driver cmn/ directory holding iegd_ioctl.h'
++)
+-- 
+2.53.0
+

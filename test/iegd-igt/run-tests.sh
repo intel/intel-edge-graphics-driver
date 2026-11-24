@@ -10,6 +10,8 @@ RESULT_ROOT="$SCRIPT_DIR/results"
 RESULT_JSON=
 INCLUDE_REGEX='.*'
 EXCLUDE_REGEX='^$'
+# Test suite: full runs all subtests; bat skips the [full-only] entries.
+SUITE=full
 LIST_ONLY=0
 SHOW_TABLE=0
 DEVICE_PATH=${IEGD_IGT_DEVICE:-/dev/iegd}
@@ -30,12 +32,15 @@ SYS_MODULE=/sys/module/$MODULE_NAME
 
 usage() {
 	cat <<EOF
-Usage: $(basename "$0") [-h] [-l] [-s] [-k] [-t regex] [-x regex] [-d device] [-b bindir] [-o json-file]
+Usage: $(basename "$0") [-h] [-l] [-s] [-k] [--suite name] [-t regex] [-x regex] [-d device] [-b bindir] [-o json-file]
   -h           show this help and exit
   -l           list tests and subtests (no run)
   -s           print results as a formatted table after running
   -k           reload driver before running: unload existing iegd, load ../../iegd.ko
                (override path via IEGD_KO_PATH env var)
+  --suite <name>
+               full (default): run all subtests
+               bat: skip the subtests listed under [full-only] in test-list.txt
   -t <regex>   include only matching entries
   -x <regex>   exclude matching entries
   -d <device>  override device path (default: /dev/iegd)
@@ -152,19 +157,54 @@ prepare_driver() {
 	fi
 }
 
+# Print one test-list.txt section with comments and blank lines removed.
+# "" is the leading section (test binaries); "full-only" lists
+# binary@subtest entries skipped by the bat suite.
+list_section() {
+	awk -v want="$1" '
+	{ sub(/#.*/, ""); gsub(/^[ \t]+|[ \t\r]+$/, "") }
+	$0 == "" { next }
+	/^\[.*\]$/ { section = substr($0, 2, length($0) - 2); next }
+	section == want { print }
+	' "$TEST_LIST_FILE"
+}
+
 list_entries() {
-	while IFS= read -r test_binary || [ -n "$test_binary" ]; do
-		[ -n "$test_binary" ] || continue
+	list_section "" | while IFS= read -r test_binary; do
 		[ -x "$BIN_DIR/$test_binary" ] || continue
 		"$BIN_DIR/$test_binary" --list-subtests | while IFS= read -r subtest_name || [ -n "$subtest_name" ]; do
 			[ -n "$subtest_name" ] || continue
 			printf '%s@%s\n' "$test_binary" "$subtest_name"
 		done
-	done < "$TEST_LIST_FILE"
+	done
+}
+
+# bat suite: drop [full-only] entries (exact match); warn on stale entries.
+filter_suite() {
+	if [ "$SUITE" != bat ]; then
+		cat
+		return
+	fi
+	IEGD_IGT_FULL_ONLY=$(list_section full-only) awk '
+	BEGIN {
+		n = split(ENVIRON["IEGD_IGT_FULL_ONLY"], entries, "\n")
+		for (i = 1; i <= n; i++)
+			if (entries[i] != "")
+				skip[entries[i]] = 1
+	}
+	$0 in skip { seen[$0] = 1; next }
+	{ print }
+	END {
+		for (entry in skip)
+			if (!(entry in seen))
+				printf "WARNING: [full-only] entry matches no subtest: %s\n", entry > "/dev/stderr"
+	}
+	'
 }
 
 selected_entries() {
 	list_entries \
+		| filter_suite \
 		| { grep -E -- "$INCLUDE_REGEX" || true; } \
 		| { grep -Ev -- "$EXCLUDE_REGEX" || true; }
 }
@@ -438,6 +478,64 @@ run_selected() {
 
 	return 0
 }
+
+# getopts has no long options: extract --suite, keep the rest for getopts.
+# Values of -t/-x/-d/-b/-o and arguments after "--" are passed through as-is.
+suite_arg_pending=0
+value_pending=0
+end_of_opts=0
+for arg do
+	shift
+	if [ "$suite_arg_pending" -eq 1 ]; then
+		SUITE=$arg
+		suite_arg_pending=0
+		continue
+	fi
+	if [ "$value_pending" -eq 1 ] || [ "$end_of_opts" -eq 1 ]; then
+		value_pending=0
+		set -- "$@" "$arg"
+		continue
+	fi
+	case "$arg" in
+		--suite) suite_arg_pending=1 ;;
+		--suite=*) SUITE=${arg#--suite=} ;;
+		--)
+			end_of_opts=1
+			set -- "$@" "$arg"
+			;;
+		--*) set -- "$@" "$arg" ;;
+		-?*)
+			set -- "$@" "$arg"
+			# In a flag cluster, an option taking a value consumes the rest of
+			# the word, or the next argument if it is last.
+			flags=${arg#-}
+			while [ -n "$flags" ]; do
+				rest=${flags#?}
+				case "${flags%"$rest"}" in
+					[txdbo])
+						[ -z "$rest" ] && value_pending=1
+						break
+						;;
+				esac
+				flags=$rest
+			done
+			;;
+		*) set -- "$@" "$arg" ;;
+	esac
+done
+if [ "$suite_arg_pending" -eq 1 ]; then
+	printf 'ERROR: --suite requires an argument (full or bat)\n' >&2
+	usage >&2
+	exit 2
+fi
+case "$SUITE" in
+	full|bat) ;;
+	*)
+		printf 'ERROR: unknown suite: %s (expected full or bat)\n' "$SUITE" >&2
+		usage >&2
+		exit 2
+		;;
+esac
 
 while getopts 'hlskt:x:d:b:o:' opt; do
 	case "$opt" in

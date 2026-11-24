@@ -13,6 +13,7 @@
 #include "file_priv.h"
 #include "display/init.h"
 #include "display/fb.h"
+#include "exec_queue.h"
 #include "hal.h"
 
 /**
@@ -25,14 +26,15 @@
  * while linear (and X-tile) use direct 1:1 mapping.
  *
  * Callback signature:
- *   void (*fill_dpt_entries)(const struct iegd_buffer *buffer, u32 stride,
+ *   void (*fill_dpt_entries)(const struct iegd_ggtt *ggtt,
+ *                            const struct iegd_buffer_object *bo, u32 stride,
  *                            u32 num_fb_pages, u64 *dpt_entries, size_t dpt_size)
  */
 struct iegd_tiling_dpt_fill_ops
 {
 	const char *name;
-	void (*fill_dpt_entries)(const struct iegd_buffer *buffer, u32 stride, u32 num_fb_pages, u64 *dpt_entries,
-							 size_t dpt_size);
+	void (*fill_dpt_entries)(const struct iegd_ggtt *ggtt, const struct iegd_buffer_object *bo, u32 stride,
+							 u32 num_fb_pages, u64 *dpt_entries, size_t dpt_size);
 };
 
 /**
@@ -46,18 +48,18 @@ struct iegd_tiling_dpt_fill_ops
  * - Linear surfaces bind directly to GGTT
  *
  * Bind callback signature:
- *   int (*bind)(struct iegd_device *iegd_dev, struct iegd_buffer *buffer,
+ *   int (*bind)(struct iegd_device *iegd_dev, struct iegd_buffer_object *bo,
  *               u32 stride, enum display_tiling tiling)
  * Returns: 0 on success, negative error code on failure
  *
  * Unbind callback signature:
- *   void (*unbind)(struct iegd_device *iegd_dev, struct iegd_buffer *buffer)
+ *   void (*unbind)(struct iegd_device *iegd_dev, struct iegd_buffer_object *bo)
  */
 struct iegd_display_bind_ops
 {
 	const char *name;
-	int (*bind)(struct iegd_device *iegd_dev, struct iegd_buffer *buffer, u32 stride, enum display_tiling tiling);
-	void (*unbind)(struct iegd_device *iegd_dev, struct iegd_buffer *buffer);
+	int (*bind)(struct iegd_device *iegd_dev, struct iegd_buffer_object *bo, u32 stride, enum display_tiling tiling);
+	void (*unbind)(struct iegd_device *iegd_dev, struct iegd_buffer_object *bo);
 };
 
 /**
@@ -73,24 +75,10 @@ struct iegd_display_fb_lifecycle_ops
 	const struct iegd_display_bind_ops *bind_ops;
 };
 
-/**
- * display_tile4_fill_dpt_entries - Fill DPT for Tile4 (super-tile) tiling mode
- * @buffer: Framebuffer buffer whose pages will be mapped
- * @stride: Framebuffer stride in bytes
- * @num_fb_pages: Total number of framebuffer pages to map
- * @dpt_entries: Pointer to DPT entry array (already allocated and vmap'd)
- * @dpt_size: Size of DPT in bytes
- *
- * Tile4 uses 64KB super-tiles (4x4 grid of 4KB sub-tiles = 16 pages per super-tile).
- * The GPU render engine writes pages in super-tile order, but the display engine
- * reads through the DPT in row-major 4KB tile order. This function remaps:
- *   DPT[row_major_idx] = phys_page[super_tile_idx]
- * so that GPU-rendered content displays correctly.
- *
- */
 struct display_dpt_segment_context
 {
-	const struct iegd_buffer *buffer;
+	const struct iegd_ggtt *ggtt;
+	const struct iegd_buffer_object *bo;
 	u32 num_fb_pages;
 	u64 *dpt_entries;
 	u32 tiles_per_row;
@@ -112,12 +100,12 @@ static int display_tile4_fill_dpt_segment(oal_dma_addr_t dma_addr, size_t len, v
 		u32 stile_col = stile_idx % context->stiles_per_row;
 		u32 sub_row = sub_idx / 4;
 		u32 sub_col = sub_idx % 4;
-		u32 tile_row = stile_row * 4 + sub_row;
-		u32 tile_col = stile_col * 4 + sub_col;
-		u32 dpt_idx = tile_row * context->tiles_per_row + tile_col;
+		u32 tile_row = (stile_row * 4) + sub_row;
+		u32 tile_col = (stile_col * 4) + sub_col;
+		u32 dpt_idx = (tile_row * context->tiles_per_row) + tile_col;
 
 		if (dpt_idx < context->num_fb_pages) {
-			context->dpt_entries[dpt_idx] = ggtt_encode(dma_addr, true, context->buffer->is_compressed);
+			context->dpt_entries[dpt_idx] = ggtt_encode(context->ggtt, dma_addr, true, context->bo->is_compressed);
 		}
 		dma_addr += PAGE_SIZE;
 	}
@@ -125,11 +113,28 @@ static int display_tile4_fill_dpt_segment(oal_dma_addr_t dma_addr, size_t len, v
 	return 0;
 }
 
-static void display_tile4_fill_dpt_entries(const struct iegd_buffer *buffer, u32 stride, u32 num_fb_pages,
-										   u64 *dpt_entries, size_t dpt_size)
+/**
+ * display_tile4_fill_dpt_entries - Fill DPT for Tile4 (super-tile) tiling mode
+ * @ggtt: GGTT whose platform encoder formats each DPT entry
+ * @bo: Framebuffer buffer whose pages will be mapped
+ * @stride: Framebuffer stride in bytes
+ * @num_fb_pages: Total number of framebuffer pages to map
+ * @dpt_entries: Pointer to DPT entry array (already allocated and vmap'd)
+ * @dpt_size: Size of DPT in bytes
+ *
+ * Tile4 uses 64KB super-tiles (4x4 grid of 4KB sub-tiles = 16 pages per super-tile).
+ * The GPU render engine writes pages in super-tile order, but the display engine
+ * reads through the DPT in row-major 4KB tile order. This function remaps:
+ *   DPT[row_major_idx] = phys_page[super_tile_idx]
+ * so that GPU-rendered content displays correctly.
+ */
+static void display_tile4_fill_dpt_entries(const struct iegd_ggtt *ggtt, const struct iegd_buffer_object *bo,
+										   u32 stride, u32 num_fb_pages, u64 *dpt_entries, size_t dpt_size)
+
 {
 	struct display_dpt_segment_context context = {
-		.buffer = buffer,
+		.ggtt = ggtt,
+		.bo = bo,
 		.num_fb_pages = num_fb_pages,
 		.dpt_entries = dpt_entries,
 		.tiles_per_row = stride / 128,
@@ -141,7 +146,7 @@ static void display_tile4_fill_dpt_entries(const struct iegd_buffer *buffer, u32
 	/* Pre-zero all entries (handles partial super-tiles automatically). */
 	oal_memset(dpt_entries, 0, dpt_size);
 
-	ret = oal_sg_table_for_each_dma_segment(buffer->sg_table, display_tile4_fill_dpt_segment, &context);
+	ret = oal_sg_table_for_each_dma_segment(bo->sg_table, display_tile4_fill_dpt_segment, &context);
 	OAL_WARN_ON(ret);
 
 	/* Zero remaining entries. */
@@ -151,16 +156,15 @@ static void display_tile4_fill_dpt_entries(const struct iegd_buffer *buffer, u32
 }
 
 /**
- * display_linear_fill_dpt_entries - Fill DPT for linear (and X-tile) tiling modes
- * @buffer: Framebuffer buffer whose pages will be mapped
- * @stride: Framebuffer stride in bytes (unused for direct mapping)
- * @num_fb_pages: Total number of framebuffer pages to map
- * @dpt_entries: Pointer to DPT entry array (already allocated and vmap'd)
- * @dpt_size: Size of DPT in bytes
+ * display_linear_fill_dpt_segment - Map one DMA segment into linear DPT entries
+ * @dma_addr: DMA address of the first page in the segment
+ * @len: Segment length in bytes
+ * @data: struct display_dpt_segment_context tracking the next DPT index
  *
- * For linear and X-tile modes, the DPT uses a simple 1:1 identity mapping:
- * DPT[i] = framebuffer_page[i]. No address translation is needed.
+ * Encodes each page of the segment with the platform GGTT encoder and stops
+ * once all framebuffer pages are mapped.
  *
+ * Return: 0 to continue the segment walk.
  */
 static int display_linear_fill_dpt_segment(oal_dma_addr_t dma_addr, size_t len, void *data)
 {
@@ -169,18 +173,31 @@ static int display_linear_fill_dpt_segment(oal_dma_addr_t dma_addr, size_t len, 
 	unsigned int j = 0;
 
 	for (j = 0; j < page_count && context->idx < context->num_fb_pages; j++, context->idx++) {
-		context->dpt_entries[context->idx] = ggtt_encode(dma_addr, true, context->buffer->is_compressed);
+		context->dpt_entries[context->idx] = ggtt_encode(context->ggtt, dma_addr, true, context->bo->is_compressed);
 		dma_addr += PAGE_SIZE;
 	}
 
 	return 0;
 }
 
-static void display_linear_fill_dpt_entries(const struct iegd_buffer *buffer, u32 stride, u32 num_fb_pages,
-											u64 *dpt_entries, size_t dpt_size)
+/**
+ * display_linear_fill_dpt_entries - Fill DPT for linear (and X-tile) tiling modes
+ * @ggtt: GGTT whose platform encoder formats each DPT entry
+ * @bo: Framebuffer buffer whose pages will be mapped
+ * @stride: Framebuffer stride in bytes (unused for direct mapping)
+ * @num_fb_pages: Total number of framebuffer pages to map
+ * @dpt_entries: Pointer to DPT entry array (already allocated and vmap'd)
+ * @dpt_size: Size of DPT in bytes
+ *
+ * For linear and X-tile modes, the DPT uses a simple 1:1 identity mapping:
+ * DPT[i] = framebuffer_page[i]. No address translation is needed.
+ */
+static void display_linear_fill_dpt_entries(const struct iegd_ggtt *ggtt, const struct iegd_buffer_object *bo,
+											u32 stride, u32 num_fb_pages, u64 *dpt_entries, size_t dpt_size)
 {
 	struct display_dpt_segment_context context = {
-		.buffer = buffer,
+		.ggtt = ggtt,
+		.bo = bo,
 		.num_fb_pages = num_fb_pages,
 		.dpt_entries = dpt_entries,
 	};
@@ -189,7 +206,7 @@ static void display_linear_fill_dpt_entries(const struct iegd_buffer *buffer, u3
 
 	(void)stride;
 
-	ret = oal_sg_table_for_each_dma_segment(buffer->sg_table, display_linear_fill_dpt_segment, &context);
+	ret = oal_sg_table_for_each_dma_segment(bo->sg_table, display_linear_fill_dpt_segment, &context);
 	OAL_WARN_ON(ret);
 
 	/* Zero remaining entries. */
@@ -211,7 +228,7 @@ static const struct iegd_tiling_dpt_fill_ops display_xtile_dpt_fill_ops = {
 /**
  * display_bind_fb_tiled - Bind a tiled framebuffer through its Display Page Table
  * @iegd_dev: IEGD device structure
- * @buffer: Framebuffer buffer to bind via DPT
+ * @bo: Framebuffer buffer to bind via DPT
  * @stride: Framebuffer stride in bytes (already POT-aligned)
  * @tiling: Tiling mode (DISPLAY_TILING_X or DISPLAY_TILING_4)
  *
@@ -221,47 +238,46 @@ static const struct iegd_tiling_dpt_fill_ops display_xtile_dpt_fill_ops = {
  *
  * Returns: 0 on success, negative error code on failure
  */
-static int display_bind_fb_tiled(struct iegd_device *iegd_dev, struct iegd_buffer *buffer, u32 stride,
+static int display_bind_fb_tiled(struct iegd_device *iegd_dev, struct iegd_buffer_object *bo, u32 stride,
 								 enum display_tiling tiling)
 {
 	/* Delegate to existing display_bind_fb_to_dpt for DPT allocation/binding */
-	bool result = display_bind_fb_to_dpt(iegd_dev, buffer, stride, tiling);
-	return result ? 0 : -ENOMEM;
+	return display_bind_fb_to_dpt(iegd_dev, bo, stride, tiling);
 }
 
 /**
  * display_unbind_fb_tiled - Unbind and cleanup a tiled framebuffer's DPT resources
  * @iegd_dev: IEGD device structure
- * @buffer: Framebuffer buffer to unbind (must have been bound via display_bind_fb_tiled)
+ * @bo: Framebuffer buffer to unbind (must have been bound via display_bind_fb_tiled)
  *
  * Releases the DPT buffer, unbinds it from GGTT, and releases the sg_ref taken
  * during binding. Assumes buffer->is_tiled is true and buffer->dpt is valid.
  */
-static void display_unbind_fb_tiled(struct iegd_device *iegd_dev, struct iegd_buffer *buffer)
+static void display_unbind_fb_tiled(struct iegd_device *iegd_dev, struct iegd_buffer_object *bo)
 {
-	if (!buffer->is_tiled || !buffer->dpt) {
+	if (!bo->is_tiled || !bo->dpt) {
 		return;
 	}
 
 	/* Unbind DPT from GGTT */
-	unbind_buffer_from_ggtt(&iegd_dev->ggtt, buffer->dpt);
+	unbind_buffer_from_ggtt(&iegd_dev->ggtt, bo->dpt);
 
 	/* Free DPT buffer */
-	free_buffer(buffer->dpt);
+	free_buffer(bo->dpt);
 
 	/* Release the sg_ref taken in display_bind_fb_to_dpt */
-	oal_mutex_lock(&buffer->lock);
-	buffer_put_sg_ref(buffer);
-	oal_mutex_unlock(&buffer->lock);
+	oal_mutex_lock(&bo->lock);
+	buffer_put_sg_ref(bo);
+	oal_mutex_unlock(&bo->lock);
 
-	buffer->dpt = NULL;
-	buffer->is_tiled = false;
+	bo->dpt = NULL;
+	bo->is_tiled = false;
 }
 
 /**
  * display_bind_fb_linear - Bind a linear framebuffer directly to GGTT
  * @iegd_dev: IEGD device structure
- * @buffer: Framebuffer buffer to bind
+ * @bo: Framebuffer buffer to bind
  * @stride: Framebuffer stride in bytes (unused)
  * @tiling: Tiling mode (must be DISPLAY_TILING_LINEAR; parameter for ops interface)
  *
@@ -271,10 +287,10 @@ static void display_unbind_fb_tiled(struct iegd_device *iegd_dev, struct iegd_bu
  *
  * Returns: 0 on success, negative error code on failure
  */
-static int display_bind_fb_linear(struct iegd_device *iegd_dev, struct iegd_buffer *buffer, UNUSED u32 stride,
+static int display_bind_fb_linear(struct iegd_device *iegd_dev, struct iegd_buffer_object *bo, UNUSED u32 stride,
 								  UNUSED enum display_tiling tiling)
 {
-	if (!bind_buffer_to_ggtt(&iegd_dev->ggtt, buffer)) {
+	if (!bind_buffer_to_ggtt(&iegd_dev->ggtt, bo)) {
 		ERR("iegd: display_bind_fb_linear: bind_buffer_to_ggtt failed\n");
 		return -ENOMEM;
 	}
@@ -284,11 +300,11 @@ static int display_bind_fb_linear(struct iegd_device *iegd_dev, struct iegd_buff
 /**
  * display_unbind_fb_linear - Unbind a linear framebuffer from GGTT
  * @iegd_dev: IEGD device structure
- * @buffer: Framebuffer buffer to unbind (must have been bound via display_bind_fb_linear)
+ * @bo: Framebuffer buffer to unbind (must have been bound via display_bind_fb_linear)
  */
-static void display_unbind_fb_linear(struct iegd_device *iegd_dev, struct iegd_buffer *buffer)
+static void display_unbind_fb_linear(struct iegd_device *iegd_dev, struct iegd_buffer_object *bo)
 {
-	unbind_buffer_from_ggtt(&iegd_dev->ggtt, buffer);
+	unbind_buffer_from_ggtt(&iegd_dev->ggtt, bo);
 }
 
 /**
@@ -344,7 +360,7 @@ static const struct iegd_display_fb_lifecycle_ops *display_get_fb_lifecycle_ops(
 /**
  * display_bind_fb_to_dpt - Allocate a DPT and bind framebuffer pages through it
  * @iegd_dev: IEGD device structure
- * @buffer: Framebuffer buffer to bind via DPT
+ * @bo: Framebuffer buffer to bind via DPT
  * @stride: Framebuffer stride in bytes (already POT-aligned)
  * @tiling: Tiling mode (DISPLAY_TILING_X or DISPLAY_TILING_4)
  *
@@ -358,25 +374,29 @@ static const struct iegd_display_fb_lifecycle_ops *display_get_fb_lifecycle_ops(
  * On success, buffer->is_tiled is set true and buffer->dpt points to the
  * DPT buffer. BUFFER_GGTT_ADDR() then returns the DPT's GGTT address.
  *
- * Returns: true on success, false on failure (resources cleaned up)
+ * Returns: 0 on success, negative errno on failure (resources cleaned up):
+ * -EINVAL for linear or unsupported tiling, -ENOMEM for allocation, GGTT bind
+ * or mapping failure, or the error from the GGTT TLB flush (e.g. -ETIMEDOUT)
+ * or the DMA mapping.
  */
-bool display_bind_fb_to_dpt(struct iegd_device *iegd_dev, struct iegd_buffer *buffer, u32 stride,
-							enum display_tiling tiling)
+int display_bind_fb_to_dpt(struct iegd_device *iegd_dev, struct iegd_buffer_object *bo, u32 stride,
+						   enum display_tiling tiling)
 {
-	u32 num_fb_pages = BUFFER_PAGES(buffer);
+	u32 num_fb_pages = BUFFER_PAGES(bo);
 	size_t dpt_size = ALIGN((size_t)num_fb_pages * sizeof(u64), SZ_2M);
-	struct iegd_buffer *dpt_buf = NULL;
+	struct iegd_buffer_object *dpt_buf = NULL;
 	u64 *dpt_entries = NULL;
 	const struct iegd_display_fb_lifecycle_ops *lifecycle = display_get_fb_lifecycle_ops(tiling);
+	int ret = 0;
 
 	if (tiling == DISPLAY_TILING_LINEAR) {
 		ERR("iegd: display_bind_fb_to_dpt: linear tiling does not use DPT\n");
-		return false;
+		return -EINVAL;
 	}
 
 	if (!lifecycle || !lifecycle->dpt_fill_ops) {
 		ERR("iegd: display_bind_fb_to_dpt: unsupported tiling mode %d\n", tiling);
-		return false;
+		return -EINVAL;
 	}
 
 	/* Allocate DPT buffer — must be UC (is_wc=true) so the display engine
@@ -385,22 +405,29 @@ bool display_bind_fb_to_dpt(struct iegd_device *iegd_dev, struct iegd_buffer *bu
 	 */
 	dpt_buf = alloc_buffer(iegd_dev, dpt_size, SZ_2M, true);
 	if (oal_is_err(dpt_buf)) {
-		ERR("iegd: display_bind_fb_to_dpt: alloc DPT failed: %ld\n", oal_ptr_err(dpt_buf));
-		return false;
+		ret = (int)oal_ptr_err(dpt_buf);
+		ERR("iegd: display_bind_fb_to_dpt: alloc DPT failed: %d\n", ret);
+		return ret;
 	}
 
 	/* Bind DPT buffer to GGTT */
 	if (!bind_buffer_to_ggtt(&iegd_dev->ggtt, dpt_buf)) {
 		ERR("iegd: display_bind_fb_to_dpt: bind DPT to GGTT failed\n");
+		ret = -ENOMEM;
 		goto err_cleanup_dpt;
 	}
 
 	/* Invalidate GGTT TLB so the display engine sees the new DPT mapping */
-	ggtt_invalidate_tlb(&iegd_dev->ggtt);
+	ret = ggtt_invalidate_tlb(&iegd_dev->ggtt);
+	if (ret) {
+		ERR("iegd: display_bind_fb_to_dpt: GGTT TLB invalidation failed: %d\n", ret);
+		goto err_unbind_dpt;
+	}
 
 	/* Map DPT for CPU access */
 	if (!vmap_buffer(dpt_buf)) {
 		ERR("iegd: display_bind_fb_to_dpt: vmap DPT failed\n");
+		ret = -ENOMEM;
 		goto err_unbind_dpt;
 	}
 
@@ -414,28 +441,27 @@ bool display_bind_fb_to_dpt(struct iegd_device *iegd_dev, struct iegd_buffer *bu
 	 * buffer_get_sg_ref() internally calls prepare_buffer_for_bind(),
 	 * which creates the DMA scatter-gather mapping if not already present.
 	 */
-	oal_mutex_lock(&buffer->lock);
-	if (buffer_get_sg_ref(&iegd_dev->pdev->dev, buffer)) {
-		oal_mutex_unlock(&buffer->lock);
-		ERR("iegd: display_bind_fb_to_dpt: buffer_get_sg_ref failed\n");
+	oal_mutex_lock(&bo->lock);
+	ret = buffer_get_sg_ref(&iegd_dev->pdev->dev, bo);
+	oal_mutex_unlock(&bo->lock);
+	if (ret) {
+		ERR("iegd: display_bind_fb_to_dpt: buffer_get_sg_ref failed: %d\n", ret);
 		goto err_unmap_dpt;
 	}
-	oal_mutex_unlock(&buffer->lock);
 
 	/* Fill DPT entries with framebuffer DMA page addresses using tiling-specific logic */
 	dpt_entries = (u64 *)BUFFER_VIRT_ADDR(dpt_buf);
-	lifecycle->dpt_fill_ops->fill_dpt_entries(buffer, stride, num_fb_pages, dpt_entries, dpt_size);
-
+	lifecycle->dpt_fill_ops->fill_dpt_entries(&iegd_dev->ggtt, bo, stride, num_fb_pages, dpt_entries, dpt_size);
 	oal_wmb(); /* Ensure DPT writes visible before display reads */
 
 	/* Link: FB -> DPT */
-	buffer->is_tiled = true;
-	buffer->dpt = dpt_buf;
+	bo->is_tiled = true;
+	bo->dpt = dpt_buf;
 
 	oal_vunmap(dpt_buf->virt_addr);
 	dpt_buf->virt_addr = NULL;
 
-	return true;
+	return 0;
 err_unmap_dpt:
 	oal_vunmap(dpt_buf->virt_addr);
 	dpt_buf->virt_addr = NULL;
@@ -443,34 +469,27 @@ err_unbind_dpt:
 	unbind_buffer_from_ggtt(&iegd_dev->ggtt, dpt_buf);
 err_cleanup_dpt:
 	free_buffer(dpt_buf);
-	return false;
+	return ret;
 }
 
 /**
- * @brief Queue a vblank-synchronized flip to a userspace buffer
- * @param iegd_dev IEGD device structure
- * @param buffer scanout buffer to flip to; caller passes an owned reference
+ * display_page_flip_check - Validate a requested userspace page flip
+ * @iegd_dev: IEGD device structure
+ * @target_port: target display port
+ * @bo: scanout buffer to validate
  *
- * Programs PLANE_SURF to BUFFER_GGTT_ADDR(buffer) and queues a vblank-
- * synchronized flip. On the first call, enables the plane via
- * display_plane_enable_for_frame().
+ * Checks the port and pipe state without programming display hardware.
+ * Caller must hold iegd_dev->display_lock.
  *
- * Lifetime: on success, takes ownership of @buffer's reference as the new
- * scanout_fb. The previous scanout_fb (currently being scanned out by
- * hardware) is shifted to prev_fb and released by flip_put_work_fn()
- * after the next vblank latches @buffer, when hardware has switched its
- * scanout source. On failure the caller retains the reference.
- * @return 0 on success, negative error code on failure
+ * Return: 0 when the flip is valid, negative error code otherwise
  */
-int display_page_flip(struct iegd_device *iegd_dev, struct iegd_buffer *buffer)
+int display_page_flip_check(struct iegd_device *iegd_dev, struct iegd_display_config *target_port,
+							struct iegd_buffer_object *bo)
 {
-	struct iegd_display_config *active_port = display_hw_get_active_port(iegd_dev);
+	struct iegd_display_config *active_port = target_port;
 	unsigned long flags = 0;
 	u8 pipe = 0;
-	u8 port = 0;
-	u64 ggtt_addr = 0;
 	int ret = 0;
-	struct iegd_buffer *leftover = NULL;
 
 	if (!active_port || !active_port->initialized) {
 		ERR("iegd: No active display port for page flip\n");
@@ -482,10 +501,7 @@ int display_page_flip(struct iegd_device *iegd_dev, struct iegd_buffer *buffer)
 		ERR("iegd: Invalid active pipe %u\n", active_port->pipe);
 		return -EINVAL;
 	}
-
-	port = (u8)(active_port - iegd_dev->port_configs);
-	ggtt_addr = BUFFER_GGTT_ADDR(buffer);
-	ret = display_plane_enable_for_frame(iegd_dev, port, ggtt_addr, buffer->is_compressed);
+	ret = display_plane_check_compression(pipe, bo->is_compressed);
 	if (ret) {
 		return ret;
 	}
@@ -496,12 +512,17 @@ int display_page_flip(struct iegd_device *iegd_dev, struct iegd_buffer *buffer)
 		ERR("iegd: Page flip already pending on pipe %u\n", (unsigned int)pipe);
 		return -EBUSY;
 	}
+	oal_spin_unlock_irqrestore(&iegd_dev->irq.flip[pipe].lock, flags);
+	return 0;
+}
+
+struct iegd_buffer_object *display_page_flip_locked(struct iegd_device *iegd_dev, struct iegd_buffer_object *bo,
+													u8 pipe, u64 ggtt_addr)
+{
+	struct iegd_buffer_object *leftover = NULL;
+
 	oal_wmb();
-	ret = display_program_plane_surface(pipe, ggtt_addr);
-	if (ret) {
-		oal_spin_unlock_irqrestore(&iegd_dev->irq.flip[pipe].lock, flags);
-		return ret;
-	}
+	display_program_plane_surface(pipe, ggtt_addr);
 
 	/*
 	 * Role shift: the buffer formerly in scanout_fb (currently being
@@ -513,16 +534,27 @@ int display_page_flip(struct iegd_device *iegd_dev, struct iegd_buffer *buffer)
 	 */
 	leftover = iegd_dev->irq.flip[pipe].prev_fb;
 	iegd_dev->irq.flip[pipe].prev_fb = iegd_dev->irq.flip[pipe].scanout_fb;
-	iegd_dev->irq.flip[pipe].scanout_fb = buffer;
+	iegd_dev->irq.flip[pipe].scanout_fb = bo;
 	iegd_dev->irq.flip[pipe].pending = true;
 	irq_enable_pipe_vblank(iegd_dev, pipe);
+
+	return leftover;
+}
+
+void display_page_flip(struct iegd_device *iegd_dev, struct iegd_display_config *target_port,
+					   struct iegd_buffer_object *bo)
+{
+	unsigned long flags = 0;
+	u8 pipe = (u8)target_port->pipe;
+	struct iegd_buffer_object *leftover = NULL;
+
+	oal_spin_lock_irqsave(&iegd_dev->irq.flip[pipe].lock, flags);
+	leftover = display_page_flip_locked(iegd_dev, bo, pipe, BUFFER_GGTT_ADDR(bo));
 	oal_spin_unlock_irqrestore(&iegd_dev->irq.flip[pipe].lock, flags);
 
 	if (leftover) {
 		free_buffer(leftover);
 	}
-
-	return 0;
 }
 
 /**
@@ -572,7 +604,7 @@ void display_vblank_flip_complete(struct iegd_device *iegd_dev, u8 pipe)
  * releases the pipe's scanout_fb and prev_fb references.
  *
  * The pipe/transcoder/PHY remain enabled; a subsequent userspace flip on a
- * fresh scanout BO re-enables the plane via display_plane_enable_for_frame().
+ * fresh scanout GPUVM re-enables the plane via display_plane_enable_for_frame().
  *
  * Bounded runtime: two 50 ms vblank waits worst case.  If a vblank IRQ is
  * lost, the release still proceeds (the FBs are dropped anyway) but the
@@ -582,52 +614,70 @@ void display_vblank_flip_complete(struct iegd_device *iegd_dev, u8 pipe)
  */
 void display_shutdown_scanout(struct iegd_device *iegd_dev)
 {
-	struct iegd_display_config *active_port = display_hw_get_active_port(iegd_dev);
 	unsigned long flags = 0;
-	struct iegd_buffer *scanout_fb = NULL;
-	struct iegd_buffer *prev_fb = NULL;
+	struct iegd_buffer_object *scanout_fb = NULL;
+	struct iegd_buffer_object *prev_fb = NULL;
 	u8 pipe = 0;
+	int i = 0;
+	bool wake_waiters = false;
 
-	if (!active_port || !active_port->initialized) {
-		return;
-	}
-	if (active_port->pipe >= MAX_NUM_PIPES) {
-		return;
-	}
-	pipe = (u8)active_port->pipe;
+	for (i = 0; i < MAX_DDI_PORTS; i++) {
+		struct iegd_display_config *port_cfg = &iegd_dev->port_configs[i];
 
-	/* Drain any already-armed userspace flip so we don't disable the plane
-	 * on top of a pending PLANE_SURF write. */
-	oal_wait_event_timeout(iegd_dev->irq.flip[pipe].wq, /* NOLINT(bugprone-assignment-in-if-condition) */
-						   !oal_read_once(iegd_dev->irq.flip[pipe].pending), oal_msecs_to_jiffies(50));
+		if (!port_cfg->initialized || port_cfg->pipe >= MAX_NUM_PIPES) {
+			continue;
+		}
 
-	/* Arm the disable: mark a flip pending and unmask vblank so the ISR
-	 * wakes us when PLANE_ENABLE=0 has latched. */
-	oal_spin_lock_irqsave(&iegd_dev->irq.flip[pipe].lock, flags);
-	iegd_dev->irq.flip[pipe].pending = true;
-	irq_enable_pipe_vblank(iegd_dev, pipe);
-	oal_spin_unlock_irqrestore(&iegd_dev->irq.flip[pipe].lock, flags);
+		pipe = (u8)port_cfg->pipe;
+		scanout_fb = NULL;
+		prev_fb = NULL;
+		wake_waiters = false;
 
-	disable_plane(pipe);
+		/* Drain any already-armed userspace flip so we don't disable the plane
+		 * on top of a pending PLANE_SURF write. */
+		oal_wait_event_timeout(iegd_dev->irq.flip[pipe].wq, /* NOLINT(bugprone-assignment-in-if-condition) */
+							   !oal_read_once(iegd_dev->irq.flip[pipe].pending), oal_msecs_to_jiffies(50));
 
-	oal_wait_event_timeout(iegd_dev->irq.flip[pipe].wq, /* NOLINT(bugprone-assignment-in-if-condition) */
-						   !oal_read_once(iegd_dev->irq.flip[pipe].pending), oal_msecs_to_jiffies(50));
+		/* Arm the disable: mark a flip pending and unmask vblank so the ISR
+		 * wakes us when PLANE_ENABLE=0 has latched. */
+		oal_spin_lock_irqsave(&iegd_dev->irq.flip[pipe].lock, flags);
+		iegd_dev->irq.flip[pipe].pending = true;
+		irq_enable_pipe_vblank(iegd_dev, pipe);
+		oal_spin_unlock_irqrestore(&iegd_dev->irq.flip[pipe].lock, flags);
 
-	/* Drain the deferred release worker before clearing the FB slots. */
-	oal_cancel_work_sync(&iegd_dev->irq.flip[pipe].put_work);
+		disable_plane(pipe);
 
-	oal_spin_lock_irqsave(&iegd_dev->irq.flip[pipe].lock, flags);
-	scanout_fb = iegd_dev->irq.flip[pipe].scanout_fb;
-	prev_fb = iegd_dev->irq.flip[pipe].prev_fb;
-	iegd_dev->irq.flip[pipe].scanout_fb = NULL;
-	iegd_dev->irq.flip[pipe].prev_fb = NULL;
-	oal_spin_unlock_irqrestore(&iegd_dev->irq.flip[pipe].lock, flags);
+		oal_wait_event_timeout(iegd_dev->irq.flip[pipe].wq, /* NOLINT(bugprone-assignment-in-if-condition) */
+							   !oal_read_once(iegd_dev->irq.flip[pipe].pending), oal_msecs_to_jiffies(50));
 
-	if (scanout_fb) {
-		free_buffer(scanout_fb);
-	}
-	if (prev_fb) {
-		free_buffer(prev_fb);
+		oal_spin_lock_irqsave(&iegd_dev->irq.flip[pipe].lock, flags);
+		if (iegd_dev->irq.flip[pipe].pending) {
+			iegd_dev->irq.flip[pipe].pending = false;
+			iegd_dev->irq.flip[pipe].completed_seq++;
+			irq_disable_pipe_vblank(iegd_dev, pipe);
+			wake_waiters = true;
+		}
+		oal_spin_unlock_irqrestore(&iegd_dev->irq.flip[pipe].lock, flags);
+		if (wake_waiters) {
+			oal_wake_up_all(&iegd_dev->irq.flip[pipe].wq);
+		}
+
+		/* Drain the deferred release worker before clearing the FB slots. */
+		oal_cancel_work_sync(&iegd_dev->irq.flip[pipe].put_work);
+
+		oal_spin_lock_irqsave(&iegd_dev->irq.flip[pipe].lock, flags);
+		scanout_fb = iegd_dev->irq.flip[pipe].scanout_fb;
+		prev_fb = iegd_dev->irq.flip[pipe].prev_fb;
+		iegd_dev->irq.flip[pipe].scanout_fb = NULL;
+		iegd_dev->irq.flip[pipe].prev_fb = NULL;
+		oal_spin_unlock_irqrestore(&iegd_dev->irq.flip[pipe].lock, flags);
+
+		if (scanout_fb) {
+			free_buffer(scanout_fb);
+		}
+		if (prev_fb) {
+			free_buffer(prev_fb);
+		}
 	}
 }
 
@@ -645,17 +695,19 @@ void display_shutdown_scanout(struct iegd_device *iegd_dev)
  */
 int display_get_display_info(struct iegd_device *iegd_dev, struct iegd_display_info *info)
 {
-	struct iegd_display_config *active_port = display_hw_get_active_port(iegd_dev);
+	int i = 0;
 
-	if (!active_port || !active_port->initialized) {
-		return -EINVAL;
+	for (i = 0; i < MAX_DDI_PORTS; i++) {
+		if (iegd_dev->port_configs[i].initialized) {
+			info->width = iegd_dev->port_configs[i].fbinfo.width;
+			info->height = iegd_dev->port_configs[i].fbinfo.height;
+			info->stride = iegd_dev->port_configs[i].fbinfo.stride;
+			info->format = iegd_dev->port_configs[i].fbinfo.format;
+			info->tiling = iegd_dev->port_configs[i].fbinfo.tiling;
+			info->actual_height = iegd_dev->port_configs[i].height;
+			return 0;
+		}
 	}
 
-	info->width = active_port->fbinfo.width;
-	info->height = active_port->fbinfo.height;
-	info->stride = active_port->fbinfo.stride;
-	info->format = active_port->fbinfo.format;
-	info->tiling = active_port->fbinfo.tiling;
-
-	return 0;
+	return -EINVAL;
 }

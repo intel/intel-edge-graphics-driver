@@ -3,7 +3,6 @@
  * SPDX-FileCopyrightText: Copyright © 2025 Intel Corporation
  *
  * Display Hardware Initialization
- * Orchestrates the 5-phase display bringup sequence matching xe-avionics
  */
 #include "oal.h"
 #include "iegd.h"
@@ -18,12 +17,60 @@
 #include "ppgtt.h"
 #include "file_priv.h"
 #include "hal.h"
-#include "xe_display_regs.h"
+#include "cmn_display_regs.h"
 #include "display/fb.h"
 #include "display/edid.h"
+#include "display/output_platform.h"
 
 /* Bits per pixel for 8bpc RGB DP output (used for bandwidth and M/N calculations) */
 #define DP_DEFAULT_BPP 24
+
+static bool has_initialized_display_except(struct iegd_device *iegd_dev, u8 port)
+{
+	int i = 0;
+
+	for (i = 0; i < MAX_DDI_PORTS; i++) {
+		if (i != port && iegd_dev->port_configs[i].initialized) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * Teardown mirrors the enable order.  Where DDI IO power follows PHY init it is
+ * released before the PHY is disabled.  Otherwise the PHY goes first, because
+ * releasing the shared PW2 removes power from the CX0 PHY.
+ */
+static void disable_port_power_and_phy(struct iegd_device *iegd_dev, u8 port, u8 pipe)
+{
+	bool io_first = power_ddi_io_after_phy(iegd_dev);
+
+	if (!io_first) {
+		phy_disable(iegd_dev, port);
+	}
+	power_disable_ddi(iegd_dev, port, pipe, !has_initialized_display_except(iegd_dev, port));
+	if (io_first) {
+		phy_disable(iegd_dev, port);
+	}
+}
+
+static void release_aux(const struct display_proto_ops *proto_ops, struct iegd_device *iegd_dev, u8 port)
+{
+	if (proto_ops->release_aux) {
+		proto_ops->release_aux(iegd_dev, port);
+	}
+}
+
+static void disable_all_phys(struct iegd_device *iegd_dev)
+{
+	u8 port = 0;
+
+	for (port = 0; port <= IEGD_MAX_PORT; port++) {
+		phy_disable(iegd_dev, port);
+	}
+}
 
 /**
  * display_program_plane_surface - Program plane surface GGTT address
@@ -33,18 +80,13 @@
  * Writes PLANE_SURF for the target pipe. The value is written with the
  * required 4KB alignment mask expected by hardware.
  *
- * Return: 0 on success, negative error code on failure
  */
-int display_program_plane_surface(u8 pipe, u64 gpu_addr)
+void display_program_plane_surface(u8 pipe, u64 gpu_addr)
 {
-	if (pipe > IEGD_MAX_PIPE) {
-		ERR("iegd: Invalid pipe %u\n", (unsigned int)pipe);
-		return -EINVAL;
-	}
+	// Currently, we only support plane 0 for each pipe.
+	u8 plane = 0;
 
-	hal_write_reg(PLANE_SURF(pipe), (u32)(gpu_addr & 0xFFFFF000));
-
-	return 0;
+	hal_write_reg(PLANE_SURF(pipe, plane), (u32)(gpu_addr & 0xFFFFF000));
 }
 
 /**
@@ -67,7 +109,7 @@ static int enable_transcoder_clock(u8 pipe, u8 port)
 	}
 
 	reg = TRANS_CLK_SEL(pipe);
-	val = TGL_TRANS_CLK_SEL_PORT(port);
+	val = TRANS_CLK_SEL_PORT(port);
 
 	hal_write_reg(reg, val);
 
@@ -76,173 +118,47 @@ static int enable_transcoder_clock(u8 pipe, u8 port)
 }
 
 /**
- * disable_transcoder_clock - Clear transcoder clock source
+ * disable_transcoder_clock - Clear a transcoder's clock source
  * @pipe: Pipe/transcoder number
+ *
+ * Leaves TRANS_CLK_SEL untouched if no port clock is selected.
  */
-static void disable_transcoder_clock(u8 pipe)
+void disable_transcoder_clock(u8 pipe)
 {
+	u32 trans_clk = 0;
+
 	if (pipe > IEGD_MAX_PIPE) {
 		ERR("iegd: Invalid pipe %u for TRANS_CLK_SEL disable\n", (unsigned int)pipe);
 		return;
 	}
 
-	hal_write_reg(TRANS_CLK_SEL(pipe), TGL_TRANS_CLK_SEL_DISABLED);
+	hal_read_reg(TRANS_CLK_SEL(pipe), &trans_clk);
 
-	INFO("iegd: TRANS_CLK_SEL[%u] cleared\n", (unsigned int)pipe);
+	if (trans_clk != 0) {
+		hal_write_reg(TRANS_CLK_SEL(pipe), TRANS_CLK_SEL_DISABLED);
+		INFO("iegd: TRANS_CLK_SEL[%u] cleared\n", (unsigned int)pipe);
+	} else {
+		INFO("iegd: TRANS_CLK_SEL[%u] already disabled\n", (unsigned int)pipe);
+	}
 }
 
 /**
- * enable_trans_ddi_func - Route transcoder to DDI port and program sync polarity
- * @pipe: Pipe number
+ * ddi_buf_is_enabled - Check if the DDI buffer for a port is enabled
+ * @iegd_dev: IEGD device context (used to access platform-specific register mappings)
  * @port: DDI port number
- * @lane_count: Number of active lanes (1, 2, or 4)
- * @is_hdmi: true for HDMI (always 4 lanes), false for DP
  *
- * Programs TRANS_DDI_FUNC_CTL so the selected transcoder outputs through
- * the requested DDI port in HDMI or DP mode.
- *
- * Return: 0 on success, negative error code on failure
+ * Return: true if the DDI buffer is enabled, false otherwise
  */
-static int enable_trans_ddi_func(u8 pipe, u8 port, u8 lane_count, const struct display_proto_ops *proto_ops,
-								 bool hsync_positive, bool vsync_positive)
+static bool ddi_buf_is_enabled(struct iegd_device *iegd_dev, u8 port)
 {
-	u32 reg = 0;
-	u32 val = 0;
-	bool is_hdmi = (proto_ops->panel_type == DISPLAY_PANEL_HDMI);
-
-	reg = TRANS_OFFSET(pipe) + TRANS_DDI_FUNC_CTL;
-
-	if (lane_count != 1 && lane_count != 2 && lane_count != 4) {
-		ERR("iegd: invalid lane_count %u for TRANS_DDI_FUNC_CTL (must be 1, 2, or 4)\n", lane_count);
-		return -EINVAL;
-	}
-
-	INFO("iegd: Enabling TRANS_DDI_FUNC_CTL for pipe %u → DDI-%c (%s mode, %cH/%cV)\n", pipe, 'A' + port,
-		 is_hdmi ? "HDMI" : "DP", hsync_positive ? '+' : '-', vsync_positive ? '+' : '-');
-
-	/*
-	 * Bit 31: Enable, [30:27]: DDI Select, [26:24]: Mode,
-	 * [20]: BPC, [17:16]: sync polarity, [3:1]: Width.
-	 */
-	val = (1U << 31) |						 /* Enable */
-		  TRANS_DDI_SELECT_FROM_PORT(port) | /* Explicit DDI select encoding */
-		  proto_ops->trans_ddi_proto_bits(hsync_positive, vsync_positive) | TRANS_DDI_BPC_8 |
-		  TRANS_DDI_PORT_WIDTH(lane_count);
-
-	hal_write_reg(reg, val);
-
-	INFO("iegd: TRANS_DDI_FUNC_CTL enabled (0x%x) - transcoder connected to DDI\n", val);
-	return 0;
-}
-
-static int configure_pipe_misc(u8 pipe)
-{
-	u32 reg = PIPE_OFFSET(pipe) + PIPE_MISC;
+	const struct iegd_display_output_ops *ops = iegd_dev->platform_desc->display_output_ops;
 	u32 val = 0;
 
-	/*
-	 * Write PIPE_MISC from scratch rather than RMW.  Earlier sessions (e.g.
-	 * HDMI before a DP load on the same pipe) can leave upper bits set —
-	 * in particular bit 24 (AllowDbStall, Xe3PtlRegs.h) which is set by
-	 * the HDMI C10 PLL init path and not covered by the original clear mask.
-	 * Carrying it over to DP causes a blank display even though link training
-	 * and pipe-enable both succeed.  Writing from zero is safe: all fields
-	 * we don't explicitly set default to disabled/off.
-	 */
-	val = PIPE_MISC_BPC_8;
-
-	hal_write_reg(reg, val);
-
-	INFO("iegd: PIPE_MISC[%u] configured to 8bpc RGB (0x%x)\n", pipe, val);
-	return 0;
-}
-
-static int configure_pipe_runtime_controls(u8 pipe, u32 width, u32 height, u32 pxl_clk_khz, u32 refresh_rate,
-										   bool is_dp)
-{
-	u32 mbus_reg = PIPE_OFFSET(pipe) + PIPE_MBUS_DBOX_CTL;
-	u32 chicken_reg = PIPE_OFFSET(pipe) + PIPE_CHICKEN;
-	u32 wm_reg = WM_LINETIME(pipe);
-	u32 mbus_val = 0;
-	u32 chicken_val = 0;
-	u32 htotal = 0;
-	u32 line_time = 0;
-
-	/*
-	 * PIPE_MBUS_DBOX_CTL: build the full register value from scratch.
-	 *
-	 * The register is gated by the display power domain.  After an IEGD DP
-	 * session, rmmod releases PW_A which resets the register to its hardware
-	 * default (~0x00000a48) — Status=0, RingStop=0, B2B fields=0.  A plain
-	 * RMW that only touches the credit bits would leave Status/RingStop/B2B
-	 * at zero, causing the display engine to malfunction (plane writes not
-	 * latching, interrupts not arming, watermarks not sticking).
-	 *
-	 * Always write every field:
-	 *   Status=1          — enable the MBUS D-Box
-	 *   RingStop=5        — PTL pipe-A ring stop node (GOP-confirmed)
-	 *   B2BMax=16         — max back-to-back transactions (i915/GOP: 16)
-	 *   B2BDelay=1        — wait cycles after burst limit (i915/GOP: 1)
-	 *   RegulateB2B=1     — enable B2B regulation (TGL+ required)
-	 *   B=10, I=2, A=8   — display buffer / ATS / arbiter credits
-	 */
-	mbus_val = PIPE_MBUS_DBOX_STATUS_ENABLE | PIPE_MBUS_DBOX_RING_STOP_ADDR(PIPE_MBUS_DBOX_RING_STOP_PIPE_A) |
-			   PIPE_MBUS_DBOX_B2B_MAX(16) | PIPE_MBUS_DBOX_B2B_DELAY(1) | PIPE_MBUS_DBOX_REGULATE_B2B_EN |
-			   PIPE_MBUS_DBOX_A_CREDITS_8 | PIPE_MBUS_DBOX_I_CREDITS_2 | PIPE_MBUS_DBOX_B_CREDITS_10;
-
-	hal_write_reg(mbus_reg, mbus_val);
-
-	hal_read_reg(chicken_reg, &chicken_val);
-
-	/*
-	 * Underrun recovery: i915 disables this on Display VER 13-29.
-	 * On PTL/WCL, the working configuration disables recovery (set the bit).
-	 * With recovery enabled, the HW attempts auto-recovery which can mask
-	 * the real underrun while still asserting IIR bit 31.
-	 */
-	chicken_val |= PIPE_CHICKEN_DISABLE_PIPE_UNDERRUN_RECOVERY;
-
-	hal_write_reg(chicken_reg, chicken_val);
-
-	if (!pxl_clk_khz) {
-		ERR("iegd: pipe %u: pxl_clk_khz is zero, cannot compute WM_LINETIME\n", pipe);
-		return -EINVAL;
+	if (port >= iegd_dev->platform_desc->num_ddi_ports) {
+		return false;
 	}
-
-	htotal = display_get_htotal(width, height, refresh_rate, is_dp);
-	line_time = HSW_LINETIME(WM_LINETIME_CALC(htotal, pxl_clk_khz));
-
-	hal_write_reg(wm_reg, line_time);
-
-	/*
-	 * PIPE_ARB_CTL and PIPE_MISC2 are not reset to useful defaults by
-	 * hardware power-gating.  When a previous display session power-cycled
-	 * the DDI domain (e.g. DP on the same pipe then unloaded), these
-	 * registers are cleared to 0.  A value of 0 disables FrameStartDrainDelay
-	 * and sets arbitration weights to zero, which causes DBUF starvation and
-	 * a corrupted display (vertical colored bands on HDMI, blank frames on
-	 * DP reload).  The GOP programs 0x2100080f / 0x00008000 empirically for
-	 * all display modes on this platform and our driver must do the same
-	 * instead of relying on inheriting the GOP value.
-	 *
-	 * PIPE_ARB_CTL = 0x2100080f:
-	 *   FrameStartDrainDelay = 15 µs
-	 *   DsbArbitrationInterval = 2
-	 *   RequestVsDataArbitration = 8 (1 streamer per 8 DDB reqs)
-	 *   AtsThrottleMax = 8
-	 *
-	 * PIPE_MISC2 = 0x00008000:
-	 *   IpcDemoteReqChunkSize = 8
-	 */
-	hal_write_reg(PIPE_OFFSET(pipe) + PIPE_ARB_CTL, 0x2100080f);
-
-	hal_write_reg(PIPE_OFFSET(pipe) + PIPE_MISC2, 0x00008000);
-
-	DBG("iegd: Runtime controls pipe %u: MBUS=0x%x CHICKEN=0x%x WM_LINETIME=%u ARB=0x2100080f MISC2=0x8000 "
-		"(%ux%u@%u)\n",
-		pipe, mbus_val, chicken_val, line_time, width, height, refresh_rate);
-
-	return 0;
+	hal_read_reg(ops->ddi_buf_ctl_reg(port), &val);
+	return val & DDI_BUF_ENABLE;
 }
 
 static int disable_legacy_vga_output(void)
@@ -257,380 +173,6 @@ static int disable_legacy_vga_output(void)
 
 	INFO("iegd: VGA_CONTROL set to 0x%x (legacy VGA disabled)\n", val);
 	return 0;
-}
-
-/**
- * struct ptl_cdclk_entry - one row in the PTL CDCLK frequency table
- * @cdclk_khz:    Resulting CDCLK in kHz
- * @ratio:        PLL ratio — VCO = CDCLK_REFCLK_KHZ × ratio
- * @waveform:     16-bit squash waveform (CDCLK = VCO × popcount/16 / 2)
- * @throttle_min: (MDCLK/CDCLK) - 1 — programs MBUS_CTL.TranslationThrottleMin
- *               and DBUF_CTL.MinTrackerStateService after any CDCLK change
- */
-struct ptl_cdclk_entry
-{
-	u32 cdclk_khz;
-	u8 ratio;
-	u16 waveform;
-	u8 throttle_min;
-};
-
-/*
- * PTL (Xe3LPD) CDCLK frequency table — refclk = 38400 kHz.
- *
- * Derived from xe3lpd_cdclk_table in drivers/gpu/drm/i915/display/intel_cdclk.c.
- *
- * Entries with ratio=16 use a squash waveform to fractionally divide the
- * 614.4 MHz VCO (38400 × 16) and cover 153.6–307.2 MHz.  Entries with
- * ratio > 16 use waveform=0xffff (no squash) and cover 326.4–537.6 MHz.
- *
- * CDCLK = (38400 × ratio) × popcount(waveform) / 16 / 2   kHz
- *
- * throttle_min = (MDCLK / CDCLK) - 1 where MDCLK = VCO (ratio × 38400):
- *   ratio 4:1 (CDCLK 153.6–192 MHz):   throttle_min = 3
- *   ratio 3:1 (CDCLK 211.2–288 MHz):   throttle_min = 2
- *   ratio 2:1 (CDCLK 307.2–537.6 MHz): throttle_min = 1
- *
- * The table is sorted ascending; configure_cdclk() picks the first entry
- * with cdclk_khz ≥ ceil(pixel_clock_khz / 2).
- */
-static const struct ptl_cdclk_entry ptl_cdclk_table[] = {
-	{153600, 16, 0xaaaa, 3}, /* MDCLK/CDCLK = 614.4/153.6 = 4:1 */
-	{172800, 16, 0xad5a, 3}, /* MDCLK/CDCLK = 614.4/172.8 ≈ 3.56, throttle=3 */
-	{192000, 16, 0xb6b6, 3}, /* MDCLK/CDCLK = 614.4/192.0 = 3.2,  throttle=3 */
-	{211200, 16, 0xdbb6, 2}, /* MDCLK/CDCLK = 614.4/211.2 ≈ 2.91, throttle=2 */
-	{230400, 16, 0xeeee, 2}, /* MDCLK/CDCLK = 614.4/230.4 ≈ 2.67, throttle=2 */
-	{249600, 16, 0xf7de, 2}, /* MDCLK/CDCLK = 614.4/249.6 ≈ 2.46, throttle=2 */
-	{268800, 16, 0xfefe, 2}, /* MDCLK/CDCLK = 614.4/268.8 ≈ 2.29, throttle=2 */
-	{288000, 16, 0xfffe, 2}, /* MDCLK/CDCLK = 614.4/288.0 ≈ 2.13, throttle=2 */
-	{307200, 16, 0xffff, 1}, /* MDCLK/CDCLK = 614.4/307.2 = 2:1  */
-	{326400, 17, 0xffff, 1}, /* MDCLK = VCO = 652.8, CDCLK = 326.4, ratio 2:1 */
-	{345600, 18, 0xffff, 1}, {364800, 19, 0xffff, 1}, {384000, 20, 0xffff, 1}, {403200, 21, 0xffff, 1},
-	{422400, 22, 0xffff, 1}, {441600, 23, 0xffff, 1}, {460800, 24, 0xffff, 1}, {480000, 25, 0xffff, 1},
-	{499200, 26, 0xffff, 1}, {518400, 27, 0xffff, 1}, {537600, 28, 0xffff, 1}, /* MDCLK = VCO = 1075.2, CDCLK = 537.6,
-																				  ratio 2:1 */
-};
-
-/**
- * configure_cdclk - Program the Core Display Clock for the requested pixel rate
- * @pixel_clock_khz: Pixel clock of the target display mode in kHz
- *
- * Selects the lowest Xe3LPD CDCLK operating point that satisfies the minimum
- * requirement, then programs the PLL, squash, CTL, and MBUS/DBUF throttle
- * registers:
- *
- *   min_cdclk = ceil(pixel_clock_khz / 2)   [Xe3LPD formula: ppc=2]
- *
- * Register sequence (all applied while the display pipe is disabled):
- *   1. If the PLL ratio needs to change: disable PLL → write new ratio → enable
- *      PLL → wait for lock (up to 1 ms).
- *   2. Write CDCLK_SQUASH_CTL with the new waveform.
- *   3. Write CDCLK_CTL = CDCLK_CTL_MDCLK_PLL_SEL (constant for PTL).
- *   4. Update MBUS_CTL.TranslationThrottleMin (bits [15:13]) to
- *      (MDCLK/CDCLK) - 1.  This controls the mandatory inter-request delay
- *      the ABOX inserts between display address-translation puts; if left at
- *      the GOP boot value (ratio 2:1 = 1) while CDCLK is at a lower squashed
- *      frequency (ratio 3:1 or 4:1), the ABOX over-speeds the DBUF fill path
- *      and causes FIFO underruns.
- *   5. Update DBUF_CTL_S0-S3.MinTrackerStateService (bits [18:16]) to the
- *      same value.
- *
- * Steps 1–3 are skipped if both ratio and waveform already match hardware.
- * Steps 4–5 are always performed to correct any stale GOP-boot values.
- */
-static void configure_cdclk(u32 pixel_clock_khz)
-{
-	static const u32 dbuf_regs[] = {DBUF_CTL_S0, DBUF_CTL_S1, DBUF_CTL_S2, DBUF_CTL_S3};
-	const struct ptl_cdclk_entry *entry = NULL;
-	unsigned int i = 0;
-	u32 min_cdclk_khz = 0;
-	u32 pll_val = 0;
-	u32 cur_ratio = 0;
-	u32 squash_val = 0;
-	u32 cur_waveform = 0;
-	/* Xe3LPD minimum CDCLK: ppc=2 */
-	min_cdclk_khz = DIV_ROUND_UP(pixel_clock_khz, 2);
-
-	/* Walk the table and pick the lowest entry that meets the requirement */
-	for (i = 0; i < ARRAY_SIZE(ptl_cdclk_table); i++) {
-		if (ptl_cdclk_table[i].cdclk_khz >= min_cdclk_khz) {
-			entry = &ptl_cdclk_table[i];
-			break;
-		}
-	}
-
-	if (!entry) {
-		/* pixel_clock_khz > 537.6 MHz×2 — should never happen with our modes */
-		entry = &ptl_cdclk_table[ARRAY_SIZE(ptl_cdclk_table) - 1];
-		IEGD_WARN("iegd: CDCLK: pixel clock %u kHz exceeds table; clamping to %u kHz\n", pixel_clock_khz,
-				  entry->cdclk_khz);
-	}
-
-	INFO("iegd: CDCLK: pixel=%u kHz → min=%u kHz → target=%u kHz (ratio=%u waveform=0x%04x throttle=%u)\n",
-		 pixel_clock_khz, min_cdclk_khz, entry->cdclk_khz, (unsigned int)entry->ratio, (unsigned int)entry->waveform,
-		 (unsigned int)entry->throttle_min);
-
-	/* Read current PLL state */
-	hal_read_reg(CDCLK_PLL_ENABLE, &pll_val);
-	cur_ratio = pll_val & CDCLK_PLL_RATIO_MASK;
-
-	/* Read current squash state and compare against the full intended value
-	 * (ENABLE + WINDOW_SIZE + waveform), not just the waveform bits.  BIOS/GOP
-	 * may leave ENABLE=0 or WINDOW_SIZE≠0xf while the waveform bits match. */
-	hal_read_reg(CDCLK_SQUASH_CTL, &squash_val);
-	cur_waveform = (u32)REG_FIELD_GET(CDCLK_SQUASH_WAVEFORM_MASK, squash_val);
-
-	if (cur_ratio == entry->ratio &&
-		(pll_val & (CDCLK_PLL_PLL_ENABLE | CDCLK_PLL_LOCK)) == (CDCLK_PLL_PLL_ENABLE | CDCLK_PLL_LOCK) &&
-		squash_val == CDCLK_SQUASH_CTL_VAL(entry->waveform)) {
-		DBG("iegd: CDCLK: PLL/squash already at %u kHz (ratio=%u waveform=0x%04x)\n", entry->cdclk_khz, cur_ratio,
-			cur_waveform);
-	} else {
-		/* PLL ratio change required, or PLL is disabled/unlocked */
-		if (cur_ratio != entry->ratio || !(pll_val & (CDCLK_PLL_PLL_ENABLE | CDCLK_PLL_LOCK))) {
-			DBG("iegd: CDCLK: PLL ratio %u → %u\n", cur_ratio, (unsigned int)entry->ratio);
-
-			/* Disable PLL */
-			hal_write_reg(CDCLK_PLL_ENABLE, 0);
-			if (hal_wait_for_clear_reg(CDCLK_PLL_ENABLE, CDCLK_PLL_LOCK, 1000)) {
-				IEGD_WARN("iegd: CDCLK: timeout waiting for PLL unlock\n");
-			}
-
-			/* Write new ratio and re-enable */
-			hal_write_reg(CDCLK_PLL_ENABLE, (u32)entry->ratio);
-			hal_write_reg(CDCLK_PLL_ENABLE, (u32)entry->ratio | CDCLK_PLL_PLL_ENABLE);
-
-			if (hal_wait_for_set_reg(CDCLK_PLL_ENABLE, CDCLK_PLL_LOCK, 1000)) {
-				IEGD_WARN("iegd: CDCLK: timeout waiting for PLL lock\n");
-			}
-		}
-
-		/* Write squash waveform */
-		squash_val = CDCLK_SQUASH_CTL_VAL(entry->waveform);
-		hal_write_reg(CDCLK_SQUASH_CTL, squash_val);
-
-		/* CDCLK_CTL is constant for PTL (no pipe, no decimal, just MDCLK source) */
-		hal_write_reg(CDCLK_CTL, CDCLK_CTL_VAL);
-
-		DBG("iegd: CDCLK programmed: PLL=0x%x SQUASH=0x%x CTL=0x%x\n", (u32)((u32)entry->ratio | CDCLK_PLL_PLL_ENABLE),
-			squash_val, (u32)(CDCLK_CTL_VAL));
-	}
-
-	/*
-	 * Always update MBUS_CTL.TranslationThrottleMin and
-	 * DBUF_CTL_S*.MinTrackerStateService to match the new MDCLK/CDCLK
-	 * ceiling-ratio.  The GOP programs these at boot for its chosen CDCLK
-	 * but does not update them when our driver changes CDCLK.  Leaving them
-	 * at the GOP boot value (throttle_min=1 for ratio 2:1) when running at
-	 * a lower squashed CDCLK (ratio 3:1 or 4:1) causes the ABOX to send
-	 * translation puts too fast for the DBUF to service, resulting in FIFO
-	 * underruns on all modes mapped to a squash-heavy operating point.
-	 */
-	{
-		u32 mbus_val = 0;
-		u32 dbuf_val = 0;
-
-		hal_read_reg(MBUS_CTL, &mbus_val);
-		mbus_val = (mbus_val & ~MBUS_CTL_TRANS_THROTTLE_MIN_MASK) | MBUS_CTL_TRANS_THROTTLE_MIN(entry->throttle_min);
-		hal_write_reg(MBUS_CTL, mbus_val);
-
-		for (i = 0; i < ARRAY_SIZE(dbuf_regs); i++) {
-			hal_read_reg(dbuf_regs[i], &dbuf_val);
-			dbuf_val = (dbuf_val & ~DBUF_CTL_MIN_TRACKER_MASK) | DBUF_CTL_MIN_TRACKER(entry->throttle_min);
-			hal_write_reg(dbuf_regs[i], dbuf_val);
-		}
-
-		DBG("iegd: CDCLK: MBUS_CTL=0x%x; DBUF throttle_min=%u applied to S0-S3\n", mbus_val,
-			(unsigned int)entry->throttle_min);
-	}
-}
-
-/**
- * enable_ddi_buf - Enable DDI buffer
- * @port: DDI port number
- * @lane_count: Number of lanes (1, 2, or 4)
- * @is_hdmi: true for HDMI, false for DP
- *
- * Configures DDI buffer width/mode fields and waits for the enable bit to
- * latch in hardware.
- *
- * Return: 0 on success, negative error code on failure
- */
-int enable_ddi_buf(u8 port, u8 lane_count, const struct display_proto_ops *proto_ops)
-{
-	u32 reg = 0;
-	u32 val = 0;
-	u32 port_buf_ctl1 = 0;
-	u32 port_buf_ctl1_width = 0;
-	u32 port_width = 0;
-	int i = 0;
-	int ret = 0;
-	bool is_hdmi = (proto_ops->panel_type == DISPLAY_PANEL_HDMI);
-
-	if (port > IEGD_MAX_PORT) {
-		ERR("iegd: Invalid DDI port %u\n", (unsigned int)port);
-		return -EINVAL;
-	}
-
-	if (lane_count != 1 && lane_count != 2 && lane_count != 4) {
-		ERR("iegd: Invalid lane count %u for DDI-%c\n", lane_count, 'A' + port);
-		return -EINVAL;
-	}
-
-	INFO("iegd: Enabling DDI-%c buffer: %u lanes, %s mode\n", 'A' + port, lane_count, is_hdmi ? "HDMI" : "DP");
-
-	/* GOP-equivalent PORT_BUF_CTL1 + DDI_CTL_DE programming */
-	hal_read_reg(XELPDP_PORT_BUF_CTL1(port), &port_buf_ctl1);
-
-	port_buf_ctl1 &=
-		~(XELPDP_PORT_BUF_CTL1_HDMI_FRL_SHIFTER_ENABLE | XELPDP_PORT_BUF_CTL1_PORT_WIDTH_MASK |
-		  XELPDP_PORT_BUF_CTL1_IO_SELECT_MASK | XELPDP_PORT_BUF_CTL1_PHY_MODE_MASK |
-		  XELPDP_PORT_BUF_CTL1_DATA_WIDTH_MASK | XELPDP_PORT_BUF_CTL1_PHY_LINK_RATE_MASK | XELPDP_PORT_REVERSAL);
-
-	port_buf_ctl1 |= XELPDP_PORT_BUF_CTL1_IO_SELECT_NON_TBT | XELPDP_PORT_BUF_CTL1_PHY_MODE_CUSTOM_SERDES |
-					 XELPDP_PORT_BUF_CTL1_DATA_WIDTH_10BIT | XELPDP_PORT_BUF_CTL1_PHY_LINK_RATE_MSGBUS;
-
-	ret = proto_ops->port_buf_ctl1_width(lane_count, &port_buf_ctl1_width);
-	if (ret) {
-		ERR("iegd: Invalid lane count %u for DDI-%c PORT_BUF_CTL1\n", lane_count, 'A' + port);
-		return ret;
-	}
-	port_buf_ctl1 |= port_buf_ctl1_width;
-
-	hal_write_reg(XELPDP_PORT_BUF_CTL1(port), port_buf_ctl1);
-
-	reg = DDI_BUF_CTL(port);
-
-	/* Determine port width based on lane count */
-	switch (lane_count) {
-	case 1:
-		port_width = DDI_PORT_WIDTH_1_LANE;
-		break;
-	case 2:
-		port_width = DDI_PORT_WIDTH_2_LANES;
-		break;
-	case 4:
-		port_width = DDI_PORT_WIDTH_4_LANES;
-		break;
-	default:
-		ERR("iegd: Invalid lane count %u\n", lane_count);
-		return -EINVAL;
-	}
-
-	/*
-	 * Step 1: Assert D2D link enable and poll for link state.
-	 *
-	 * GOP (Xe3/SnpsPhy.c:PtlSnpsPhySetD2DLink) and i915 (mtl_ddi_enable_d2d)
-	 * both do this as a separate RMW and poll it to active *before* asserting
-	 * DDI_CTL_DE Enable.  The 100 us timeout matches GOP's
-	 * PORT_D2D_LINK_STATUS_TIMEOUT_IN_US.
-	 */
-	hal_read_reg(reg, &val);
-
-	val |= XE2LPD_DDI_BUF_D2D_LINK_ENABLE;
-	hal_write_reg(reg, val);
-
-	for (i = 0; i < 100 / 10; i++) {
-		hal_read_reg(reg, &val);
-		if (val & XE2LPD_DDI_BUF_D2D_LINK_STATE) {
-			break;
-		}
-		oal_udelay(10);
-	}
-
-	if (!(val & XE2LPD_DDI_BUF_D2D_LINK_STATE)) {
-		ERR("iegd: DDI-%c D2D link state did not assert (DDI_BUF_CTL=0x%x)\n", 'A' + port, val);
-		return -ETIMEDOUT;
-	}
-
-	/*
-	 * Step 2: Configure port width, data width, and enable DDI buffer.
-	 *
-	 * The D2D link enable bit is already set from step 1; it is preserved
-	 * via RMW.  DataWidth = 10-bit is required for both DP (8b/10b) and HDMI;
-	 * GOP (PtlSnpsPhyConfigurePortBufCtrl) always programs DATA_WIDTH_10BIT.
-	 *
-	 * Bit 0 (historically DDI_DP_MODE / DDI_HDMI_MODE on older hardware) is
-	 * Reserved in DDI_CTL_DE_XE3_D and must not be touched — neither i915
-	 * nor GOP PTL writes it.
-	 *
-	 * DDI_BUF_TRANS_SELECT (bits[27:24]) is not cleared or written here.
-	 * That field existed only on pre-Gen10 hardware (i915 has_buf_trans_select
-	 * returns false for DISPLAY_VER >= 10).  On PTL/Xe3 those bits are
-	 * Reserved in DDI_CTL_DE (Xe3PtlRegs.h bits[20:27]).  Signal levels are
-	 * programmed through the C10/C20 PHY mailbox, not this register.
-	 */
-	hal_read_reg(reg, &val);
-
-	val &= ~(DDI_PORT_WIDTH_MASK | DDI_BUF_PORT_REVERSAL | DDI_BUF_PORT_DATA_MASK | DDI_BUF_BYPASS_IDLE_STATUS);
-
-	val |= port_width;
-	val |= DDI_BUF_PORT_DATA_10BIT;
-	val |= DDI_BUF_ENABLE;
-	val |= XE2LPD_DDI_BUF_D2D_LINK_ENABLE;
-	hal_write_reg(reg, val);
-
-	/* Wait for buffer enable bit to be confirmed */
-	for (i = 0; i < DDI_BUF_ENABLE_TIMEOUT_US / 10; i++) {
-		hal_read_reg(reg, &val);
-		if (val & DDI_BUF_ENABLE) {
-			break;
-		}
-		oal_udelay(10);
-	}
-
-	if (!(val & DDI_BUF_ENABLE)) {
-		ERR("iegd: DDI-%c buffer failed to enable (DDI_BUF_CTL=0x%x)\n", 'A' + port, val);
-		return -ETIMEDOUT;
-	}
-
-	if (hal_wait_for_clear_reg(XELPDP_PORT_BUF_CTL1(port), XELPDP_PORT_BUF_PHY_IDLE, 500)) {
-		ERR("iegd: DDI-%c PORT_BUF_CTL1 idle did not clear\n", 'A' + port);
-		return -ETIMEDOUT;
-	}
-
-	INFO("iegd: DDI-%c buffer enabled (DDI_BUF_CTL=0x%x)\n", 'A' + port, val);
-
-	return 0;
-}
-
-/**
- * disable_ddi_buf - Disable DDI buffer
- * @port: DDI port number
- *
- * Clears the DDI buffer enable bit for the selected port.
- */
-void disable_ddi_buf(u8 port)
-{
-	u32 reg = 0;
-	u32 val = 0;
-
-	if (port > IEGD_MAX_PORT) {
-		ERR("iegd: Invalid DDI port %u\n", (unsigned int)port);
-		return;
-	}
-
-	INFO("iegd: Disabling DDI-%c buffer\n", 'A' + port);
-
-	reg = DDI_BUF_CTL(port);
-
-	hal_read_reg(reg, &val);
-
-	val &= ~(DDI_BUF_ENABLE | XE2LPD_DDI_BUF_D2D_LINK_ENABLE);
-
-	hal_write_reg(reg, val);
-
-	/*
-	 * Poll PORT_BUF_CTL1 PHY_IDLE bit instead of a fixed delay.
-	 * GOP (PhyDisablePort, SnpsPhy.c) and i915 (intel_wait_ddi_buf_idle,
-	 * DISPLAY_VER >= 14) both poll this bit to confirm the PHY lanes have
-	 * fully powered down before the caller proceeds with PLL teardown.
-	 */
-	if (hal_wait_for_set_reg(XELPDP_PORT_BUF_CTL1(port), XELPDP_PORT_BUF_PHY_IDLE, 500)) {
-		IEGD_WARN("iegd: DDI-%c PHY idle timeout on disable\n", 'A' + port);
-	}
-
-	INFO("iegd: DDI-%c buffer disabled\n", 'A' + port);
 }
 
 /**
@@ -670,6 +212,7 @@ static int __maybe_unused force_port_phy_p0_active(u8 port)
 
 /**
  * configure_and_enable_plane - Configure plane registers for scanout
+ * @iegd_dev: IEGD device structure
  * @pipe: Pipe number (0=A, 1=B, ...)
  * @width: Width in pixels
  * @height: Height in pixels
@@ -677,6 +220,10 @@ static int __maybe_unused force_port_phy_p0_active(u8 port)
  * @stride: Framebuffer stride in bytes (already POT-aligned for tiled modes)
  * @tiling: Tiling mode — controls PLANE_STRIDE divisor, PLANE_CTL tiling bits,
  *          watermark strategy, and auxiliary register programming
+ * @dbuf_start: First DBUF block assigned to this plane
+ * @dbuf_end: Last DBUF block assigned to this plane
+ * @is_compressed: true to set PLANE_CTL render decompression for a flat-CCS
+ *                 compressed framebuffer
  * @enable_plane: true to enable plane and trigger PLANE_SURF, false to only
  *                pre-program non-scanout state (deferred first-frame enable)
  *
@@ -687,14 +234,15 @@ static int __maybe_unused force_port_phy_p0_active(u8 port)
  *
  * Return: 0 on success, negative error code on failure
  */
-static int configure_and_enable_plane(u8 pipe, u32 width, u32 height, u64 gpu_addr, u32 stride,
-									  enum display_tiling tiling, bool is_compressed, bool enable_plane)
+static int configure_and_enable_plane(struct iegd_device *iegd_dev, u8 pipe, u32 width, u32 height, u64 gpu_addr,
+									  u32 stride, enum display_tiling tiling, u32 dbuf_start, u32 dbuf_end,
+									  bool is_compressed, bool enable_plane)
 {
 	u32 plane_size = 0;
 	u32 plane_ctl = 0;
 	u32 tiling_bits = PLANE_TILING_NONE;
 	const struct display_tile_info *tile_info = &display_tile_infos[tiling];
-	int ret = 0;
+	u8 plane = 0; // Currently, we only support plane 0 for each pipe.
 
 	if (pipe > IEGD_MAX_PIPE) {
 		ERR("iegd: Invalid pipe %u\n", (unsigned int)pipe);
@@ -705,18 +253,18 @@ static int configure_and_enable_plane(u8 pipe, u32 width, u32 height, u64 gpu_ad
 		 gpu_addr, tiling, enable_plane ? 1 : 0);
 
 	if (tiling != DISPLAY_TILING_LINEAR) {
-		hal_write_reg(PLANE_STRIDE(pipe), stride / tile_info->tile_width_bytes);
+		hal_write_reg(PLANE_STRIDE(pipe, plane), stride / tile_info->tile_width_bytes);
 	} else {
-		hal_write_reg(PLANE_STRIDE(pipe), stride / 64);
+		hal_write_reg(PLANE_STRIDE(pipe, plane), stride / 64);
 	}
 
 	plane_size = ((height - 1) << 16) | (width - 1);
-	hal_write_reg(PLANE_SIZE(pipe), plane_size);
+	hal_write_reg(PLANE_SIZE(pipe, plane), plane_size);
 
-	hal_write_reg(PLANE_POS(pipe), 0);
+	hal_write_reg(PLANE_POS(pipe, plane), 0);
 
 	if (tiling != DISPLAY_TILING_LINEAR) {
-		hal_write_reg(PLANE_OFFSET(pipe), 0);
+		hal_write_reg(PLANE_OFFSET(pipe, plane), 0);
 	}
 
 	/*
@@ -729,9 +277,11 @@ static int configure_and_enable_plane(u8 pipe, u32 width, u32 height, u64 gpu_ad
 	 * driver must do the same explicitly because power cycling the display
 	 * domain (power_disable_ddi / power_disable_dbuf) clears it.
 	 *
-	 * Allocate the full 2048-block DBUF [0..2047] to the single primary
-	 * plane.  For watermarks, EN=1 with computed BLOCKS and LINES=1/2
-	 * for level-0 and SAGV respectively.  Formula: stride_blocks =
+	 * The caller assigns each active primary plane a non-overlapping DBUF
+	 * range. get_pipe_dbuf_range() partitions the platform's usable DBUF
+	 * size (&iegd_platform_desc.dbuf_size_blocks). For PTL
+	 * watermarks, EN=1 with computed BLOCKS and LINES=1/2 for level-0 and
+	 * SAGV respectively. Formula: stride_blocks =
 	 * ceil(stride_bytes / 512); wm0 = stride_blocks+2; sagv = 2×wm0-1.
 	 * This produces values matching the GOP empirically for 1920×1080.
 	 *
@@ -744,20 +294,25 @@ static int configure_and_enable_plane(u8 pipe, u32 width, u32 height, u64 gpu_ad
 	 * the system to enter deep memory LP states whose exit latency our
 	 * buffer cannot cover, causing FIFO underruns.
 	 *
-	 * Follow the GOP strategy for both linear and tiled modes: program
-	 * WM0 and SAGV_WM only.  WM1-5 = 0 (disabled).
+	 * Follow the GOP strategy for PTL in both linear and tiled modes:
+	 * program WM0 and SAGV_WM only. Platforms without a SAGV watermark
+	 * register (has_sagv_wm == false) leave SAGV programming disabled and
+	 * keep their higher levels clear.
 	 */
 	{
 		u32 stride_blocks = DIV_ROUND_UP(stride, 512);
 		u32 wm0_blocks = 0;
 		u32 sagv_blocks = 0;
 		u32 i = 0;
+		bool has_sagv_wm = iegd_dev->platform_desc->display_output_ops->has_sagv_wm;
 		/* Read hardware memory latency values programmed by PCODE */
 		u32 lat_l0l1 = 0;
 		u32 lat_sagv = 0;
 
 		hal_read_reg(LATENCY_LP0_LP1, &lat_l0l1);
-		hal_read_reg(LATENCY_SAGV, &lat_sagv);
+		if (has_sagv_wm) {
+			hal_read_reg(LATENCY_SAGV, &lat_sagv);
+		}
 		DBG("iegd: DBUF latency regs: LP0_LP1=0x%08x SAGV=0x%08x "
 			"(L0=%u us, L1=%u us, SAGV=%u us)\n",
 			lat_l0l1, lat_sagv, (u32)(lat_l0l1 & LATENCY_LP_MASK),
@@ -766,76 +321,90 @@ static int configure_and_enable_plane(u8 pipe, u32 width, u32 height, u64 gpu_ad
 		if (tiling == DISPLAY_TILING_LINEAR) {
 			/*
 			 * Linear mode (no DPT): use the proven working watermarks.
-			 * BUF_CFG: full 2048-block allocation (PTL single-pipe).
+			 * BUF_CFG: caller-provided per-pipe allocation.
 			 * WM0: stride_blocks + 2, 1 line.
 			 * WM1-5: disabled.
 			 * SAGV: 2 lines, 2*wm0-1 blocks.
 			 */
 			wm0_blocks = stride_blocks + 2;
-			sagv_blocks = wm0_blocks * 2 - 1;
-
-			hal_write_reg(PLANE_BUF_CFG(pipe),
-						  REG_FIELD_PREP(PLANE_BUF_END_MASK, 2047) | REG_FIELD_PREP(PLANE_BUF_START_MASK, 0));
-
-			hal_write_reg(PLANE_WM_0(pipe), PLANE_WM_EN | REG_FIELD_PREP(PLANE_WM_LINES_MASK, 1) |
-												REG_FIELD_PREP(PLANE_WM_BLOCKS_MASK, wm0_blocks));
-
-			for (i = 1; i < PLANE_WM_NUM_LEVELS; i++) {
-				hal_write_reg(PLANE_WM_N(pipe, i), 0);
+			if (has_sagv_wm) {
+				sagv_blocks = (wm0_blocks * 2) - 1;
 			}
 
-			hal_write_reg(PLANE_WM_SAGV_REG(pipe), PLANE_WM_EN | REG_FIELD_PREP(PLANE_WM_LINES_MASK, 2) |
-													   REG_FIELD_PREP(PLANE_WM_BLOCKS_MASK, sagv_blocks));
+			hal_write_reg(PLANE_BUF_CFG(pipe), REG_FIELD_PREP(PLANE_BUF_END_MASK, dbuf_end) |
+												   REG_FIELD_PREP(PLANE_BUF_START_MASK, dbuf_start));
 
-			DBG("iegd: PLANE_BUF_CFG[%u] end=2047 WM0_BLOCKS=%u SAGV_BLOCKS=%u (linear)\n", pipe, wm0_blocks,
-				sagv_blocks);
+			hal_write_reg(PLANE_WM_0(pipe, plane), PLANE_WM_EN | REG_FIELD_PREP(PLANE_WM_LINES_MASK, 1) |
+													   REG_FIELD_PREP(PLANE_WM_BLOCKS_MASK, wm0_blocks));
+
+			for (i = 1; i < iegd_dev->platform_desc->display_output_ops->plane_wm_num_levels; i++) {
+				hal_write_reg(PLANE_WM_N(pipe, plane, i), 0);
+			}
+
+			if (has_sagv_wm) {
+				hal_write_reg(PLANE_WM_SAGV(pipe, plane), PLANE_WM_EN | REG_FIELD_PREP(PLANE_WM_LINES_MASK, 2) |
+															  REG_FIELD_PREP(PLANE_WM_BLOCKS_MASK, sagv_blocks));
+			}
+
+			DBG("iegd: PLANE_BUF_CFG[%u] start=%u end=%u WM0_BLOCKS=%u SAGV_BLOCKS=%u (linear)\n", pipe, dbuf_start,
+				dbuf_end, wm0_blocks, sagv_blocks);
 		} else {
 			/*
 			 * Tiled mode (DPT active): match GOP PTL watermark strategy.
-			 * Program only WM0 and SAGV_WM; leave WM1-5 disabled.
+			 * Program WM0 and, on platforms with a distinct SAGV register,
+			 * SAGV_WM; leave higher levels disabled.
 			 * This prevents the memory subsystem from entering LP1-LP5
 			 * states that have high exit latency our buffer cannot cover.
 			 *
 			 * WM0 : 4-line conservative threshold (blocks-only via
 			 *        IGNORE_LINES) — larger than the GOP's ~1-line WM0
 			 *        but equally safe and avoids any timing edge case.
-			 * SAGV: same 4-line threshold (conservative; GOP computes
-			 *        L0+SAGV latency but we lack pixel-clock here).
+			 * SAGV: same 4-line threshold when supported (conservative;
+			 *        GOP computes L0+SAGV latency but we lack pixel-clock).
 			 */
 			u32 wm0_lines = 4;
 
 			wm0_blocks = wm0_lines * stride_blocks;
-			sagv_blocks = wm0_blocks;
+			if (has_sagv_wm) {
+				sagv_blocks = wm0_blocks;
+			}
 
-			hal_write_reg(PLANE_BUF_CFG(pipe),
-						  REG_FIELD_PREP(PLANE_BUF_END_MASK, 2047) | REG_FIELD_PREP(PLANE_BUF_START_MASK, 0));
+			hal_write_reg(PLANE_BUF_CFG(pipe), REG_FIELD_PREP(PLANE_BUF_END_MASK, dbuf_end) |
+												   REG_FIELD_PREP(PLANE_BUF_START_MASK, dbuf_start));
 
-			hal_write_reg(PLANE_WM_0(pipe), PLANE_WM_EN | PLANE_WM_IGNORE_LINES |
-												REG_FIELD_PREP(PLANE_WM_LINES_MASK, wm0_lines) |
-												REG_FIELD_PREP(PLANE_WM_BLOCKS_MASK, wm0_blocks));
+			hal_write_reg(PLANE_WM_0(pipe, plane), PLANE_WM_EN | PLANE_WM_IGNORE_LINES |
+													   REG_FIELD_PREP(PLANE_WM_LINES_MASK, wm0_lines) |
+													   REG_FIELD_PREP(PLANE_WM_BLOCKS_MASK, wm0_blocks));
 
 			/* WM1-5: disabled — prevents LP1-LP5 power states */
-			for (i = 1; i < PLANE_WM_NUM_LEVELS; i++) {
-				hal_write_reg(PLANE_WM_N(pipe, i), 0);
+			for (i = 1; i < iegd_dev->platform_desc->display_output_ops->plane_wm_num_levels; i++) {
+				hal_write_reg(PLANE_WM_N(pipe, plane, i), 0);
 			}
-			hal_write_reg(PLANE_WM_SAGV_REG(pipe), PLANE_WM_EN | REG_FIELD_PREP(PLANE_WM_LINES_MASK, wm0_lines) |
-													   REG_FIELD_PREP(PLANE_WM_BLOCKS_MASK, sagv_blocks));
+			if (has_sagv_wm) {
+				hal_write_reg(PLANE_WM_SAGV(pipe, plane), PLANE_WM_EN | REG_FIELD_PREP(PLANE_WM_LINES_MASK, wm0_lines) |
+															  REG_FIELD_PREP(PLANE_WM_BLOCKS_MASK, sagv_blocks));
+			}
 
-			DBG("iegd: PLANE_BUF_CFG[%u] end=2047 WM0_BLOCKS=%u WM0_LINES=%u SAGV_BLOCKS=%u (tiled, WM1-5 disabled)\n",
-				pipe, wm0_blocks, wm0_lines, sagv_blocks);
+			DBG("iegd: PLANE_BUF_CFG[%u] start=%u end=%u WM0_BLOCKS=%u WM0_LINES=%u SAGV_BLOCKS=%u (tiled, WM1-5 "
+				"disabled)\n",
+				pipe, dbuf_start, dbuf_end, wm0_blocks, wm0_lines, sagv_blocks);
 		}
 
 		/* Transition watermarks: disable */
-		hal_write_reg(PLANE_WM_SAGV_TRANS_REG(pipe), 0);
-		hal_write_reg(PLANE_WM_TRANS_REG(pipe), 0);
+		if (has_sagv_wm) {
+			hal_write_reg(PLANE_WM_SAGV_TRANS(pipe, plane), 0);
+		}
+		hal_write_reg(PLANE_WM_TRANS(pipe, plane), 0);
 
 		/* Cursor watermarks: no cursor plane — disable all levels 0..5 and specials */
-		for (i = 0; i < CUR_WM_NUM_LEVELS; i++) {
-			hal_write_reg(CUR_WM_N_REG(pipe, i), 0);
+		for (i = 0; i < iegd_dev->platform_desc->display_output_ops->plane_wm_num_levels; i++) {
+			hal_write_reg(CUR_WM_N(pipe, i), 0);
 		}
-		hal_write_reg(CUR_WM_SAGV_REG(pipe), 0);
-		hal_write_reg(CUR_WM_SAGV_TRANS_REG(pipe), 0);
-		hal_write_reg(CUR_WM_TRANS_REG(pipe), 0);
+		if (has_sagv_wm) {
+			hal_write_reg(CUR_WM_SAGV(pipe), 0);
+			hal_write_reg(CUR_WM_SAGV_TRANS(pipe), 0);
+		}
+		hal_write_reg(CUR_WM_TRANS(pipe), 0);
 	}
 
 	/*
@@ -844,12 +413,12 @@ static int configure_and_enable_plane(u8 pipe, u32 width, u32 height, u64 gpu_ad
 	 * produces a black display.  GOP always sets this bit; it is cleared
 	 * by the DDI power domain reset between driver loads.
 	 */
-	hal_write_reg(PLANE_COLOR_CTL(pipe), PLANE_COLOR_CTL_PLANE_GAMMA_DISABLE);
+	hal_write_reg(PLANE_COLOR_CTL(pipe, plane), PLANE_COLOR_CTL_PLANE_GAMMA_DISABLE);
 
 	/* No aux (CCS/compression) surface — write 0 unconditionally to avoid
 	 * inheriting a stale BIOS/previous-driver value in linear mode.
 	 */
-	hal_write_reg(PLANE_AUX_DIST(pipe), 0);
+	hal_write_reg(PLANE_AUX_DIST(pipe, plane), 0);
 
 	switch (tiling) {
 	case DISPLAY_TILING_X:
@@ -870,14 +439,11 @@ static int configure_and_enable_plane(u8 pipe, u32 width, u32 height, u64 gpu_ad
 	if (enable_plane) {
 		plane_ctl |= PLANE_ENABLE;
 	}
-	hal_write_reg(PLANE_CTL(pipe), plane_ctl);
+	hal_write_reg(PLANE_CTL(pipe, plane), plane_ctl);
 
 	if (enable_plane) {
 		/* Surface address triggers plane update when enabling scanout */
-		ret = display_program_plane_surface(pipe, gpu_addr);
-		if (ret) {
-			return ret;
-		}
+		display_program_plane_surface(pipe, gpu_addr);
 	}
 
 	INFO("iegd: Plane configured: stride=%u, size=0x%x, ctl=0x%x\n", stride, plane_size, plane_ctl);
@@ -903,6 +469,12 @@ static int init_display_fbinfo(struct iegd_device *iegd_dev, u8 port, u32 width,
 	struct display_scanout_conf *fbinfo = &iegd_dev->port_configs[port].fbinfo;
 	u32 stride = width * BYTES_PER_PIXEL;
 	u32 aligned_height = height;
+
+	enum display_tiling normalized_tiling = normalize_tiling(iegd_dev, tiling);
+	if (normalized_tiling != tiling) {
+		INFO("iegd: scanout tiling %u is unsupported on this platform; using linear scanout\n", tiling);
+		tiling = normalized_tiling;
+	}
 
 	if (!width || !height || width > MAX_WIDTH || height > MAX_HEIGHT || tiling >= DISPLAY_TILING_MAX) {
 		ERR("iegd: invalid scanout config at init (width=%u height=%u tiling=%u)\n", width, height, tiling);
@@ -933,15 +505,97 @@ static int init_display_fbinfo(struct iegd_device *iegd_dev, u8 port, u32 width,
 	return 0;
 }
 
+static void get_pipe_dbuf_range(struct iegd_device *iegd_dev, u8 pipe, u32 *dbuf_start, u32 *dbuf_end)
+{
+	bool active_pipes[MAX_NUM_PIPES] = {false};
+	u32 active_count = 0;
+	u32 pipe_index = 0;
+	u32 blocks_per_pipe = 0;
+	int port = 0;
+	int active_pipe = 0;
+	u32 total_blocks = iegd_dev->platform_desc->dbuf_size_blocks;
+
+	*dbuf_start = 0;
+	*dbuf_end = total_blocks - 1;
+
+	for (port = 0; port < MAX_DDI_PORTS; port++) {
+		struct iegd_display_config *cfg = &iegd_dev->port_configs[port];
+
+		if (cfg->initialized && cfg->pipe < MAX_NUM_PIPES) {
+			active_pipes[cfg->pipe] = true;
+		}
+	}
+
+	for (active_pipe = 0; active_pipe < MAX_NUM_PIPES; active_pipe++) {
+		if (!active_pipes[active_pipe]) {
+			continue;
+		}
+		if (active_pipe < pipe) {
+			pipe_index++;
+		}
+		active_count++;
+	}
+
+	if (!active_count || pipe >= MAX_NUM_PIPES || !active_pipes[pipe]) {
+		IEGD_WARN("iegd: pipe %u has no DBUF partition context, using full DBUF range\n", pipe);
+		return;
+	}
+
+	blocks_per_pipe = total_blocks / active_count;
+	*dbuf_start = pipe_index * blocks_per_pipe;
+	if (pipe_index == active_count - 1) {
+		*dbuf_end = total_blocks - 1;
+	} else {
+		*dbuf_end = *dbuf_start + blocks_per_pipe - 1;
+	}
+}
+
+/**
+ * display_plane_check_compression - Check whether scanout compression matches
+ * @pipe: display pipe
+ * @is_compressed: compression state requested by the scanout buffer
+ *
+ * Checks the currently programmed plane without changing hardware state.
+ *
+ * Return: 0 when the compression state is compatible, negative error otherwise
+ */
+int display_plane_check_compression(u8 pipe, bool is_compressed)
+{
+	u32 plane_ctl = 0;
+	bool cur_compressed = false;
+	u8 plane = 0; // Currently, we only support plane 0 for each pipe.
+
+	if (pipe >= MAX_NUM_PIPES) {
+		return -EINVAL;
+	}
+
+	hal_read_reg(PLANE_CTL(pipe, plane), &plane_ctl);
+	if (!(plane_ctl & PLANE_ENABLE)) {
+		return 0;
+	}
+
+	cur_compressed = (plane_ctl & PLANE_CTL_RENDER_DECOMPRESSION_ENABLE) != 0;
+	if (cur_compressed != is_compressed) {
+		ERR("iegd: page flip refused: compression state mismatch on pipe %u (plane=%s, buffer=%s)\n",
+			(unsigned int)pipe, cur_compressed ? "compressed" : "plain", is_compressed ? "compressed" : "plain");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 /**
  * display_plane_enable_for_frame - Configure and enable plane on a specific frame
  * @iegd_dev: IEGD device structure
  * @port: DDI port number
  * @gpu_addr: GGTT-mapped surface address to display immediately
+ * @is_compressed: Whether the surface requires render decompression
  *
  * Configures the plane for @port from the active mode properties and programs
  * PLANE_SURF to @gpu_addr. Intended for first-scanout enable on the first
- * userspace flip.
+ * userspace flip. For an already enabled plane, validates compression without
+ * reprogramming it. Flushes pending GGTT translations in both cases; on flush
+ * failure, returns an error before enabling the plane or allowing the flip.
  *
  * Caller must hold iegd_dev->display_lock.
  *
@@ -953,7 +607,10 @@ int display_plane_enable_for_frame(struct iegd_device *iegd_dev, u8 port, u64 gp
 	u32 stride = 0;
 	enum display_tiling tiling = DISPLAY_TILING_LINEAR;
 	u32 plane_ctl = 0;
+	u32 dbuf_start = 0;
+	u32 dbuf_end = 0;
 	int ret = 0;
+	u8 plane = 0; // Currently, we only support plane 0 for each pipe.
 
 	if (port >= MAX_DDI_PORTS) {
 		return -EINVAL;
@@ -967,13 +624,24 @@ int display_plane_enable_for_frame(struct iegd_device *iegd_dev, u8 port, u64 gp
 	stride = cfg->fbinfo.stride;
 	tiling = cfg->fbinfo.tiling;
 
-	hal_read_reg(PLANE_CTL(cfg->pipe), &plane_ctl);
+	ret = display_plane_check_compression((u8)cfg->pipe, is_compressed);
+	if (ret) {
+		return ret;
+	}
+
+	/* Flush new mappings before first scanout or a flip on an enabled plane. */
+	ret = ggtt_invalidate_tlb(&iegd_dev->ggtt);
+	if (ret) {
+		return ret;
+	}
+
+	hal_read_reg(PLANE_CTL(cfg->pipe, plane), &plane_ctl);
 	if (plane_ctl & PLANE_ENABLE) {
 		/* Plane already programmed on a prior flip.  The compression state
-		 * of the scanout BO is a PLANE_CTL attribute (bit 15,
+		 * of the scanout GPUVM is a PLANE_CTL attribute (bit 15,
 		 * RENDER_DECOMPRESSION_ENABLE) that we only program on first
 		 * enable, whereas PAGE_FLIP only rewrites PLANE_SURF.  Flipping
-		 * between plain and compressed BOs would leave PLANE_CTL out
+		 * between plain and compressed GPUVMs would leave PLANE_CTL out
 		 * of sync with the new surface and corrupt scanout, so refuse
 		 * the mismatch here.  Callers must disable the plane (via
 		 * display_shutdown_scanout()) before switching compression
@@ -988,11 +656,10 @@ int display_plane_enable_for_frame(struct iegd_device *iegd_dev, u8 port, u64 gp
 		return 0;
 	}
 
-	/* Ensure GGTT translations are visible before first enabling scanout. */
-	ggtt_invalidate_tlb(&iegd_dev->ggtt);
+	get_pipe_dbuf_range(iegd_dev, cfg->pipe, &dbuf_start, &dbuf_end);
 
-	ret = configure_and_enable_plane((u8)cfg->pipe, cfg->width, cfg->height, gpu_addr, stride, tiling, is_compressed,
-									 true);
+	ret = configure_and_enable_plane(iegd_dev, (u8)cfg->pipe, cfg->width, cfg->height, gpu_addr, stride, tiling,
+									 dbuf_start, dbuf_end, is_compressed, true);
 	if (ret) {
 		ERR("iegd: display_plane_enable_for_frame: failed to enable plane: %d\n", ret);
 		return ret;
@@ -1013,6 +680,8 @@ void disable_plane(u8 pipe)
 {
 	u32 val = 0;
 
+	u8 plane = 0; // Currently, we only support plane 0 for each pipe.
+
 	if (pipe > IEGD_MAX_PIPE) {
 		ERR("iegd: Invalid pipe %u\n", (unsigned int)pipe);
 		return;
@@ -1020,13 +689,18 @@ void disable_plane(u8 pipe)
 
 	INFO("iegd: Disabling plane for pipe %u\n", pipe);
 
-	hal_read_reg(PLANE_CTL(pipe), &val);
+	hal_read_reg(PLANE_CTL(pipe, plane), &val);
+
+	if ((val & PLANE_ENABLE) == 0) {
+		INFO("iegd: Plane for pipe %u is already disabled\n", pipe);
+		return;
+	}
 
 	val &= ~PLANE_ENABLE;
-	hal_write_reg(PLANE_CTL(pipe), val);
+	hal_write_reg(PLANE_CTL(pipe, plane), val);
 
 	/* Trigger update */
-	hal_write_reg(PLANE_SURF(pipe), 0);
+	hal_write_reg(PLANE_SURF(pipe, plane), 0);
 
 	INFO("iegd: Plane disabled for pipe %u\n", pipe);
 }
@@ -1042,6 +716,20 @@ void disable_plane(u8 pipe)
 const struct display_proto_ops __weak *display_dp_get_ops(void) { return NULL; }
 
 const struct display_proto_ops __weak *display_hdmi_get_ops(void) { return NULL; }
+
+/*
+ * Weak fallbacks for the EDID API (hal/display/edid.c) and the static monitor
+ * config pathway (hal/display/info.c).  Both files are dropped from the build
+ * when IEGD_ENABLE_EDID=0; these stubs keep the linker satisfied for any future
+ * callers without requiring #if guards at each call site.
+ */
+void __weak iegd_edid_init(void) {}
+int __weak iegd_get_edid(UNUSED struct iegd_device *dev, UNUSED u8 port,
+						 UNUSED const struct display_proto_ops *proto_ops, UNUSED struct iegd_edid_info *info)
+{
+	return -ENODEV;
+}
+int __weak iegd_get_display_info(UNUSED struct iegd_device *dev, UNUSED struct iegd_edid_info *info) { return -ENODEV; }
 
 /**
  * display_proto_get_ops - Resolve protocol ops implementation
@@ -1063,8 +751,8 @@ static const struct display_proto_ops *display_proto_get_ops(enum iegd_display_p
  * @iegd_dev: IEGD device structure
  * @width: Display width in pixels
  * @height: Display height in pixels
- * @port: DDI port (0=A, 1=B, etc.)
- * @pipe: Pipe number (0=A, 1=B, 2=C)
+ * @port_param: DDI port (0=A, 1=B, etc.); values above IEGD_MAX_PORT return -EINVAL
+ * @pipe_param: Pipe number (0=A, 1=B, 2=C, 3=D); values above IEGD_MAX_PIPE return -EINVAL
  * @proto: display output protocol (IEGD_PROTO_HDMI, IEGD_PROTO_DP, etc.)
  *
  * Executes display bring-up in five phases:
@@ -1081,13 +769,14 @@ static const struct display_proto_ops *display_proto_get_ops(enum iegd_display_p
  *
  * Return: 0 on success, negative error code on failure
  */
-int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port, u8 pipe,
+int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u32 port_param, u32 pipe_param,
 					enum iegd_display_proto proto, u32 preferred_refresh)
 {
 	const bool is_dp = iegd_proto_is_dp(proto);
 	const struct display_proto_ops *proto_ops = NULL;
 	int ret = 0;
 	bool transcoder_clock_enabled = false;
+	bool ddi_io_after_phy = false;
 	struct iegd_edid_info *edid_info = NULL;
 	const struct display_mode_info *mode = NULL;
 	struct display_mode_info edid_mode = {0};
@@ -1110,10 +799,14 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 	INFO("iegd: DISPLAY INITIALIZATION\n");
 	INFO("iegd: ========================================\n");
 
-	if (port > IEGD_MAX_PORT || pipe > IEGD_MAX_PIPE) {
-		ERR("iegd: Invalid port/pipe: %u/%u\n", (unsigned int)port, (unsigned int)pipe);
+	/* Range-check the full-width values before narrowing, so e.g. port=257
+	 * is rejected instead of silently aliasing to port 1. */
+	if (port_param > IEGD_MAX_PORT || pipe_param > IEGD_MAX_PIPE) {
+		ERR("iegd: Invalid port/pipe: %u/%u\n", port_param, pipe_param);
 		return -EINVAL;
 	}
+	const u8 port = (u8)port_param;
+	const u8 pipe = (u8)pipe_param;
 
 	if (!iegd_proto_supported(proto)) {
 		ERR("iegd: Protocol %s is disabled in this build (supported: %s)\n", iegd_proto_name(proto),
@@ -1126,16 +819,26 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 	/* PHASE 1: Power Wells */
 	INFO("iegd: Starting Phase 1: Power Wells\n");
 
-	ret = power_enable_dbuf();
+	ret = power_enable_dbuf(iegd_dev);
 	if (ret) {
 		ERR("iegd: Failed to enable DBUF power wells: %d\n", ret);
 		return ret;
 	}
 
-	ret = power_enable_ddi(port);
-	if (ret) {
-		ERR("iegd: Failed to enable DDI-%c power well: %d\n", 'A' + port, ret);
+	ret = power_prepare_ddi(iegd_dev, port, pipe);
+	if (ret == -EOPNOTSUPP) {
+		ret = power_enable_ddi(iegd_dev, port, pipe);
+		if (ret) {
+			ERR("iegd: Failed to enable DDI-%c power well: %d\n", 'A' + port, ret);
+			power_disable_ddi(iegd_dev, port, pipe, !has_initialized_display_except(iegd_dev, port));
+			goto cleanup_dbuf;
+		}
+	} else if (ret) {
+		ERR("iegd: Failed to prepare DDI-%c power wells: %d\n", 'A' + port, ret);
+		power_disable_ddi(iegd_dev, port, pipe, !has_initialized_display_except(iegd_dev, port));
 		goto cleanup_dbuf;
+	} else {
+		ddi_io_after_phy = true;
 	}
 
 	/* PHASE 2: PHY & PLL Init */
@@ -1155,11 +858,18 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 	 * leaving lanes stuck in P2 with no TX signal.
 	 */
 	{
-		u32 ddi_pre = 0;
-		hal_read_reg(DDI_BUF_CTL(port), &ddi_pre);
-		if (ddi_pre & DDI_BUF_ENABLE) {
+		if (ddi_buf_is_enabled(iegd_dev, port)) {
 			INFO("iegd: DDI-%c was enabled on entry (GOP handover) — disabling before PHY reset\n", 'A' + port);
-			disable_ddi_buf(port);
+			disable_ddi_buf(iegd_dev, port);
+		}
+	}
+
+	/* Power the sideband channel before the EDID probe, while DDI IO is still off */
+	if (proto_ops->prepare_aux) {
+		ret = proto_ops->prepare_aux(iegd_dev, port);
+		if (ret) {
+			ERR("iegd: Failed to prepare DDI-%c AUX: %d\n", 'A' + port, ret);
+			goto cleanup_ddi;
 		}
 	}
 
@@ -1182,7 +892,6 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 		if (0 == ret && edid_info->preferred_dtd_valid) {
 			ret = edid_dtd_to_mode_info(&edid_info->preferred_dtd, &edid_mode, is_dp);
 			if (0 == ret) {
-				mode = &edid_mode;
 				use_edid_mode = true;
 				INFO("iegd: EDID read success and valid DTD detected\n");
 			}
@@ -1258,6 +967,7 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 	}
 
 	phy_cfg.platform = iegd_dev->platform;
+	phy_cfg.device = iegd_dev;
 	phy_cfg.port = port;
 	phy_cfg.lane_count = 4;
 	phy_cfg.pxl_clk_khz = pxl_clk;
@@ -1273,16 +983,30 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 	/*
 	 * Program CDCLK before any display-engine register writes.  The pipe
 	 * is already disabled at this point, so it is safe to change both the
-	 * PLL ratio and the squash waveform.  configure_cdclk() selects the
-	 * lowest Xe3LPD operating point that satisfies min_cdclk = ceil(pxl/2)
-	 * and skips the write entirely if the hardware is already correct.
+	 * PLL ratio and the squash waveform.  configure_cdclk() dispatches to
+	 * the platform output ops: on Xe3LPD it selects the lowest operating
+	 * point that satisfies min_cdclk = ceil(pxl/2) and skips the write
+	 * entirely if the hardware is already correct; platforms that cannot
+	 * reprogram CDCLK only validate the BIOS-programmed value.
 	 */
-	configure_cdclk(pxl_clk);
+	ret = configure_cdclk(iegd_dev, pxl_clk);
+	if (ret) {
+		ERR("iegd: CDCLK validation failed for %u kHz pixel clock: %d\n", pxl_clk, ret);
+		goto cleanup_ddi;
+	}
 
 	ret = phy_init(&phy_cfg);
 	if (ret) {
 		ERR("iegd: Failed to initialize PHY: %d\n", ret);
-		goto cleanup_ddi;
+		goto cleanup_phy;
+	}
+
+	if (ddi_io_after_phy) {
+		ret = power_enable_ddi(iegd_dev, port, pipe);
+		if (ret) {
+			ERR("iegd: Failed to enable DDI-%c IO power: %d\n", 'A' + port, ret);
+			goto cleanup_phy;
+		}
 	}
 
 	/* PHASE 3: Pipe/Transcoder Setup */
@@ -1327,13 +1051,12 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 	}
 	transcoder_clock_enabled = true;
 
-	ret = enable_trans_ddi_func(pipe, port, phy_cfg.lane_count, proto_ops, mode ? mode->hsync_positive : true,
+	ret = enable_trans_ddi_func(iegd_dev, pipe, port, phy_cfg.lane_count, proto_ops, mode ? mode->hsync_positive : true,
 								mode ? mode->vsync_positive : true);
 	if (ret) {
 		ERR("iegd: Failed to enable TRANS_DDI_FUNC_CTL: %d\n", ret);
 		goto cleanup_pipe;
 	}
-
 	/*
 	 * Per bspec DP enable sequence:
 	 * Step 6d: Configure and enable DP_TP_CTL with TPS1 BEFORE enabling
@@ -1347,13 +1070,14 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 	 *         of relying on C20 SRAM defaults which may differ from the
 	 *         training table values.
 	 */
-	ret = proto_ops->prepare_link ? proto_ops->prepare_link(iegd_dev, port, pipe, phy_cfg.link_rate) : 0;
+	ret = proto_ops->prepare_link ? proto_ops->prepare_link(iegd_dev, port, pipe, phy_cfg.lane_count, phy_cfg.link_rate)
+								  : 0;
 	if (ret) {
 		ERR("iegd: Failed to prepare DP link training: %d\n", ret);
 		goto cleanup_pipe;
 	}
 
-	ret = enable_ddi_buf(port, phy_cfg.lane_count, proto_ops);
+	ret = enable_ddi_buf(iegd_dev, port, phy_cfg.lane_count, proto_ops);
 	if (ret) {
 		ERR("iegd: Failed to enable DDI buffer: %d\n", ret);
 		goto cleanup_pipe;
@@ -1366,7 +1090,7 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 	 * P0 via the PowerdownUpdate mechanism (only P2/disable use it).
 	 */
 
-	ret = proto_ops->finish_link ? proto_ops->finish_link(iegd_dev, port, pipe, pxl_clk) : 0;
+	ret = proto_ops->finish_link ? proto_ops->finish_link(iegd_dev, port, pipe, pxl_clk, &phy_cfg.lane_count) : 0;
 	if (ret) {
 		goto cleanup_ddi_buf;
 	}
@@ -1376,12 +1100,12 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 
 	trans_conf_reg = TRANS_OFFSET(pipe) + TRANS_CONF;
 
-	ret = configure_pipe_runtime_controls(pipe, width, height, pxl_clk, selected_refresh, is_dp);
+	ret = configure_pipe_runtime_controls(iegd_dev, pipe, width, height, pxl_clk, selected_refresh, is_dp);
 	if (ret) {
 		goto cleanup_ddi_buf;
 	}
 
-	ret = configure_pipe_misc(pipe);
+	ret = configure_pipe_misc(iegd_dev, pipe);
 	if (ret) {
 		goto cleanup_ddi_buf;
 	}
@@ -1392,7 +1116,7 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 	}
 
 	/* GOP writes TRANS_DDI_FUNC_CTL again in the final timing/enable phase */
-	ret = enable_trans_ddi_func(pipe, port, phy_cfg.lane_count, proto_ops, mode ? mode->hsync_positive : true,
+	ret = enable_trans_ddi_func(iegd_dev, pipe, port, phy_cfg.lane_count, proto_ops, mode ? mode->hsync_positive : true,
 								mode ? mode->vsync_positive : true);
 	if (ret) {
 		ERR("iegd: Failed final TRANS_DDI_FUNC_CTL programming: %d\n", ret);
@@ -1421,7 +1145,6 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 		ret = -ETIMEDOUT;
 		goto cleanup_ddi_buf;
 	}
-
 	INFO("iegd: Pipe %u enabled successfully (PIPE_CONF=0x%x)\n", pipe, pipe_conf);
 
 	/*
@@ -1449,7 +1172,7 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 	 */
 	if (proto_ops->wait_sink_sync) {
 		oal_msleep(500);
-		if (proto_ops->wait_sink_sync(port, 3000) != 0) {
+		if (proto_ops->wait_sink_sync(iegd_dev, port, 3000) != 0) {
 			INFO("iegd: DDI-%c SINK_STATUS not set after 3.5 s — attempting cold-boot recovery\n", 'A' + port);
 
 			/*
@@ -1458,10 +1181,10 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 			 * its link state machine to warm-standby.  The PHY and PLL
 			 * remain powered throughout — only the transport is cycled.
 			 */
-			proto_ops->link_teardown(port, pipe);
 			disable_pipe_and_transcoder(pipe);
+			disable_ddi_buf(iegd_dev, port);
+			proto_ops->link_teardown(iegd_dev, port, pipe);
 			disable_transcoder_clock(pipe);
-			disable_ddi_buf(port);
 
 			oal_msleep(DP_LINK_SETTLE_MS); /* let monitor observe signal-gone */
 
@@ -1481,8 +1204,8 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 			}
 			transcoder_clock_enabled = true;
 
-			ret = enable_trans_ddi_func(pipe, port, phy_cfg.lane_count, proto_ops, mode ? mode->hsync_positive : true,
-										mode ? mode->vsync_positive : true);
+			ret = enable_trans_ddi_func(iegd_dev, pipe, port, phy_cfg.lane_count, proto_ops,
+										mode ? mode->hsync_positive : true, mode ? mode->vsync_positive : true);
 			if (ret) {
 				IEGD_WARN("iegd: DDI-%c recovery: TRANS_DDI_FUNC_CTL failed\n", 'A' + port);
 				goto cleanup_phy;
@@ -1490,20 +1213,21 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 
 			hal_write_reg(TRANS_OFFSET(pipe) + DP_TP_CTL,
 						  DP_TP_CTL_ENABLE | DP_TP_CTL_TPS1 | DP_TP_CTL_SCRAMBLE_DISABLE);
-			ret = enable_ddi_buf(port, phy_cfg.lane_count, proto_ops);
+			ret = enable_ddi_buf(iegd_dev, port, phy_cfg.lane_count, proto_ops);
 			if (ret) {
 				IEGD_WARN("iegd: DDI-%c recovery: DDI buf enable failed\n", 'A' + port);
 				goto cleanup_phy;
 			}
 
-			ret = proto_ops->finish_link ? proto_ops->finish_link(iegd_dev, port, pipe, pxl_clk) : 0;
+			ret =
+				proto_ops->finish_link ? proto_ops->finish_link(iegd_dev, port, pipe, pxl_clk, &phy_cfg.lane_count) : 0;
 			if (ret) {
 				goto cleanup_ddi_buf;
 			}
 
 			/* Re-enable pipe */
-			ret = enable_trans_ddi_func(pipe, port, phy_cfg.lane_count, proto_ops, mode ? mode->hsync_positive : true,
-										mode ? mode->vsync_positive : true);
+			ret = enable_trans_ddi_func(iegd_dev, pipe, port, phy_cfg.lane_count, proto_ops,
+										mode ? mode->hsync_positive : true, mode ? mode->vsync_positive : true);
 			if (ret) {
 				IEGD_WARN("iegd: DDI-%c cold-boot recovery: enable_trans_ddi_func failed (%d)\n", 'A' + port, ret);
 				goto cleanup_ddi_buf;
@@ -1540,20 +1264,18 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 			INFO("iegd: DDI-%c recovery pipe re-enabled (TRANS_CONF=0x%x)\n", 'A' + port, pipe_conf);
 
 			oal_msleep(500);
-			if (proto_ops->wait_sink_sync(port, 3000) == 0) {
+			if (proto_ops->wait_sink_sync(iegd_dev, port, 3000) == 0) {
 				INFO("iegd: DDI-%c sink in sync after cold-boot recovery \xe2\x80\x94 backlight should activate\n",
 					 'A' + port);
 			} else {
 				IEGD_WARN("iegd: DDI-%c SINK_STATUS not set after recovery — backlight may not activate\n", 'A' + port);
 			}
 		}
-	} else {
-		INFO("iegd: DDI-%c sink in sync (SINK_STATUS bit 0 set) — backlight should activate\n", 'A' + port);
 	}
 
 	/*
 	 * Keep plane disabled until the first PAGE_FLIP(handle) programs a valid
-	 * PLANE_SURF address from a userspace-managed scanout BO.
+	 * PLANE_SURF address from a userspace-managed scanout GPUVM.
 	 */
 	disable_plane(pipe);
 
@@ -1570,6 +1292,7 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 	iegd_dev->port_configs[port].height = height;
 	iegd_dev->port_configs[port].refresh_rate = selected_refresh;
 	iegd_dev->port_configs[port].pipe = pipe;
+	iegd_dev->port_configs[port].connector_type = proto;
 	if (pipe >= MAX_NUM_PIPES) {
 		ERR("iegd: invalid pipe %u for fbinfo init\n", pipe);
 		ret = -EINVAL;
@@ -1583,7 +1306,6 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 		iegd_dev->port_configs[port] = (struct iegd_display_config){0};
 		goto cleanup_ddi_buf;
 	}
-
 	/* Per-pipe display IRQ programming depends on initialized port/pipe state. */
 	interrupt_display_postinstall(iegd_dev);
 
@@ -1594,18 +1316,28 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
 	return 0;
 
 cleanup_ddi_buf:
-	disable_ddi_buf(port);
 cleanup_pipe:
-	disable_pipe_and_transcoder(pipe);
+	if (transcoder_clock_enabled) {
+		disable_pipe_and_transcoder(pipe);
+	}
+	disable_ddi_buf(iegd_dev, port);
+	if (proto_ops->cleanup_port) {
+		proto_ops->cleanup_port(iegd_dev, port, pipe);
+	}
 	if (transcoder_clock_enabled) {
 		disable_transcoder_clock(pipe);
 	}
 cleanup_phy:
-	phy_disable(iegd_dev->platform, port);
+	release_aux(proto_ops, iegd_dev, port);
+	disable_port_power_and_phy(iegd_dev, port, pipe);
+	goto cleanup_dbuf;
 cleanup_ddi:
-	power_disable_ddi(port);
+	release_aux(proto_ops, iegd_dev, port);
+	power_disable_ddi(iegd_dev, port, pipe, !has_initialized_display_except(iegd_dev, port));
 cleanup_dbuf:
-	power_disable_dbuf();
+	if (!has_initialized_display_except(iegd_dev, port)) {
+		power_disable_dbuf(iegd_dev);
+	}
 	oal_free(edid_info);
 	return ret;
 }
@@ -1634,6 +1366,9 @@ void display_gop_teardown_all(struct iegd_device *iegd_dev)
 	u8 pipe = 0;
 	u8 port = 0;
 	bool any_plane_active = false;
+	u8 plane = 0; // Currently, we only support plane 0 for each pipe.
+
+	reset_shared_display_state(iegd_dev);
 
 	INFO("iegd: GOP teardown: quiescing all active display outputs\n");
 
@@ -1647,7 +1382,7 @@ void display_gop_teardown_all(struct iegd_device *iegd_dev)
 	for (pipe = 0; pipe <= IEGD_MAX_PIPE; pipe++) {
 		u32 plane_ctl = 0;
 
-		hal_read_reg(PLANE_CTL(pipe), &plane_ctl);
+		hal_read_reg(PLANE_CTL(pipe, plane), &plane_ctl);
 		if (plane_ctl & PLANE_ENABLE) {
 			INFO("iegd: GOP teardown: disabling active plane on pipe %c (PLANE_CTL=0x%x)\n", 'A' + pipe, plane_ctl);
 			disable_plane(pipe);
@@ -1659,25 +1394,35 @@ void display_gop_teardown_all(struct iegd_device *iegd_dev)
 	}
 
 	/*
-	 * Phase B: Disable all transcoders and clear their clock sources.
+	 * Phase B: Disable all transcoders.
 	 * disable_pipe_and_transcoder() polls TRANSCONF_STATE_ENABLE, so each
 	 * call waits for the hardware to actually stop before proceeding.
 	 */
 	for (pipe = 0; pipe <= IEGD_MAX_PIPE; pipe++) {
 		disable_pipe_and_transcoder(pipe);
-		disable_transcoder_clock(pipe);
 	}
 
 	/*
-	 * Phase C: Disable all DDI buffers, then PHYs, then DDI power wells.
-	 * This mirrors the teardown order in display_hw_cleanup_port().
+	 * Phase C: Disable all DDI buffers, then clocks, every DDI and pipe power
+	 * well, and the PHYs (ordered per platform).  This mirrors the teardown order in
+	 * display_hw_cleanup_port().
 	 * Ports that GOP never touched are safe to call: the helpers check
-	 * register state and are idempotent when already disabled.
+	 * register state and are idempotent when already disabled.  The GOP
+	 * port-to-pipe routing is unknown here, so power is released for all
+	 * ports and pipes at once rather than per port/pipe pair.
 	 */
 	for (port = 0; port <= IEGD_MAX_PORT; port++) {
-		disable_ddi_buf(port);
-		phy_disable(iegd_dev->platform, port);
-		power_disable_ddi(port);
+		disable_ddi_buf(iegd_dev, port);
+	}
+	for (pipe = 0; pipe <= IEGD_MAX_PIPE; pipe++) {
+		disable_transcoder_clock(pipe);
+	}
+	if (!power_ddi_io_after_phy(iegd_dev)) {
+		disable_all_phys(iegd_dev);
+	}
+	power_disable_all_ddi(iegd_dev);
+	if (power_ddi_io_after_phy(iegd_dev)) {
+		disable_all_phys(iegd_dev);
 	}
 
 	/*
@@ -1685,7 +1430,7 @@ void display_gop_teardown_all(struct iegd_device *iegd_dev)
 	 * for the configured outputs; tearing it down here ensures we start from
 	 * a known power state rather than inheriting GOP's DBUF slice allocation.
 	 */
-	power_disable_dbuf();
+	power_disable_dbuf(iegd_dev);
 
 	INFO("iegd: GOP teardown complete\n");
 }
@@ -1702,8 +1447,8 @@ void display_hw_cleanup_port(struct iegd_device *iegd_dev, u8 port)
 	u8 pipe = 0;
 	u32 trans_ddi = 0;
 	const struct display_proto_ops *proto_ops = NULL;
-	struct iegd_buffer *scanout_fb = NULL;
-	struct iegd_buffer *prev_fb = NULL;
+	struct iegd_buffer_object *scanout_fb = NULL;
+	struct iegd_buffer_object *prev_fb = NULL;
 
 	if (port >= MAX_DDI_PORTS) {
 		ERR("iegd: Invalid port %u\n", port);
@@ -1759,12 +1504,10 @@ void display_hw_cleanup_port(struct iegd_device *iegd_dev, u8 port)
 
 	iegd_dev->port_configs[port] = (struct iegd_display_config){0};
 
-	if (proto_ops && proto_ops->cleanup_port) {
-		proto_ops->cleanup_port(port, pipe);
-	}
+	disable_plane(pipe);
 
 	/* Disable pipe and transcoder (TRANSCONF=0, TRANS_DDI_FUNC_CTL=0) first,
-	 * then disable the DDI buffer.  The GOP (PtlDisableTranscoder calls
+	 * then disable the DDI buffer and DP transport. The GOP (PtlDisableTranscoder calls
 	 * PtlDisablePort only after TRANSCONF and TRANS_DDI_FUNC_CTL are cleared)
 	 * and i915 both disable the transcoder before the DDI buffer.
 	 *
@@ -1779,16 +1522,15 @@ void display_hw_cleanup_port(struct iegd_device *iegd_dev, u8 port)
 	if (prev_fb) {
 		free_buffer(prev_fb);
 	}
+	/* Disable DDI buffer */
+	disable_ddi_buf(iegd_dev, port);
+	if (proto_ops && proto_ops->cleanup_port) {
+		proto_ops->cleanup_port(iegd_dev, port, pipe);
+	}
 	disable_transcoder_clock(pipe);
 
-	/* Disable DDI buffer */
-	disable_ddi_buf(port);
-
-	/* Disable PHY */
-	phy_disable(iegd_dev->platform, port);
-
-	/* Disable power wells */
-	power_disable_ddi(port);
+	/* Shared wells stay on while another display is active */
+	disable_port_power_and_phy(iegd_dev, port, pipe);
 
 	/* DBUF is shared - don't disable here */
 
@@ -1818,31 +1560,11 @@ void display_hw_cleanup(struct iegd_device *iegd_dev)
 
 	if (any_initialized) {
 		/* Disable DBUF after all ports down */
-		power_disable_dbuf();
+		power_disable_dbuf(iegd_dev);
+		reset_shared_display_state(iegd_dev);
 	} else {
 		INFO("iegd: No active display to cleanup\n");
 	}
 
 	INFO("iegd: Display hardware cleanup complete\n");
-}
-
-/**
- * display_hw_get_active_port - Get the first active/initialized display port
- * @iegd_dev: IEGD device structure
- *
- * Scans the display port table and returns the first initialized entry.
- *
- * Return: Pointer to the active display config, NULL if no port is initialized
- */
-struct iegd_display_config *display_hw_get_active_port(struct iegd_device *iegd_dev)
-{
-	int i = 0;
-
-	for (; i < MAX_DDI_PORTS; i++) {
-		if (iegd_dev->port_configs[i].initialized) {
-			return &iegd_dev->port_configs[i];
-		}
-	}
-
-	return NULL;
 }

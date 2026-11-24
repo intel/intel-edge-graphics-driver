@@ -10,7 +10,7 @@
  * Included by core_exec_queue.c, core_exec_batchbuffer.c,
  * core_exec_submit.c, and core_exec_concurrent.c.  Contains MI encoding
  * macros, the two shared constants (EXEC_BB_SIZE, EXEC_QUEUE_MAX_INSTANCE),
- * and the BO/queue helpers used by more than one testcase.  File-specific
+ * and the GPUVM/queue helpers used by more than one testcase.  File-specific
  * constants and writeback-verification helpers live in the respective .c
  * files.
  *
@@ -30,6 +30,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ------------------------------------------------------------------ */
@@ -62,7 +63,7 @@
 /* Constants                                                           */
 /* ------------------------------------------------------------------ */
 
-/** Size of a batch or scratch BO (one page). */
+/** Size of a batch or scratch GPUVM (one page). */
 #define EXEC_BB_SIZE 4096U
 
 /** Maximum num_batchbuffers accepted by the driver (IEGD_HW_ENGINE_MAX_INSTANCE). */
@@ -98,21 +99,21 @@ static inline int exec_err_combine(int a, int b)
 }
 
 /* ------------------------------------------------------------------ */
-/* Basic BO and queue helpers                                          */
+/* Basic GPUVM and queue helpers                                          */
 /* ------------------------------------------------------------------ */
 
 /**
- * @brief Allocate a 4 KiB noop batch BO.
+ * @brief Allocate a 4 KiB noop batch GPUVM.
  *
- * Issues IEGD_IOCTL_ALLOC_BO for one page, mmaps it, and writes
+ * Issues IEGD_IOCTL_ALLOC_GPUVM for one page, mmaps it, and writes
  * MI_NOOP followed by MI_BATCH_BUFFER_END at offset 0.  On mmap
- * failure the BO is freed before the test FAIL macro is invoked.
+ * failure the GPUVM is freed before the test FAIL macro is invoked.
  *
  * @param fd    Open device file descriptor.
  * @param alloc Output: populated with handle, gpu_addr, and size.
  * @return IEGD_IGT_RESULT_SUCCESS; does not return on mmap failure.
  */
-static inline int exec_setup_noop_bb(int fd, struct iegd_alloc_bo *alloc)
+static inline int exec_setup_noop_bb(int fd, struct iegd_alloc_gpuvm *alloc)
 {
 	uint32_t *bb_map = NULL;
 	int ret = 0;
@@ -121,14 +122,14 @@ static inline int exec_setup_noop_bb(int fd, struct iegd_alloc_bo *alloc)
 	alloc->size = EXEC_BB_SIZE;
 	alloc->vma_alignment = 4096;
 
-	ret = iegd_igt_alloc_bo(fd, alloc);
+	ret = iegd_igt_alloc_gpuvm(fd, alloc);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
 		return ret;
 	}
 
 	bb_map = mmap(NULL, EXEC_BB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)alloc->handle);
 	if (bb_map == MAP_FAILED) {
-		(void)iegd_igt_free_bo(fd, alloc->handle);
+		(void)iegd_igt_free_gpuvm(fd, alloc->handle);
 		IEGD_IGT_FAIL("exec_setup_noop_bb: mmap failed for handle=%u: %s", alloc->handle, iegd_igt_strerr(errno));
 	}
 
@@ -139,13 +140,13 @@ static inline int exec_setup_noop_bb(int fd, struct iegd_alloc_bo *alloc)
 }
 
 /**
- * @brief Issue IEGD_IOCTL_FREE_BO for the given handle.
+ * @brief Issue IEGD_IOCTL_CLOSE_GPUVM for the given handle.
  *
  * @param fd     Open device file descriptor.
- * @param handle BO handle returned by a prior IEGD_IOCTL_ALLOC_BO call.
- * @return Return value of iegd_igt_free_bo().
+ * @param handle GPUVM handle returned by a prior IEGD_IOCTL_ALLOC_GPUVM call.
+ * @return Return value of iegd_igt_free_gpuvm().
  */
-static inline int exec_free_bo(int fd, uint32_t handle) { return iegd_igt_free_bo(fd, handle); }
+static inline int exec_free_gpuvm(int fd, uint32_t handle) { return iegd_igt_free_gpuvm(fd, handle); }
 
 /**
  * @brief Create a SLRC exec queue (num_batchbuffers = 1).
@@ -180,6 +181,61 @@ static inline int exec_create_queue(int fd, uint32_t engine_class, uint32_t *eq_
  */
 static inline int exec_destroy_queue(int fd, uint32_t eq_id) { return iegd_igt_exec_queue_destroy(fd, eq_id); }
 
+/** Poll interval while waiting for an async exec-queue teardown to free its id. */
+#define EXEC_QUEUE_RECYCLE_POLL_MS 20U
+/** Max time to wait for EXEC_QUEUE_DESTROY's async teardown worker to recycle an id. */
+#define EXEC_QUEUE_RECYCLE_TIMEOUT_S 3
+
+/**
+ * @brief Create a queue, retrying until its id equals @p expected_id or a timeout expires.
+ *
+ * EXEC_QUEUE_DESTROY only bans the id and defers the actual IDR-slot release
+ * to an async worker (see exec_queue_async_destroy_work_fn() in
+ * hal/exec_queue.c), so a create issued immediately after a destroy is not
+ * guaranteed to observe the recycled id. Repeatedly create — destroying any
+ * non-matching queue before retrying — until @p expected_id appears or the
+ * timeout elapses, so tests can assert on eventual id recycling without
+ * assuming a synchronous teardown.
+ *
+ * @param fd            Open device file descriptor.
+ * @param engine_class  Engine class to create.
+ * @param expected_id   exec_queue_id the caller expects the recycled slot to reuse.
+ * @param eq_id_out     Output: exec_queue_id from the last create attempt (matches
+ *                      @p expected_id unless the timeout elapsed first).
+ * @return IEGD_IGT_RESULT_SUCCESS if every create attempt succeeded (regardless of
+ *         whether @p expected_id was matched — the caller checks *eq_id_out),
+ *         FAIL/SKIP if a create attempt itself failed.
+ */
+static inline int exec_create_queue_wait_recycled(int fd, uint32_t engine_class, uint32_t expected_id,
+												  uint32_t *eq_id_out)
+{
+	struct timespec start;
+	struct timespec now;
+	uint32_t eq_id = 0;
+	int ret = 0;
+
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	do {
+		struct timespec req = {.tv_sec = 0, .tv_nsec = (long)EXEC_QUEUE_RECYCLE_POLL_MS * 1000000L};
+
+		ret = exec_create_queue(fd, engine_class, &eq_id);
+		if (ret != IEGD_IGT_RESULT_SUCCESS) {
+			return ret;
+		}
+		if (eq_id == expected_id) {
+			*eq_id_out = eq_id;
+			return IEGD_IGT_RESULT_SUCCESS;
+		}
+
+		(void)exec_destroy_queue(fd, eq_id);
+		nanosleep(&req, NULL);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+	} while ((now.tv_sec - start.tv_sec) < EXEC_QUEUE_RECYCLE_TIMEOUT_S);
+
+	*eq_id_out = eq_id;
+	return IEGD_IGT_RESULT_FAIL;
+}
+
 /**
  * @brief Create an MLRC exec queue with @p num_batchbuffers LRC slots.
  *
@@ -206,31 +262,31 @@ static inline int exec_create_queue_n(int fd, uint32_t engine_class, uint32_t nu
 }
 
 /**
- * @brief Submit the noop batch BO on a SLRC exec queue.
+ * @brief Submit the noop batch GPUVM on a SLRC exec queue.
  *
- * Issues EXEC_BATCHBUFFER with num_batchbuffers=1 and the BO's GPU VA
+ * Issues EXEC_BATCHBUFFER with num_batchbuffers=1 and the GPUVM's GPU VA
  * as the batch address.
  *
  * @param fd        Open device file descriptor.
  * @param eq_id     Target exec_queue_id (num_batchbuffers must be 1).
- * @param alloc     Batch BO prepared by exec_setup_noop_bb().
+ * @param alloc     Batch GPUVM prepared by exec_setup_noop_bb().
  * @param seqno_out Output: seqno from the ioctl; may be NULL.
  * @return IEGD_IGT_RESULT_SUCCESS on success, FAIL/SKIP otherwise.
  */
-static inline int exec_submit_noop(int fd, uint32_t eq_id, const struct iegd_alloc_bo *alloc, uint64_t *seqno_out)
+static inline int exec_submit_noop(int fd, uint32_t eq_id, const struct iegd_alloc_gpuvm *alloc, uint64_t *seqno_out)
 {
 	struct iegd_exec_batchbuffer exec;
-	uint32_t bo_handles[1];
+	uint32_t gpuvm_handles[1];
 	int ret = 0;
 
-	bo_handles[0] = alloc->handle;
+	gpuvm_handles[0] = alloc->handle;
 
 	memset(&exec, 0, sizeof(exec)); /* NOLINT(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
-	exec.batch_handles = (u64)(uintptr_t)bo_handles;
+	exec.batch_handles = (u64)(uintptr_t)gpuvm_handles;
 	exec.num_batchbuffers = 1;
 	exec.exec_queue_id = eq_id;
-	exec.bo_handles = (u64)(uintptr_t)bo_handles;
-	exec.bo_handle_count = 1;
+	exec.gpuvm_handles = (u64)(uintptr_t)gpuvm_handles;
+	exec.gpuvm_handle_count = 1;
 
 	ret = iegd_igt_exec_batchbuffer(fd, &exec);
 	if (ret == IEGD_IGT_RESULT_SUCCESS && seqno_out) {
@@ -240,26 +296,26 @@ static inline int exec_submit_noop(int fd, uint32_t eq_id, const struct iegd_all
 }
 
 /**
- * @brief Submit the noop batch BO on an exec queue with @p num_batchbuffers LRC slots.
+ * @brief Submit the noop batch GPUVM on an exec queue with @p num_batchbuffers LRC slots.
  *
  * Issues EXEC_BATCHBUFFER with the specified num_batchbuffers.  Use this
  * for MLRC queues where the submission width must match the queue width.
  *
  * @param fd               Open device file descriptor.
  * @param eq_id            Target exec_queue_id.
- * @param alloc            Batch BO prepared by exec_setup_noop_bb().
+ * @param alloc            Batch GPUVM prepared by exec_setup_noop_bb().
  * @param num_batchbuffers Must match the queue's num_batchbuffers.
  * @param seqno_out        Output: seqno from the ioctl; may be NULL.
  * @return IEGD_IGT_RESULT_SUCCESS on success, FAIL/SKIP otherwise.
  */
-static inline int exec_submit_noop_n(int fd, uint32_t eq_id, const struct iegd_alloc_bo *alloc,
+static inline int exec_submit_noop_n(int fd, uint32_t eq_id, const struct iegd_alloc_gpuvm *alloc,
 									 uint32_t num_batchbuffers, uint64_t *seqno_out)
 {
 	/* For MLRC queues batch_handles is a userspace pointer to an array of
-	 * num_batchbuffers u32 handles; all slots point at the same noop BO. */
+	 * num_batchbuffers u32 handles; all slots point at the same noop GPUVM. */
 	uint32_t batch_handles_arr[EXEC_QUEUE_MAX_INSTANCE];
 	struct iegd_exec_batchbuffer exec;
-	uint32_t bo_handles[1];
+	uint32_t gpuvm_handles[1];
 	uint32_t i = 0;
 	int ret = 0;
 
@@ -272,14 +328,14 @@ static inline int exec_submit_noop_n(int fd, uint32_t eq_id, const struct iegd_a
 		batch_handles_arr[i] = alloc->handle;
 	}
 
-	bo_handles[0] = alloc->handle;
+	gpuvm_handles[0] = alloc->handle;
 
 	memset(&exec, 0, sizeof(exec)); /* NOLINT(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
 	exec.batch_handles = (u64)(uintptr_t)batch_handles_arr;
 	exec.num_batchbuffers = num_batchbuffers;
 	exec.exec_queue_id = eq_id;
-	exec.bo_handles = (u64)(uintptr_t)bo_handles;
-	exec.bo_handle_count = 1;
+	exec.gpuvm_handles = (u64)(uintptr_t)gpuvm_handles;
+	exec.gpuvm_handle_count = 1;
 
 	ret = iegd_igt_exec_batchbuffer(fd, &exec);
 	if (ret == IEGD_IGT_RESULT_SUCCESS && seqno_out) {
@@ -301,17 +357,18 @@ static inline int exec_submit_noop_n(int fd, uint32_t eq_id, const struct iegd_a
 #define EXEC_WRITEBACK_SENTINEL 0xDEADBEEFU
 
 /**
- * @brief Allocate a batch BO that stores EXEC_WRITEBACK_SENTINEL to @p alloc_scratch.
+ * @brief Allocate a batch GPUVM that stores EXEC_WRITEBACK_SENTINEL to @p alloc_scratch.
  *
  * Encodes a four-DWORD MI_STORE_DATA_IMM sequence targeting
  * @p alloc_scratch->gpu_addr, terminated by MI_BATCH_BUFFER_END.
  *
  * @param fd            Open device file descriptor.
- * @param alloc_bb      Output: populated batch BO (one page).
- * @param alloc_scratch Pre-allocated scratch BO; its gpu_addr is baked in.
+ * @param alloc_bb      Output: populated batch GPUVM (one page).
+ * @param alloc_scratch Pre-allocated scratch GPUVM; its gpu_addr is baked in.
  * @return IEGD_IGT_RESULT_SUCCESS on success; does not return on mmap failure.
  */
-static inline int exec_setup_wb_bb(int fd, struct iegd_alloc_bo *alloc_bb, const struct iegd_alloc_bo *alloc_scratch)
+static inline int exec_setup_wb_bb(int fd, struct iegd_alloc_gpuvm *alloc_bb,
+								   const struct iegd_alloc_gpuvm *alloc_scratch)
 {
 	uint32_t *bb_map = NULL;
 	int ret = 0;
@@ -320,14 +377,14 @@ static inline int exec_setup_wb_bb(int fd, struct iegd_alloc_bo *alloc_bb, const
 	memset(alloc_bb, 0, sizeof(*alloc_bb));
 	alloc_bb->size = EXEC_BB_SIZE;
 	alloc_bb->vma_alignment = 4096;
-	ret = iegd_igt_alloc_bo(fd, alloc_bb);
+	ret = iegd_igt_alloc_gpuvm(fd, alloc_bb);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
 		return ret;
 	}
 
 	bb_map = mmap(NULL, EXEC_BB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)alloc_bb->handle);
 	if (bb_map == MAP_FAILED) {
-		(void)iegd_igt_free_bo(fd, alloc_bb->handle);
+		(void)iegd_igt_free_gpuvm(fd, alloc_bb->handle);
 		IEGD_IGT_FAIL("exec_setup_wb_bb: mmap failed: %s", iegd_igt_strerr(errno));
 	}
 
@@ -341,16 +398,16 @@ static inline int exec_setup_wb_bb(int fd, struct iegd_alloc_bo *alloc_bb, const
 }
 
 /**
- * @brief Zero the first DWORD of a scratch BO.
+ * @brief Zero the first DWORD of a scratch GPUVM.
  *
  * Prevents false passes when a recycled page already contains the sentinel.
  *
  * @param fd            Open device file descriptor.
- * @param alloc_scratch Scratch BO to clear.
+ * @param alloc_scratch Scratch GPUVM to clear.
  * @param label         Caller prefix used in the mmap failure diagnostic.
  * @return IEGD_IGT_RESULT_SUCCESS on success; does not return on mmap failure.
  */
-static inline int exec_zero_scratch(int fd, const struct iegd_alloc_bo *alloc_scratch, const char *label)
+static inline int exec_zero_scratch(int fd, const struct iegd_alloc_gpuvm *alloc_scratch, const char *label)
 {
 	uint32_t *sc = mmap(NULL, EXEC_BB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)alloc_scratch->handle);
 
@@ -363,16 +420,16 @@ static inline int exec_zero_scratch(int fd, const struct iegd_alloc_bo *alloc_sc
 }
 
 /**
- * @brief Read the first DWORD of a scratch BO.
+ * @brief Read the first DWORD of a scratch GPUVM.
  *
  * Aborts the test via IEGD_IGT_FAIL if mmap fails; does not return on
  * mmap failure.
  *
  * @param fd            Open device file descriptor.
- * @param alloc_scratch Scratch BO to read.
+ * @param alloc_scratch Scratch GPUVM to read.
  * @return scratch[0] on success; does not return on mmap failure.
  */
-static inline uint32_t exec_read_scratch(int fd, const struct iegd_alloc_bo *alloc_scratch)
+static inline uint32_t exec_read_scratch(int fd, const struct iegd_alloc_gpuvm *alloc_scratch)
 {
 	uint32_t *scratch_map = NULL;
 	uint32_t val = 0;

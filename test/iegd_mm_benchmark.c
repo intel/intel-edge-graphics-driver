@@ -52,7 +52,7 @@ struct test_buf
 
 static int alloc_and_map(int fd, u32 flags, size_t buf_size, struct test_buf *buf)
 {
-	struct iegd_alloc_bo alloc_args;
+	struct iegd_alloc_gpuvm alloc_args;
 	int ret = 0;
 
 	memset(&alloc_args, 0, sizeof(alloc_args));
@@ -64,9 +64,9 @@ static int alloc_and_map(int fd, u32 flags, size_t buf_size, struct test_buf *bu
 	alloc_args.vma_alignment = 4096;
 	alloc_args.flags = flags;
 
-	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc_args);
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc_args);
 	if (ret < 0) {
-		ERR("IEGD_IOCTL_ALLOC_BO (%s) failed: %s\n", buf->name, strerror(errno));
+		ERR("IEGD_IOCTL_ALLOC_GPUVM (%s) failed: %s\n", buf->name, strerror(errno));
 		return -1;
 	}
 
@@ -74,8 +74,8 @@ static int alloc_and_map(int fd, u32 flags, size_t buf_size, struct test_buf *bu
 	buf->addr = mmap(NULL, buf_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, alloc_args.handle);
 	if (buf->addr == MAP_FAILED) {
 		ERR("mmap (%s) failed: %s\n", buf->name, strerror(errno));
-		struct iegd_bo_handle free_args = {.handle = alloc_args.handle};
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		struct iegd_close_gpuvm free_args = {.handle = alloc_args.handle};
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		return -1;
 	}
 
@@ -85,8 +85,8 @@ static int alloc_and_map(int fd, u32 flags, size_t buf_size, struct test_buf *bu
 static void free_and_unmap(int fd, size_t buf_size, struct test_buf *buf)
 {
 	munmap(buf->addr, buf_size);
-	struct iegd_bo_handle free_args = {.handle = buf->handle};
-	ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+	struct iegd_close_gpuvm free_args = {.handle = buf->handle};
+	ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 }
 
 struct thread_arg

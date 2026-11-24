@@ -8,17 +8,19 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 import tarfile
 import tempfile
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 from urllib.parse import urlparse
+
+from kconfig_model import STRUCTURAL, KconfigModel
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -27,76 +29,226 @@ STATIC_ROOT = TOOL_ROOT / "static"
 OUTPUT_ROOT = TOOL_ROOT / "output"
 
 
+KCONFIG_PATH = REPO_ROOT / "Kconfig"
+SYMBOL_PREFIX = "IEGD_ENABLE_"
+
+
 @dataclass(frozen=True)
 class Component:
+    """One user-selectable Kconfig option, as shown on the configurator page."""
+
     key: str
     label: str
     description: str
     default: bool
+    # Files physically pruned when the component is disabled: those listed by its
+    # "# iegd-prune:" annotation plus those of the options that depend on it.
     disabled_excludes: tuple[str, ...]
     removal_mode: str
+    # Help paragraphs after the first, shown below the description.
     note: str
+    # Kconfig symbol gating this component.  When the component is excluded its
+    # sources are physically pruned, so this symbol is also made unselectable in
+    # the bundle's Kconfig (see constrain_kconfig).
+    kconfig_symbol: str
+    # "depends on" expression over component keys (see kconfig_model.Expr).
+    depends_on: Optional[list] = None
+    # Prompt condition ("bool "x" if COND") over component keys.  While false the
+    # option is hidden and takes its default.
+    prompt_if: Optional[list] = None
 
 
-COMPONENTS: Dict[str, Component] = {
-    "dp": Component(
-        key="dp",
-        label="DisplayPort / DP Alt-Mode",
-        description="Includes AUX, link training, and native DisplayPort output support.",
-        default=True,
-        disabled_excludes=("hal/display/dp.c", "hal/display/dp.h"),
-        removal_mode="physical-prune",
-        note=(
-            "Disabling DP removes the DisplayPort implementation files and bakes "
-            "the generated bundle to build without DP support."
-        ),
-    ),
-    "hdmi": Component(
-        key="hdmi",
-        label="HDMI",
-        description="Includes HDMI bring-up and keeps HDMI selected as the default output protocol.",
-        default=True,
-        disabled_excludes=("hal/display/hdmi.c", "hal/display/hdmi.h"),
-        removal_mode="physical-prune",
-        note=(
-            "Disabling HDMI removes the extracted HDMI implementation file and bakes "
-            "the generated bundle to build without HDMI support."
-        ),
-    ),
-}
+def component_key(symbol: str) -> str:
+    if symbol.startswith(SYMBOL_PREFIX):
+        symbol = symbol[len(SYMBOL_PREFIX):]
+    return symbol.lower()
+
+
+def load_components(model: KconfigModel) -> Dict[str, Component]:
+    """Build the component table from the Kconfig; every prompted symbol is one."""
+
+    def keyed(expr: Optional[list]) -> Optional[list]:
+        # Components are addressed by key.  A promptless symbol is its default
+        # gated by its own dependencies, so expand it in place.
+        if expr is None:
+            return None
+        if expr[0] == "sym":
+            sym = model.by_name[expr[1]]
+            if sym.prompt:
+                return ["sym", component_key(sym.name)]
+            default = ["const", sym.default]
+            return default if sym.depends is None else ["and", default, keyed(sym.depends)]
+        if expr[0] == "const":
+            return expr
+        return [expr[0], *(keyed(sub) for sub in expr[1:])]
+
+    components: Dict[str, Component] = {}
+    for sym in model.selectable:
+        paragraphs = _paragraphs(sym.help)
+        files = tuple(model.prune_files(sym.name))
+        key = component_key(sym.name)
+        if key in components:
+            raise ValueError(f"{sym.name}: duplicate component key '{key}'")
+        components[key] = Component(
+            key=key,
+            label=sym.prompt,
+            description=paragraphs[0] if paragraphs else sym.prompt,
+            default=sym.default,
+            disabled_excludes=files,
+            removal_mode="physical-prune" if files else "build-gated",
+            note=" ".join(paragraphs[1:]),
+            kconfig_symbol=sym.name,
+            depends_on=keyed(sym.depends),
+            prompt_if=keyed(sym.prompt_if),
+        )
+    return components
+
+
+def _paragraphs(help_lines: tuple[str, ...]) -> list[str]:
+    paragraphs, current = [], []
+    for line in (*help_lines, ""):
+        if line:
+            current.append(line)
+        elif current:
+            paragraphs.append(" ".join(current))
+            current = []
+    return paragraphs
+
+
+# Rebuilt from the Kconfig on every API request (see refresh_components), so
+# adding or editing an option needs no change to this file and no restart.
+MODEL: KconfigModel
+COMPONENTS: Dict[str, Component]
+
+
+# The server is threaded and MODEL/COMPONENTS are swapped on reload, so a request
+# holds this lock from its reload until it has finished using them.
+STATE_LOCK = threading.RLock()
+
+
+def refresh_components() -> None:
+    global MODEL, COMPONENTS
+    model = KconfigModel.load(KCONFIG_PATH)
+    components = load_components(model)
+    with STATE_LOCK:
+        MODEL, COMPONENTS = model, components
+
+
+refresh_components()
 
 SKIP_DIR_NAMES = {".git", ".idea", ".vscode", "__pycache__", "obj"}
 SKIP_FILE_NAMES = {"iegd.ko", "iegd.mod", "modules.order", "Module.symvers", ".module-common.o"}
 SKIP_SUFFIXES = {".o", ".ko", ".mod", ".cmd", ".pyc"}
 
 
-def list_components() -> list[dict[str, object]]:
-    return [
-        {
-            "key": component.key,
-            "label": component.label,
-            "description": component.description,
-            "default": component.default,
-            "removalMode": component.removal_mode,
-            "note": component.note,
-        }
-        for component in COMPONENTS.values()
-    ]
+def count_code_lines(text: str) -> int:
+    """Count C source lines that hold code, like cloc: no blanks, no comment-only lines."""
+    count = 0
+    in_block = False
+    in_string = ""  # persists across lines only for a backslash-continued literal
+    for line in text.splitlines():
+        has_code = False
+        i = 0
+        continued = False
+        while i < len(line):
+            two = line[i : i + 2]
+            ch = line[i]
+            if in_block:
+                if two == "*/":
+                    in_block = False
+                    i += 2
+                    continue
+            elif in_string:
+                has_code = True
+                if ch == "\\":
+                    continued = i + 1 >= len(line)
+                    i += 1
+                elif ch == in_string:
+                    in_string = ""
+            elif two == "/*":
+                in_block = True
+                i += 2
+                continue
+            elif two == "//":
+                break
+            elif ch in "\"'":
+                in_string = ch
+                has_code = True
+            elif not ch.isspace():
+                has_code = True
+            i += 1
+        if not continued:
+            in_string = ""
+        if has_code:
+            count += 1
+    return count
+
+
+def count_lines_saved(component: Component) -> int:
+    """Lines of code removed from the bundle when the component is disabled.
+
+    Counts code lines (blanks and comments excluded, as cloc does) in the
+    physically pruned files only; code in remaining files that is guarded by the
+    component's IEGD_ENABLE_* macro is still shipped (compiled out), so it is
+    not included.
+    """
+    total = 0
+    for rel_path in component.disabled_excludes:
+        path = REPO_ROOT / rel_path
+        if path.is_file():
+            total += count_code_lines(path.read_text(encoding="utf-8", errors="replace"))
+    return total
+
+
+def list_components() -> dict[str, object]:
+    return {
+        "components": [
+            {
+                "key": component.key,
+                "label": component.label,
+                "description": component.description,
+                "default": component.default,
+                "removalMode": component.removal_mode,
+                "note": component.note,
+                "linesSaved": count_lines_saved(component),
+                "dependsOn": component.depends_on,
+                "promptIf": component.prompt_if,
+            }
+            for component in COMPONENTS.values()
+        ],
+        # Pairs of component keys of which at least one must stay enabled.
+        "requiredOneOf": [
+            [component_key(a), component_key(b)] for a, b in MODEL.required_pairs()
+        ],
+    }
 
 
 def validate_selection(selection: dict[str, object]) -> dict[str, bool]:
-    enabled: dict[str, bool] = {}
+    """Check the user's choices and return the effective state of every component.
+
+    A component whose dependencies are not met is reported as disabled, as
+    Kconfig would.
+    """
+    chosen: dict[str, bool] = {}
 
     for key, component in COMPONENTS.items():
         raw_value = selection.get(key, component.default)
         if not isinstance(raw_value, bool):
             raise ValueError(f"component '{key}' must be true or false")
-        enabled[key] = raw_value
+        chosen[key] = raw_value
 
-    if not any(enabled.values()):
+    if not any(chosen.values()):
         raise ValueError("At least one component must remain enabled")
 
-    return enabled
+    for first, second in MODEL.required_pairs():
+        if not chosen[component_key(first)] and not chosen[component_key(second)]:
+            raise ValueError(
+                f"At least one of {COMPONENTS[component_key(first)].label} or "
+                f"{COMPONENTS[component_key(second)].label} must remain enabled"
+            )
+
+    values = MODEL.resolve({c.kconfig_symbol: chosen[c.key] for c in COMPONENTS.values()})
+    return {key: values[component.kconfig_symbol] for key, component in COMPONENTS.items()}
 
 
 def should_skip_path(path: Path) -> bool:
@@ -138,79 +290,151 @@ def copy_repo_tree(destination_root: Path, disabled_paths: set[Path]) -> None:
         shutil.copy2(src_path, dst_path)
 
 
-def configure_makefile(makefile_path: Path, enabled: dict[str, bool]) -> None:
-    contents = makefile_path.read_text(encoding="utf-8")
+def _make_promptless(lines: list[str], symbol: str, value: bool, reason: str) -> None:
+    """Strip the prompt from 'config <symbol>' and pin its default to <value>."""
+    start = next((i for i, line in enumerate(lines) if line.strip() == f"config {symbol}"), None)
+    if start is None:
+        raise RuntimeError(f"Unable to locate 'config {symbol}' in the bundle Kconfig")
 
-    contents, count = re.subn(
-        r"\nIEGD_ENABLE_HDMI \?= 1\n"
-        r"IEGD_ENABLE_DP \?= 1\n"
-        r"(?P<extra_defaults>(?:IEGD_ENABLE_(?!HDMI|DP)[A-Z0-9_]+ \?= [01]\n)*)\n"
-        r"ifeq \(\$\(IEGD_ENABLE_HDMI\)\$\(IEGD_ENABLE_DP\),00\)\n"
-        r"\$\(error At least one of IEGD_ENABLE_HDMI or IEGD_ENABLE_DP must be 1\)\n"
-        r"endif\n",
-        "\n\\g<extra_defaults>\n",
-        contents,
-        count=1,
-    )
-    if count != 1:
-        raise RuntimeError("Unable to locate protocol-selection defaults block in Makefile")
+    # The block runs to the next structural keyword at any indentation, skipping
+    # help text (which may legitimately start with such a word).
+    end = len(lines)
+    help_indent = None  # None outside help; else minimum indent of help text
+    help_first = False
+    for i in range(start + 1, len(lines)):
+        stripped = lines[i].strip()
+        if not stripped:
+            continue
+        expanded = lines[i].expandtabs(8)
+        indent = len(expanded) - len(expanded.lstrip())
+        if help_indent is not None:
+            if indent >= help_indent:
+                if help_first:
+                    help_indent = indent
+                    help_first = False
+                continue
+            help_indent = None
+        keyword = stripped.split()[0]
+        if keyword in STRUCTURAL:
+            end = i
+            break
+        if keyword in ("help", "---help---"):
+            help_indent = indent + 1
+            help_first = True
 
-    contents, count = re.subn(
-        r"\nifeq \(\$\(IEGD_ENABLE_DP\),0\)\n"
-        r"HAL_SRCS := \$\(filter-out hal/display/dp\.c,\$\(HAL_SRCS\)\)\n"
-        r"endif\n",
-        "\n",
-        contents,
-        count=1,
-    )
-    if count != 1:
-        raise RuntimeError("Unable to locate IEGD_ENABLE_DP source-filter block in Makefile")
+    block = lines[start:end]
+    default_line = f"default {'y' if value else 'n'}"
+    prompt_at = None
+    default_seen = False
+    rewritten = []
+    for line in block:
+        stripped = line.strip()
+        indent = line[: len(line) - len(line.lstrip())]
+        if stripped.startswith("bool "):
+            # Drops any "if <cond>" on the prompt along with the prompt itself.
+            rewritten.append(f"{indent}bool")
+            prompt_at = len(rewritten)
+        elif stripped.startswith("default "):
+            rewritten.append(f"{indent}{default_line}")
+            default_seen = True
+        else:
+            rewritten.append(line)
+    if prompt_at is None:
+        raise RuntimeError(f"'config {symbol}' has no bool prompt to remove")
+    if not default_seen:
+        # No explicit default means n; pin the value we need.
+        bool_line = rewritten[prompt_at - 1]
+        indent = bool_line[: len(bool_line) - len(bool_line.lstrip())]
+        rewritten.insert(prompt_at, f"{indent}{default_line}")
 
-    contents, count = re.subn(
-        r"\nifeq \(\$\(IEGD_ENABLE_HDMI\),0\)\n"
-        r"HAL_SRCS := \$\(filter-out hal/display/hdmi\.c,\$\(HAL_SRCS\)\)\n"
-        r"endif\n",
-        "\n",
-        contents,
-        count=1,
-    )
-    if count != 1:
-        raise RuntimeError("Unable to locate IEGD_ENABLE_HDMI source-filter block in Makefile")
+    rewritten.insert(1, reason)
+    lines[start:end] = rewritten
 
-    if not enabled["hdmi"]:
-        contents, count = re.subn(
-            r"^(IAL_SRCS := .*?)$",
-            r"\1\nHAL_SRCS := $(filter-out hal/display/hdmi.c,$(HAL_SRCS))",
-            contents,
-            count=1,
-            flags=re.MULTILINE,
+
+def constrain_kconfig(bundle_root: Path, enabled: dict[str, bool]) -> None:
+    """Make excluded components unselectable in the bundle's Kconfig.
+
+    The bundle physically prunes the sources of every excluded component, so a
+    customer who re-enables one through `make menuconfig` (or allyesconfig)
+    would set -DIEGD_ENABLE_<X>=1 against files that are not in the tree and get
+    a broken build.  Strip the prompt from each excluded symbol and force it to
+    n: a promptless symbol cannot be selected interactively and is not touched
+    by allyesconfig, so the configuration can never contradict the tree.
+
+    Components that remove no files stay selectable; their choice is only the
+    default captured in .config.  Every pruned component is pinned off, even if
+    an unmet dependency already hides it: that dependency may be satisfiable
+    in the bundle (e.g. `depends on A || B`) while the sources are gone.
+
+    Where the Kconfig requires at least one of two options (a prompt that is
+    only shown `if` the other is enabled, e.g. HDMI if DP), the one that remains
+    when the other is excluded is mandatory, so make it promptless and forced on
+    as well; otherwise allnoconfig or menuconfig could switch off the last
+    remaining option.
+    """
+    kconfig_path = bundle_root / "Kconfig"
+    lines = kconfig_path.read_text(encoding="utf-8").splitlines()
+
+    for key, is_enabled in enabled.items():
+        component = COMPONENTS[key]
+        if is_enabled or not component.disabled_excludes:
+            continue
+        _make_promptless(
+            lines,
+            component.kconfig_symbol,
+            False,
+            "\t# Excluded from this bundle: the implementation files were removed,\n"
+            "\t# so this option is not selectable and is forced off.",
         )
-        if count != 1:
-            raise RuntimeError("Unable to bake HDMI source filtering into generated Makefile")
 
-    if not enabled["dp"]:
-        contents, count = re.subn(
-            r"^(IAL_SRCS := .*?)$",
-            r"\1\nHAL_SRCS := $(filter-out hal/display/dp.c,$(HAL_SRCS))",
-            contents,
-            count=1,
-            flags=re.MULTILINE,
+    # Several pairs can share a surviving symbol; rewrite each one once.
+    forced_on: list[str] = []
+    for first, second in MODEL.required_pairs():
+        remaining = [sym for sym in (first, second) if enabled[component_key(sym)]]
+        if len(remaining) != 1:
+            continue
+        # A build-gated counterpart stays selectable, so the survivor can still be
+        # turned off by re-enabling it; only a pruned (pinned-off) one forces this.
+        disabled = first if remaining[0] == second else second
+        if not COMPONENTS[component_key(disabled)].disabled_excludes:
+            continue
+        # The survivor only stays on while its prerequisites do, so pin those on too.
+        survivor = remaining[0]
+        try:
+            needed = MODEL.required_on(survivor)
+        except ValueError as error:
+            raise ValueError(
+                f"{COMPONENTS[component_key(survivor)].label} must stay enabled but "
+                f"cannot be guaranteed in the bundle: {error}"
+            ) from error
+        for symbol in [survivor, *sorted(needed)]:
+            # Promptless prerequisites are not selectable already.
+            if symbol not in forced_on and MODEL.by_name[symbol].prompt is not None:
+                forced_on.append(symbol)
+
+    for symbol in forced_on:
+        _make_promptless(
+            lines,
+            symbol,
+            True,
+            "\t# The only one of its kind in this bundle: at least one is required,\n"
+            "\t# so this option is not selectable and is forced on.",
         )
-        if count != 1:
-            raise RuntimeError("Unable to bake DP source filtering into generated Makefile")
 
-    replacements = {
-        r"^ccflags-y \+= -DIEGD_ENABLE_HDMI=\$\(IEGD_ENABLE_HDMI\)$":
-            f"ccflags-y += -DIEGD_ENABLE_HDMI={1 if enabled['hdmi'] else 0}",
-        r"^ccflags-y \+= -DIEGD_ENABLE_DP=\$\(IEGD_ENABLE_DP\)$":
-            f"ccflags-y += -DIEGD_ENABLE_DP={1 if enabled['dp'] else 0}",
-    }
-    for pattern, replacement in replacements.items():
-        contents, count = re.subn(pattern, replacement, contents, count=1, flags=re.MULTILINE)
-        if count != 1:
-            raise RuntimeError(f"Unable to set generated Makefile constant: {replacement}")
+    kconfig_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    makefile_path.write_text(contents, encoding="utf-8")
+
+def configure_kconfig(bundle_root: Path, enabled: dict[str, bool]) -> None:
+    values = MODEL.resolve({c.kconfig_symbol: enabled[c.key] for c in COMPONENTS.values()})
+    lines = ["# Automatically generated by IEGD Configurator; DO NOT EDIT.", ""]
+    for name, val in values.items():
+        if val:
+            lines.append(f"CONFIG_{name}=y")
+        else:
+            lines.append(f"# CONFIG_{name} is not set")
+    config_text = "\n".join(lines) + "\n"
+    (bundle_root / ".config").write_text(config_text, encoding="utf-8")
+    (bundle_root / "defconfig").write_text(config_text, encoding="utf-8")
 
 
 def write_bundle_manifest(bundle_root: Path, enabled: dict[str, bool]) -> None:
@@ -225,15 +449,28 @@ def write_bundle_manifest(bundle_root: Path, enabled: dict[str, bool]) -> None:
         f"Selected components: {', '.join(selected)}",
         f"Excluded components: {', '.join(excluded) if excluded else 'None'}",
         "",
-        "Build configuration is already baked into this bundle.",
-        "No additional protocol build flags are required.",
+        "Build configuration is captured in the generated .config and",
+        "defconfig; no additional protocol build flags are required.",
+        "Run 'make menuconfig' to adjust it. Excluded components cannot be",
+        "re-enabled there: their sources are not part of this bundle, so their",
+        "Kconfig options are forced off.",
         "",
         "Notes:",
     ]
 
     for key, is_enabled in enabled.items():
-        if not is_enabled:
-            lines.append(f"  - {COMPONENTS[key].note}")
+        if is_enabled:
+            continue
+        if COMPONENTS[key].disabled_excludes:
+            lines.append(
+                f"  - {COMPONENTS[key].label}: its implementation files were removed and "
+                "the generated configuration builds without it."
+            )
+        else:
+            lines.append(
+                f"  - {COMPONENTS[key].label}: disabled in the generated configuration only; "
+                "no source files were removed."
+            )
 
     lines.extend(
         [
@@ -278,7 +515,8 @@ def create_bundle(enabled: dict[str, bool]) -> Path:
         bundle_root.mkdir(parents=True, exist_ok=True)
 
         copy_repo_tree(bundle_root, disabled_paths)
-        configure_makefile(bundle_root / "Makefile", enabled)
+        constrain_kconfig(bundle_root, enabled)
+        configure_kconfig(bundle_root, enabled)
         write_bundle_manifest(bundle_root, enabled)
 
         with tarfile.open(archive_path, "w:gz") as tar_file:
@@ -310,7 +548,13 @@ class ConfiguratorHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
 
         if parsed.path == "/api/components":
-            self._send_json({"components": list_components()})
+            try:
+                with STATE_LOCK:
+                    refresh_components()
+                    payload = list_components()
+                self._send_json(payload)
+            except Exception as error:  # pragma: no cover
+                self._send_json({"error": f"unable to read Kconfig: {error}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         if parsed.path in {"/", "/index.html"}:
@@ -334,8 +578,10 @@ class ConfiguratorHandler(BaseHTTPRequestHandler):
             if not isinstance(selection, dict):
                 raise ValueError("'components' must be an object")
 
-            enabled = validate_selection(selection)
-            archive_path = create_bundle(enabled)
+            with STATE_LOCK:
+                refresh_components()
+                enabled = validate_selection(selection)
+                archive_path = create_bundle(enabled)
             archive_bytes = archive_path.read_bytes()
         except ValueError as error:
             self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)

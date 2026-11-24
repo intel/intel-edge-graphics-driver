@@ -7,7 +7,7 @@
  * iegd_ccs_helper.h — shared flat-CCS helpers for iegd test binaries.
  *
  * Header-only helpers extracted from iegd_render_test.c so iegd_prism (and
- * future clients) can promote CPU-filled staging BOs to flat-CCS destinations
+ * future clients) can promote CPU-filled staging GPUVMs to flat-CCS destinations
  * using the same recipe (compressed dst allocated with IEGD_ALLOC_COMPRESSED,
  * both sides MOCS 2 = IG_PAT so caching is driven by the PAT).
  *
@@ -48,36 +48,36 @@
  * alloc_and_map / iegd_submit_multi / iegd_wait signatures. */
 
 /**
- * @brief Allocate a GPU buffer object via IEGD_IOCTL_ALLOC_BO.
+ * @brief Allocate a GPUVM via IEGD_IOCTL_ALLOC_GPUVM.
  *
  * Thin wrapper around the raw ioctl that zeroes @p out, fills in the
  * requested size, flags, and a 4 KB VMA alignment, then issues
- * @c IEGD_IOCTL_ALLOC_BO.  On failure prints a stderr diagnostic
+ * @c IEGD_IOCTL_ALLOC_GPUVM.  On failure prints a stderr diagnostic
  * identifying the requested size and flags.
  *
  * @param fd    Device file descriptor (open on /dev/iegd).
- * @param size  Requested BO size in bytes.
+ * @param size  Requested GPUVM size in bytes.
  * @param flags @c IEGD_ALLOC_* flag mask (e.g. @c IEGD_ALLOC_BIND,
  *              @c IEGD_ALLOC_COMPRESSED).
  * @param out   Output: caller-provided struct filled with @c handle and
  *              @c gpu_addr on success.
  * @return 0 on success, -1 on failure (errno preserved from the ioctl).
  */
-static inline int iegd_ccs_alloc(int fd, uint32_t size, uint32_t flags, struct iegd_alloc_bo *out)
+static inline int iegd_ccs_alloc(int fd, uint32_t size, uint32_t flags, struct iegd_alloc_gpuvm *out)
 {
 	memset(out, 0, sizeof(*out));
 	out->size = size;
 	out->vma_alignment = 4096;
 	out->flags = flags;
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, out) < 0) {
-		fprintf(stderr, "iegd_ccs: ALLOC_BO(%u, flags=0x%x) failed: %s\n", size, flags, IEGD_TEST_STRERR(errno));
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, out) < 0) {
+		fprintf(stderr, "iegd_ccs: ALLOC_GPUVM(%u, flags=0x%x) failed: %s\n", size, flags, IEGD_TEST_STRERR(errno));
 		return -1;
 	}
 	return 0;
 }
 
 /**
- * @brief Release a BO handle via IEGD_IOCTL_FREE_BO.
+ * @brief Release a GPUVM handle via IEGD_IOCTL_CLOSE_GPUVM.
  *
  * Best-effort: the ioctl return value is discarded because callers use
  * this on cleanup paths where there is no useful recovery action for a
@@ -89,27 +89,27 @@ static inline int iegd_ccs_alloc(int fd, uint32_t size, uint32_t flags, struct i
  */
 static inline void iegd_ccs_free(int fd, uint32_t handle)
 {
-	struct iegd_bo_handle fh = {.handle = handle};
-	(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+	struct iegd_close_gpuvm fh = {.handle = handle};
+	(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 }
 
 /**
- * @brief Allocate a BO and map it into user space in a single step.
+ * @brief Allocate a GPUVM and map it into user space in a single step.
  *
  * Calls @ref iegd_ccs_alloc followed by @c mmap with
  * @c PROT_READ|PROT_WRITE and @c MAP_SHARED.  On mmap failure the
- * newly-allocated BO is freed before returning, so callers never leak
+ * newly-allocated GPUVM is freed before returning, so callers never leak
  * on the error path.
  *
  * @param fd      Device file descriptor.
- * @param size    Requested BO size in bytes; also used as the mmap length.
+ * @param size    Requested GPUVM size in bytes; also used as the mmap length.
  * @param flags   @c IEGD_ALLOC_* flag mask passed through to
  *                @ref iegd_ccs_alloc.
- * @param out     Output: filled @c iegd_alloc_bo on success.
+ * @param out     Output: filled @c iegd_alloc_gpuvm on success.
  * @param map_out Output: user-space pointer to the mapping on success.
  * @return 0 on success, -1 on failure.
  */
-static inline int iegd_ccs_alloc_and_map(int fd, uint32_t size, uint32_t flags, struct iegd_alloc_bo *out,
+static inline int iegd_ccs_alloc_and_map(int fd, uint32_t size, uint32_t flags, struct iegd_alloc_gpuvm *out,
 										 void **map_out)
 {
 	if (iegd_ccs_alloc(fd, size, flags, out) < 0) {
@@ -168,27 +168,27 @@ static inline void iegd_ccs_exec_queue_destroy(int fd, int eq_id)
  * @brief Submit a batch buffer for GPU execution.
  *
  * Wraps @c IEGD_IOCTL_EXEC_BATCHBUFFER with a single-batchbuffer
- * submission that references the caller-supplied BO residency list.
+ * submission that references the caller-supplied GPUVM residency list.
  *
  * @param fd         Device file descriptor.
  * @param eq_id      Exec queue ID from @ref iegd_ccs_exec_queue_create.
- * @param bb_handle  Batch buffer BO handle to execute.
- * @param bo_handles Residency list — every BO the batch reads or writes,
+ * @param bb_handle  Batch buffer GPUVM handle to execute.
+ * @param gpuvm_handles Residency list — every GPUVM the batch reads or writes,
  *                   including @p bb_handle itself.
- * @param nhandles   Number of entries in @p bo_handles.
+ * @param nhandles   Number of entries in @p gpuvm_handles.
  * @param seqno_out  Optional output: sequence number to pass to
  *                   @ref iegd_ccs_wait; may be @c NULL.
  * @return 0 on success, -1 on failure.
  */
-static inline int iegd_ccs_submit(int fd, int eq_id, uint32_t bb_handle, const uint32_t *bo_handles, uint32_t nhandles,
-								  uint32_t *seqno_out)
+static inline int iegd_ccs_submit(int fd, int eq_id, uint32_t bb_handle, const uint32_t *gpuvm_handles,
+								  uint32_t nhandles, uint32_t *seqno_out)
 {
 	struct iegd_exec_batchbuffer exec = {
 		.batch_handles = (uintptr_t)&bb_handle,
 		.num_batchbuffers = 1,
 		.exec_queue_id = (uint32_t)eq_id,
-		.bo_handles = (uintptr_t)bo_handles,
-		.bo_handle_count = nhandles,
+		.gpuvm_handles = (uintptr_t)gpuvm_handles,
+		.gpuvm_handle_count = nhandles,
 	};
 	if (ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &exec) < 0) {
 		fprintf(stderr, "iegd_ccs: EXEC_BATCHBUFFER failed: %s\n", IEGD_TEST_STRERR(errno));
@@ -228,25 +228,25 @@ static inline int iegd_ccs_wait(int fd, int eq_id, uint32_t seqno, int timeout_m
 }
 
 /**
- * @brief Promote an uncompressed BO to flat-CCS via RCS render-copy.
+ * @brief Promote an uncompressed GPUVM to flat-CCS via RCS render-copy.
  *
- * Allocates a compressed destination BO (WC + COMP_EN, PAT 12) equal
+ * Allocates a compressed destination GPUVM (WC + COMP_EN, PAT 12) equal
  * in size to @p inout_alloc, RCS-copies the source into it.  On
  * success, frees the source and replaces
- * @p inout_alloc with the compressed BO.  On failure, leaves
+ * @p inout_alloc with the compressed GPUVM.  On failure, leaves
  * @p inout_alloc untouched.
  *
  * @param fd            Device file descriptor.
  * @param width         Visible width in pixels.
  * @param height        Visible height in pixels.
  * @param stride        Row stride in bytes (must match src+dst).
- * @param size          BO byte size (must match src alloc.size).
- * @param inout_alloc   Uncompressed staging BO to promote in place.
- * @return 0 on success (inout_alloc now points at the compressed BO),
+ * @param size          GPUVM byte size (must match src alloc.size).
+ * @param inout_alloc   Uncompressed staging GPUVM to promote in place.
+ * @return 0 on success (inout_alloc now points at the compressed GPUVM),
  *         -1 on failure (inout_alloc unchanged).
  */
-static inline int iegd_ccs_promote_bo_to_compressed_rcs(int fd, uint32_t width, uint32_t height, uint32_t stride,
-														uint32_t size, struct iegd_alloc_bo *inout_alloc)
+static inline int iegd_ccs_promote_gpuvm_to_compressed_rcs(int fd, uint32_t width, uint32_t height, uint32_t stride,
+														   uint32_t size, struct iegd_alloc_gpuvm *inout_alloc)
 {
 	if (width < 64 || height < 32) {
 		return -1;
@@ -255,8 +255,8 @@ static inline int iegd_ccs_promote_bo_to_compressed_rcs(int fd, uint32_t width, 
 		return -1;
 	}
 
-	struct iegd_alloc_bo dst_alloc = {0};
-	struct iegd_alloc_bo bb_alloc = {0};
+	struct iegd_alloc_gpuvm dst_alloc = {0};
+	struct iegd_alloc_gpuvm bb_alloc = {0};
 	void *bb_map = NULL;
 	int rcs_eq = -1;
 	int ret = -1;
@@ -325,9 +325,9 @@ static inline int iegd_ccs_promote_bo_to_compressed_rcs(int fd, uint32_t width, 
 	bb_map = NULL;
 
 	{
-		uint32_t bo_handles[3] = {bb_alloc.handle, inout_alloc->handle, dst_alloc.handle};
+		uint32_t gpuvm_handles[3] = {bb_alloc.handle, inout_alloc->handle, dst_alloc.handle};
 		uint32_t seqno = 0;
-		if (iegd_ccs_submit(fd, rcs_eq, bb_alloc.handle, bo_handles, 3, &seqno) < 0) {
+		if (iegd_ccs_submit(fd, rcs_eq, bb_alloc.handle, gpuvm_handles, 3, &seqno) < 0) {
 			goto out_free_bb;
 		}
 		if (iegd_ccs_wait(fd, rcs_eq, seqno, 5000) < 0) {
@@ -356,26 +356,26 @@ out_free_dst:
 }
 
 /**
- * @brief Promote an uncompressed BO to flat-CCS via BCS block-copy.
+ * @brief Promote an uncompressed GPUVM to flat-CCS via BCS block-copy.
  *
- * Allocates a compressed destination BO (WC + COMP_EN, PAT 12) equal
+ * Allocates a compressed destination GPUVM (WC + COMP_EN, PAT 12) equal
  * in size to @p inout_alloc, then submits a BLITTER
  * @c XY_BLOCK_COPY_BLT that covers the full Tile-64 storage extent.
  *
  * On success, frees the source and replaces @p inout_alloc with the
- * compressed BO. On failure, leaves @p inout_alloc untouched.
+ * compressed GPUVM. On failure, leaves @p inout_alloc untouched.
  *
  * @param fd            Device file descriptor.
  * @param width         Visible width in pixels.
  * @param height        Visible height in pixels.
  * @param stride        Row stride in bytes (must match src+dst).
- * @param size          BO byte size (must match src alloc.size).
- * @param inout_alloc   Uncompressed staging BO to promote in place.
- * @return 0 on success (inout_alloc now points at the compressed BO),
+ * @param size          GPUVM byte size (must match src alloc.size).
+ * @param inout_alloc   Uncompressed staging GPUVM to promote in place.
+ * @return 0 on success (inout_alloc now points at the compressed GPUVM),
  *         -1 on failure (inout_alloc unchanged).
  */
-static inline int iegd_ccs_promote_bo_to_compressed_bcs(int fd, uint32_t width, uint32_t height, uint32_t stride,
-														uint32_t size, struct iegd_alloc_bo *inout_alloc)
+static inline int iegd_ccs_promote_gpuvm_to_compressed_bcs(int fd, uint32_t width, uint32_t height, uint32_t stride,
+														   uint32_t size, struct iegd_alloc_gpuvm *inout_alloc)
 {
 	if (width < 64 || height < 32) {
 		return -1;
@@ -384,8 +384,8 @@ static inline int iegd_ccs_promote_bo_to_compressed_bcs(int fd, uint32_t width, 
 		return -1;
 	}
 
-	struct iegd_alloc_bo dst_alloc = {0};
-	struct iegd_alloc_bo bb_alloc = {0};
+	struct iegd_alloc_gpuvm dst_alloc = {0};
+	struct iegd_alloc_gpuvm bb_alloc = {0};
 	void *bb_map = NULL;
 	int blit_eq = -1;
 	int ret = -1;
@@ -461,9 +461,9 @@ static inline int iegd_ccs_promote_bo_to_compressed_bcs(int fd, uint32_t width, 
 	bb_map = NULL;
 
 	{
-		uint32_t bo_handles[3] = {bb_alloc.handle, inout_alloc->handle, dst_alloc.handle};
+		uint32_t gpuvm_handles[3] = {bb_alloc.handle, inout_alloc->handle, dst_alloc.handle};
 		uint32_t seqno = 0;
-		if (iegd_ccs_submit(fd, blit_eq, bb_alloc.handle, bo_handles, 3, &seqno) < 0) {
+		if (iegd_ccs_submit(fd, blit_eq, bb_alloc.handle, gpuvm_handles, 3, &seqno) < 0) {
 			goto out_free_bb;
 		}
 		if (iegd_ccs_wait(fd, blit_eq, seqno, 5000) < 0) {

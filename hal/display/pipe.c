@@ -11,7 +11,7 @@
 #include "hal.h"
 #include "display/init.h"
 #include "display/edid.h"
-#include "regs/xe_display_regs.h"
+#include "regs/cmn_display_regs.h"
 
 /**
  * struct cvt_timing - CVT timing parameters
@@ -599,7 +599,7 @@ int setup_pipe_and_transcoder(const struct pipe_config *config)
 	}
 
 	/* Step 3: DO NOT enable pipe/transcoder yet!
-	 * Per xe-avionics: TRANS_DDI_FUNC_CTL must be enabled first (Phase 4)
+	 * TRANS_DDI_FUNC_CTL must be enabled first (Phase 4)
 	 * to provide clock source to transcoder. Pipe enable moved to Phase 5.
 	 */
 	INFO("Pipe and transcoder timing configured (enable deferred to Phase 4/5)\n");
@@ -610,6 +610,8 @@ void disable_pipe_and_transcoder(u8 pipe)
 {
 	u32 trans_base = 0;
 	u32 val = 0;
+	bool pipe_enabled = false;
+	bool pipe_active = false;
 
 	trans_base = TRANS_OFFSET(pipe);
 
@@ -617,15 +619,30 @@ void disable_pipe_and_transcoder(u8 pipe)
 
 	/* Disable transcoder first */
 	hal_read_reg(trans_base + TRANS_CONF, &val);
+	pipe_enabled = (val & TRANSCONF_ENABLE) != 0;
+	pipe_active = (val & TRANSCONF_STATE_ENABLE) != 0;
 
-	val &= ~TRANSCONF_ENABLE;
-	hal_write_reg(trans_base + TRANS_CONF, val);
+	if (!pipe_enabled) {
+		INFO("iegd: Transcoder for pipe %u is already disabled\n", pipe);
+		if (pipe_active) {
+			IEGD_WARN("iegd: Disabled transcoder for pipe %u: is still active!\n", pipe);
+		} else {
+			INFO("iegd: Disabled transcoder for pipe %u: is already inactive\n", pipe);
+		}
+	} else {
+		val &= ~TRANSCONF_ENABLE;
+		hal_write_reg(trans_base + TRANS_CONF, val);
+	}
 
-	/* Wait for transcoder/pipe active bit to clear; non-fatal on timeout
-	 * (matches i915 intel_wait_for_pipe_off behaviour) -- teardown continues
-	 * regardless to avoid leaking resources. */
-	if (wait_for_pipe_state(pipe, false)) {
-		IEGD_WARN("iegd: pipe %u transcoder state did not clear; continuing teardown\n", pipe);
+	if (pipe_enabled || pipe_active) {
+		/* Wait for transcoder/pipe active bit to clear; non-fatal on timeout
+		 * (matches i915 intel_wait_for_pipe_off behaviour) -- teardown continues
+		 * regardless to avoid leaking resources. */
+		if (wait_for_pipe_state(pipe, false)) {
+			IEGD_WARN("iegd: pipe %u transcoder state did not clear; continuing teardown\n", pipe);
+		} else {
+			INFO("iegd: Transcoder for pipe %u disabled successfully\n", pipe);
+		}
 	}
 
 	/*
@@ -638,19 +655,28 @@ void disable_pipe_and_transcoder(u8 pipe)
 	 * the next insmod, producing a blank display.
 	 */
 	hal_read_reg(trans_base + TRANS_DDI_FUNC_CTL, &val);
-	val &= ~(TRANS_DDI_FUNC_ENABLE | TRANS_DDI_SELECT_MASK | TRANS_DDI_MODE_SELECT_MASK);
-	hal_write_reg(trans_base + TRANS_DDI_FUNC_CTL, val);
-	INFO("iegd: TRANS_DDI_FUNC_CTL.ENABLE cleared for pipe %u\n", pipe);
+	if (val & (TRANS_DDI_FUNC_ENABLE | TRANS_DDI_SELECT_MASK | TRANS_DDI_MODE_SELECT_MASK)) {
+		val &= ~(TRANS_DDI_FUNC_ENABLE | TRANS_DDI_SELECT_MASK | TRANS_DDI_MODE_SELECT_MASK);
+		hal_write_reg(trans_base + TRANS_DDI_FUNC_CTL, val);
+		INFO("iegd: TRANS_DDI_FUNC_CTL routing/enable fields cleared for pipe %u\n", pipe);
+	} else {
+		INFO("iegd: TRANS_DDI_FUNC_CTL routing/enable fields for pipe %u are already clear\n", pipe);
+	}
 
 	/*
 	 * Clear TRANS_VRR_CTL.  IEGD never uses VRR.  Clearing here ensures
 	 * a clean slate; configure_transcoder_timing() also clears it (on an
 	 * already-inactive transcoder) as a belt-and-suspenders measure.
 	 */
-	hal_write_reg(trans_base + TRANS_VRR_CTL, 0);
-	INFO("iegd: TRANS_VRR_CTL cleared for pipe %u\n", pipe);
+	hal_read_reg(trans_base + TRANS_VRR_CTL, &val);
+	if (val) {
+		hal_write_reg(trans_base + TRANS_VRR_CTL, 0);
+		INFO("iegd: TRANS_VRR_CTL cleared for pipe %u\n", pipe);
+	} else {
+		INFO("iegd: TRANS_VRR_CTL for pipe %u is already clear\n", pipe);
+	}
 
-	INFO("Transcoder %u disabled\n", pipe);
+	INFO("iegd: Transcoder %u disabled\n", pipe);
 }
 
 int edid_dtd_to_mode_info(const struct edid_dtd *dtd, struct display_mode_info *mode_out, bool is_dp)

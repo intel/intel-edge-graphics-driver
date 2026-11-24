@@ -14,7 +14,7 @@
 #include "hw_fence.h"
 
 struct iegd_device;
-struct iegd_buffer;
+struct iegd_buffer_object;
 
 /**
  * struct iegd_hw_engine - Per-engine hardware state
@@ -29,7 +29,7 @@ struct iegd_hw_engine
 	struct iegd_device *dev;
 	enum iegd_engine_class class;
 	u32 mmio_base;
-	struct iegd_buffer *hwsp;
+	struct iegd_buffer_object *hwsp;
 
 	/* IRQ-driven fence signaling for this engine class */
 	struct iegd_hw_fence_irq fence_irq;
@@ -37,7 +37,7 @@ struct iegd_hw_engine
 
 int iegd_hw_engines_init(struct iegd_device *dev);
 void iegd_hw_engines_fini(struct iegd_device *dev);
-void iegd_hw_engines_restart(struct iegd_device *dev);
+int iegd_hw_engines_restart(struct iegd_device *dev);
 int iegd_engine_reset(struct iegd_device *dev, u32 engine_mmio_base, u32 gdrst_domain);
 int iegd_gt_reset(struct iegd_device *dev);
 

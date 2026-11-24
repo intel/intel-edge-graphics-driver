@@ -172,8 +172,8 @@ static int wedge_raw_submit(int fd, uint32_t eq_id, uint32_t bb_handle)
 	exec.batch_handles = (u64)(uintptr_t)handles;
 	exec.num_batchbuffers = 1;
 	exec.exec_queue_id = eq_id;
-	exec.bo_handles = (u64)(uintptr_t)handles;
-	exec.bo_handle_count = 1;
+	exec.gpuvm_handles = (u64)(uintptr_t)handles;
+	exec.gpuvm_handle_count = 1;
 
 	if (ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &exec) == 0) {
 		return 0;
@@ -182,16 +182,16 @@ static int wedge_raw_submit(int fd, uint32_t eq_id, uint32_t bb_handle)
 }
 
 /**
- * @brief Attempt one fresh submit (new queue + BO) and report the errno.
+ * @brief Attempt one fresh submit (new queue + GPUVM) and report the errno.
  *
- * GT-reset recovery invalidates the pre-wedge queue/BO, so recovery is always
+ * GT-reset recovery invalidates the pre-wedge queue/GPUVM, so recovery is always
  * probed with freshly allocated resources.
  *
- * @return submit errno (0 on success), or -1 if the queue/BO could not be set up.
+ * @return submit errno (0 on success), or -1 if the queue/GPUVM could not be set up.
  */
 static int wedge_fresh_submit(int fd)
 {
-	struct iegd_alloc_bo bb = {0};
+	struct iegd_alloc_gpuvm bb = {0};
 	uint32_t eq_id = 0;
 	int err = 0;
 
@@ -204,7 +204,7 @@ static int wedge_fresh_submit(int fd)
 	}
 
 	err = wedge_raw_submit(fd, eq_id, bb.handle);
-	(void)exec_free_bo(fd, bb.handle);
+	(void)exec_free_gpuvm(fd, bb.handle);
 	(void)exec_destroy_queue(fd, eq_id);
 	return err;
 }
@@ -256,12 +256,12 @@ static int wedge_setup_and_wedge(int *fd_out)
 	IEGD_IGT_REQUIRE_DEVICE(fd);
 
 	/* Baseline: a fresh submit must succeed before we wedge. wedge_fresh_submit()
-	 * returns -1 when the queue/BO could not be set up (not an errno), so report
+	 * returns -1 when the queue/GPUVM could not be set up (not an errno), so report
 	 * that case separately rather than printing a bogus "errno=-1". */
 	err = wedge_fresh_submit(fd);
 	if (err < 0) {
 		iegd_igt_close_device(fd);
-		IEGD_IGT_SKIP("baseline submit could not be set up (queue/BO alloc failed) — cannot exercise DEBUG_WEDGE");
+		IEGD_IGT_SKIP("baseline submit could not be set up (queue/GPUVM alloc failed) — cannot exercise DEBUG_WEDGE");
 	}
 	if (err != 0) {
 		iegd_igt_close_device(fd);

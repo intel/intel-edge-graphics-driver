@@ -30,8 +30,8 @@
 int main()
 {
 	int fd = 0;
-	struct iegd_alloc_bo alloc_args;
-	struct iegd_bo_handle free_args = {0};
+	struct iegd_alloc_gpuvm alloc_args;
+	struct iegd_close_gpuvm free_args = {0};
 	void *mapped_addr = NULL;
 	unsigned int *data = NULL;
 	int ret = 0;
@@ -58,9 +58,9 @@ int main()
 	alloc_args.size = BUFFER_SIZE;
 	alloc_args.vma_alignment = 4096; /* Page-aligned */
 
-	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc_args);
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc_args);
 	if (ret < 0) {
-		ERR("IEGD_IOCTL_ALLOC_BO failed: %s\n", strerror(errno));
+		ERR("IEGD_IOCTL_ALLOC_GPUVM failed: %s\n", strerror(errno));
 		close(fd);
 		return 1;
 	}
@@ -77,7 +77,7 @@ int main()
 		ERR("mmap failed: %s\n", strerror(errno));
 		ERR("  Handle: 0x%08x\n", alloc_args.handle);
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
@@ -110,7 +110,7 @@ int main()
 		INFO("✓ Verification passed! All values are 0xdeadbeef\n");
 	} else {
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
@@ -122,7 +122,7 @@ int main()
 		ERR("fork failed: %s\n", strerror(errno));
 		munmap(mapped_addr, mapped_size);
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
@@ -139,7 +139,7 @@ int main()
 		ERR("waitpid failed: %s\n", strerror(errno));
 		munmap(mapped_addr, mapped_size);
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
@@ -148,7 +148,7 @@ int main()
 		ERR("Child process failed (status=%d)\n", status);
 		munmap(mapped_addr, mapped_size);
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
@@ -160,7 +160,7 @@ int main()
 		ERR("  This indicates the mapping is NOT properly shared between parent and child\n");
 		munmap(mapped_addr, mapped_size);
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
@@ -174,7 +174,7 @@ int main()
 	if (ret < 0) {
 		ERR("munmap failed: %s\n", strerror(errno));
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
@@ -183,9 +183,9 @@ int main()
 	/* Free the buffer */
 	INFO("\nFreeing buffer...\n");
 	free_args.handle = alloc_args.handle;
-	ret = ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+	ret = ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 	if (ret < 0) {
-		ERR("IEGD_IOCTL_FREE_BO failed: %s\n", strerror(errno));
+		ERR("IEGD_IOCTL_CLOSE_GPUVM failed: %s\n", strerror(errno));
 		close(fd);
 		return 1;
 	}
@@ -199,9 +199,9 @@ int main()
 	alloc_args.size = BUFFER_SIZE;
 	alloc_args.vma_alignment = 4096;
 
-	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc_args);
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc_args);
 	if (ret < 0) {
-		ERR("IEGD_IOCTL_ALLOC_BO failed: %s\n", strerror(errno));
+		ERR("IEGD_IOCTL_ALLOC_GPUVM failed: %s\n", strerror(errno));
 		close(fd);
 		return 1;
 	}
@@ -219,7 +219,7 @@ int main()
 		} else {
 			ERR("mmap failed with unexpected error: %s (expected EINVAL)\n", strerror(errno));
 			free_args.handle = alloc_args.handle;
-			ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+			ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 			close(fd);
 			return 1;
 		}
@@ -227,13 +227,13 @@ int main()
 		ERR("✗ mmap with smaller size should have failed but succeeded!\n");
 		munmap(small_mapped, small_size);
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
 
 	free_args.handle = alloc_args.handle;
-	ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+	ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 	INFO("✓ Buffer freed successfully\n");
 
 	/* Test: mmap with LARGER size than buffer (should fail with EINVAL) */
@@ -244,9 +244,9 @@ int main()
 	alloc_args.size = BUFFER_SIZE;
 	alloc_args.vma_alignment = 4096;
 
-	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc_args);
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc_args);
 	if (ret < 0) {
-		ERR("IEGD_IOCTL_ALLOC_BO failed: %s\n", strerror(errno));
+		ERR("IEGD_IOCTL_ALLOC_GPUVM failed: %s\n", strerror(errno));
 		close(fd);
 		return 1;
 	}
@@ -264,7 +264,7 @@ int main()
 		} else {
 			ERR("mmap failed with unexpected error: %s (expected EINVAL)\n", strerror(errno));
 			free_args.handle = alloc_args.handle;
-			ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+			ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 			close(fd);
 			return 1;
 		}
@@ -272,13 +272,13 @@ int main()
 		ERR("✗ mmap with larger size should have failed but succeeded!\n");
 		munmap(large_mapped, large_size);
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
 
 	free_args.handle = alloc_args.handle;
-	ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+	ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 	INFO("✓ Buffer freed successfully\n");
 
 	/* Test: allocate and mmap a WC buffer */
@@ -290,9 +290,9 @@ int main()
 	alloc_args.vma_alignment = 4096;
 	alloc_args.flags = 0; /* WC is default */
 
-	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc_args);
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc_args);
 	if (ret < 0) {
-		ERR("IEGD_IOCTL_ALLOC_BO (WC) failed: %s\n", strerror(errno));
+		ERR("IEGD_IOCTL_ALLOC_GPUVM (WC) failed: %s\n", strerror(errno));
 		close(fd);
 		return 1;
 	}
@@ -305,7 +305,7 @@ int main()
 	if (wc_mapped == MAP_FAILED) {
 		ERR("mmap (WC) failed: %s\n", strerror(errno));
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
@@ -334,14 +334,14 @@ int main()
 	} else {
 		munmap(wc_mapped, BUFFER_SIZE);
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
 
 	munmap(wc_mapped, BUFFER_SIZE);
 	free_args.handle = alloc_args.handle;
-	ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+	ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 	INFO("✓ WC buffer cleaned up successfully\n");
 
 	/* Test: allocate and mmap a WB buffer (explicit IEGD_ALLOC_WB flag) */
@@ -353,9 +353,9 @@ int main()
 	alloc_args.vma_alignment = 4096;
 	alloc_args.flags = IEGD_ALLOC_WB;
 
-	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc_args);
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc_args);
 	if (ret < 0) {
-		ERR("IEGD_IOCTL_ALLOC_BO (WB) failed: %s\n", strerror(errno));
+		ERR("IEGD_IOCTL_ALLOC_GPUVM (WB) failed: %s\n", strerror(errno));
 		close(fd);
 		return 1;
 	}
@@ -367,7 +367,7 @@ int main()
 	if (wb_mapped == MAP_FAILED) {
 		ERR("mmap (WB) failed: %s\n", strerror(errno));
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
@@ -395,14 +395,14 @@ int main()
 	} else {
 		munmap(wb_mapped, BUFFER_SIZE);
 		free_args.handle = alloc_args.handle;
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 		close(fd);
 		return 1;
 	}
 
 	munmap(wb_mapped, BUFFER_SIZE);
 	free_args.handle = alloc_args.handle;
-	ioctl(fd, IEGD_IOCTL_FREE_BO, &free_args);
+	ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &free_args);
 	INFO("✓ WB buffer cleaned up successfully\n");
 
 	/* Close the device */

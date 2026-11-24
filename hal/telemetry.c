@@ -27,8 +27,8 @@
 #include "telemetry.h"
 #include <iegd.h>
 #include <oal.h>
-#include <xe_gt_regs.h>
-#include "regs/xe_display_regs.h"
+#include "regs/cmn_gt_regs.h"
+#include "regs/cmn_display_regs.h"
 #include "hal.h"
 #include "guc_pc.h"
 
@@ -44,20 +44,9 @@
  */
 static u32 iegd_ratio_to_mhz(u32 ratio) { return DIV_ROUND_CLOSEST(ratio * IEGD_FREQ_RATIO_NUM, IEGD_FREQ_RATIO_DEN); }
 
-/*
- * iegd_platform_name - Human-readable name for the bound platform.
- *
- * The driver only binds Panther Lake and Wildcat Lake (see hal/pciids.h);
- * both are a single render GT plus a media GT, so num_gts is always 2.
- * Platform identity is established at PCI probe and read from dev->platform.
- */
-static const char *iegd_platform_name(const struct iegd_device *dev)
-{
-	return dev->platform == IEGD_PLATFORM_WCL ? "Wildcat Lake" : "Panther Lake";
-}
-
-/*
+/**
  * telemetry_cache_statics - Read fuse-static caps and topology once.
+ * @dev: IEGD device structure
  *
  * RP0/RPn/RPe/RPa frequency caps and the DSS/EU geometry fuses are fixed at
  * boot and never change.  They are read a single time under one force-wake and
@@ -68,14 +57,22 @@ static const char *iegd_platform_name(const struct iegd_device *dev)
  * Reference values on PTL (0xb0b0): DSS_ENABLE=0x2d (4 DSS),
  * EU_ENABLE=0xff (8 EU/DSS) => 32 EUs.  Single-slice iGPU: the unsteered MCR
  * target is the only populated slice, so a direct read returns its fuse.
+ *
+ * Return: 0 on success (including an invalid zero RP0 read, which leaves
+ * tel_statics_valid clear so the next reader retries), or a negative error
+ * code if GT forcewake could not be acquired.
  */
-static void telemetry_cache_statics(struct iegd_device *dev)
+static int telemetry_cache_statics(struct iegd_device *dev)
 {
 	unsigned long flags = 0;
 	u32 cap = 0, rpe = 0, rpa = 0, dss_mask = 0, eu_mask = 0, rp0_ratio = 0;
 	u32 num_dss = 0, eus_per_dss = 0;
+	int ret = 0;
 
-	force_wake_get(dev, XE_GT_TYPE_MAIN);
+	ret = force_wake_get(dev, XE_GT_TYPE_MAIN);
+	if (ret) {
+		return ret;
+	}
 	cap = mmio_read32(dev->mmio_base, MTL_RP_STATE_CAP);
 	rpe = mmio_read32(dev->mmio_base, MTL_GT_RPE_FREQUENCY);
 	rpa = mmio_read32(dev->mmio_base, MTL_GT_RPA_FREQUENCY);
@@ -119,6 +116,7 @@ static void telemetry_cache_statics(struct iegd_device *dev)
 		oal_write_once(dev->tel_statics_valid, true);
 	}
 	oal_spin_unlock_irqrestore(&dev->freq_lock, flags);
+	return 0;
 }
 
 /**
@@ -134,12 +132,10 @@ int iegd_telemetry_init(struct iegd_device *dev)
 		return -EINVAL;
 	}
 
-	INFO("HAL: Telemetry platform: %s (0x%04x)\n", iegd_platform_name(dev), dev->pdev->device);
+	INFO("HAL: Telemetry platform: %s (0x%04x)\n", dev->platform_desc->name, dev->pdev->device);
 
 	/* Cache fuse-static caps and topology once; snapshot reads them cold. */
-	telemetry_cache_statics(dev);
-
-	return 0;
+	return telemetry_cache_statics(dev);
 }
 
 /**
@@ -269,7 +265,11 @@ int iegd_telemetry_read_freq_caps(struct iegd_device *dev, u32 *max_mhz, u32 *mi
 	}
 
 	if (!oal_read_once(dev->tel_statics_valid)) {
-		telemetry_cache_statics(dev);
+		int ret = telemetry_cache_statics(dev);
+
+		if (ret) {
+			return ret;
+		}
 	}
 
 	/* Read under freq_lock, the lock the cache is published under. */
@@ -304,7 +304,11 @@ int iegd_telemetry_read_topology(struct iegd_device *dev, u32 *num_dss, u32 *eus
 	}
 
 	if (!oal_read_once(dev->tel_statics_valid)) {
-		telemetry_cache_statics(dev);
+		int ret = telemetry_cache_statics(dev);
+
+		if (ret) {
+			return ret;
+		}
 	}
 
 	/* Read under freq_lock, the lock the cache is published under. */
@@ -331,12 +335,16 @@ int iegd_telemetry_read_topology(struct iegd_device *dev, u32 *num_dss, u32 *eus
 int iegd_telemetry_read_throttle_reasons(struct iegd_device *dev, u32 *reasons)
 {
 	u32 v = 0;
+	int ret = 0;
 
 	if (!dev || !reasons) {
 		return -EINVAL;
 	}
 
-	force_wake_get(dev, XE_GT_TYPE_MAIN);
+	ret = force_wake_get(dev, XE_GT_TYPE_MAIN);
+	if (ret) {
+		return ret;
+	}
 	v = mmio_read32(dev->mmio_base, GT0_PERF_LIMIT_REASONS);
 	force_wake_put(dev, XE_GT_TYPE_MAIN);
 
@@ -377,7 +385,7 @@ int iegd_telemetry_get_snapshot(struct iegd_device *dev, struct iegd_telemetry_s
 	memset(snapshot, 0, sizeof(*snapshot));
 
 	/* Platform identity (established at PCI probe; single render + media GT) */
-	strscpy(snapshot->platform_name, iegd_platform_name(dev), sizeof(snapshot->platform_name));
+	strscpy(snapshot->platform_name, dev->platform_desc->name, sizeof(snapshot->platform_name));
 	snapshot->device_id = dev->pdev->device;
 	snapshot->num_gts = 2;
 

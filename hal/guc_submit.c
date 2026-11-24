@@ -6,13 +6,15 @@
 #include "oal.h"
 #include "hal.h"
 #include "vam.h"
-#include "regs/xe_lrc_layout.h"
+#include "regs/cmn_lrc_layout.h"
 #include "exec_queue.h"
 #include "exec_internal.h"
 #include "hw_fence.h"
 #include "instructions/xe_mi_commands.h"
 #include "buffer.h"
+#include "render_buffer.h"
 #include "iegd.h"
+#include "iegd_render.h"
 #include "guc_ct.h"
 #include "hangcheck.h"
 #include "pmu/pmu.h"
@@ -64,6 +66,15 @@ static inline bool try_claim_inflight(oal_atomic_t *cnt)
 		}
 	} while (!oal_atomic_try_cmpxchg(cnt, &old, old + 1));
 	return true;
+}
+
+static bool inflight_slot_or_queue_stopped(struct iegd_exec_queue *q, bool *claimed)
+{
+	if (exec_queue_killed_or_banned_or_wedged(q)) {
+		return true;
+	}
+	*claimed = try_claim_inflight(&q->inflight_jobs);
+	return *claimed;
 }
 
 #define WQ_STATUS_ACTIVE 1
@@ -593,6 +604,11 @@ void iegd_guc_exec_context_disable(struct iegd_exec_queue *q)
 			 *      succeeded; on timeout request a GT reset so the
 			 *      stuck context is cleaned up asynchronously.
 			 */
+			/* Serialise the single-slot SCHED_DONE claim: exec-queue
+			 * teardowns now run on independent workqueue workers (render
+			 * and blitter queues concurrently), and sched_done_ctx_id
+			 * supports only one arm/wait at a time. */
+			oal_mutex_lock(&q->dev->ct.sched_done_lock);
 			set_min_preemption_timeout(q);
 			iegd_ct_arm_sched_done_capture(q->dev);
 			action[0] = XE_GUC_ACTION_SCHED_CONTEXT_MODE_SET;
@@ -616,6 +632,7 @@ void iegd_guc_exec_context_disable(struct iegd_exec_queue *q)
 					iegd_hangcheck_request_gt_reset(q->dev, "SCHED_DONE timeout on destroy");
 				}
 			}
+			oal_mutex_unlock(&q->dev->ct.sched_done_lock);
 		}
 
 		/* Deregister context from GuC */
@@ -939,14 +956,18 @@ static void init_policies(struct iegd_exec_queue *q)
  * properties and LRC descriptors, and registers the context with the GuC.
  * For parallel exec queues, also sets up the workqueue details in the
  * registration information.
+ *
+ * Return: 0 after registration is issued, or a negative GGTT invalidation
+ * error without registering the context.
  */
-static void register_exec_queue(struct iegd_exec_queue *q)
+static int register_exec_queue(struct iegd_exec_queue *q)
 {
 	struct iegd_guc_ctxt_registration_info info = {0};
 	struct iegd_device *dev = q->dev;
 	struct iegd_lrc *lrc = q->lrc;
 	void *map = NULL;
 	u32 ggtt_addr = 0;
+	int ret = 0;
 
 	oal_memset(&info, 0, sizeof(info));
 	info.context_idx = q->gctx->ctx_id;
@@ -961,13 +982,16 @@ static void register_exec_queue(struct iegd_exec_queue *q)
 	 * now so the GuC sees the correct PTE when it accesses the LRC via
 	 * hwlrca_lo/hi below.
 	 */
-	ggtt_invalidate_tlb(&dev->ggtt);
+	ret = ggtt_invalidate_tlb(&dev->ggtt);
+	if (ret) {
+		return ret;
+	}
 
 	q->registered = true;
 	if (!iegd_exec_queue_is_parallel(q)) {
 		register_context_with_guc(dev, &info);
 		init_policies(q);
-		return;
+		return 0;
 	}
 
 	ggtt_addr = iegd_lrc_parallel_ggtt_addr(lrc);
@@ -986,28 +1010,28 @@ static void register_exec_queue(struct iegd_exec_queue *q)
 
 	register_mlrc_context_with_guc(dev, q, &info);
 	init_policies(q);
+	return 0;
 }
 
 /**
- * bind_bos_to_ppgtt - Bind the buffer objects associated with a GuC job to
+ * bind_gpuvms_to_ppgtt - Bind the GPUVMs associated with a GuC job to
  * the PPGTT
- * @job: GuC job containing the buffer objects to be bound
+ * @job: GuC job containing the GPUVMs to be bound
  *
- * Iterates through the job's buffer objects and binds each one to the
- * per-file PPGTT via bind_bo_to_ppgtt(), which tracks a per-BO bind
- * refcount so concurrent jobs sharing the same BO are safe.
- * On failure, unwinds previously bound BOs.
+ * Iterates through the job's GPUVMs and binds each one to the
+ * per-file PPGTT via bind_gpuvm_to_ppgtt(). Active job pins were acquired
+ * during lookup_gpuvms(), atomically with reading each GPUVM's PPGTT VAM node.
  *
  * Returns: 0 on success, negative error code on failure
  */
-static int bind_bos_to_ppgtt(struct iegd_guc_job *job)
+static int bind_gpuvms_to_ppgtt(struct iegd_guc_job *job)
 {
 	struct iegd_file_private *iegd_priv = job->iegd_priv;
 	int i = 0;
 
-	for (i = 0; i < job->num_bos; i++) {
-		if (!bind_bo_to_ppgtt(&iegd_priv->ppgtt, job->bos[i])) {
-			ERR("GuC submit: Failed to bind BO to PPGTT\n");
+	for (i = 0; i < job->num_gpuvms; i++) {
+		if (!bind_gpuvm_to_ppgtt(&iegd_priv->render->ppgtt, job->gpuvms[i])) {
+			ERR("GuC submit: Failed to bind GPUVM to PPGTT\n");
 			goto err_bind;
 		}
 	}
@@ -1015,79 +1039,94 @@ static int bind_bos_to_ppgtt(struct iegd_guc_job *job)
 
 err_bind:
 	while (--i >= 0) {
-		unbind_bo_from_ppgtt(&iegd_priv->ppgtt, job->bos[i]);
+		unbind_gpuvm_from_ppgtt(&iegd_priv->render->ppgtt, job->gpuvms[i]);
 	}
 	return -ENOMEM;
 }
 
 /**
- * lookup_bos - Look up BOs for a GuC job and resolve batch buffer GPU addresses.
+ * lookup_gpuvms - Look up GPUVMs for a GuC job and resolve batch buffer GPU addresses.
  *
- * For every handle in args->bo_handles, looks it up in the per-file IDR,
- * acquires a reference, and stores the result in job->bos[].  For handles that
+ * For every handle in args->gpuvm_handles, looks it up in the per-file IDR,
+ * acquires a reference, and stores the result in job->gpuvms[].  For handles that
  * also appear in batch_handles[], the corresponding PPGTT address is written
  * into job->batch_addr[] in the same pass, avoiding a second scan.
  *
  * Returns: 0 on success, negative error code on failure.
  */
-static int lookup_bos(struct iegd_exec_batchbuffer *args, struct iegd_guc_job *job, const u32 *batch_handles)
+static void cleanup_gpuvms(struct iegd_gpuvm **gpuvms, u32 num_gpuvms);
+
+static int lookup_gpuvms(struct iegd_exec_batchbuffer *args, struct iegd_guc_job *job, const u32 *batch_handles)
 {
 	struct iegd_file_private *iegd_priv = job->iegd_priv;
+	struct iegd_gpuvm *gpuvm = NULL;
 	u32 *handles = NULL;
 	int i = 0;
 	int k = 0;
 	int ret = 0;
 
-	handles = (u32 *)(uintptr_t)args->bo_handles;
+	handles = (u32 *)(uintptr_t)args->gpuvm_handles;
 
-	job->bos = oal_malloc_array(args->bo_handle_count, sizeof(*job->bos));
-	if (!job->bos) {
+	job->gpuvms = (struct iegd_gpuvm **)oal_malloc_array(args->gpuvm_handle_count, sizeof(*job->gpuvms));
+	if (!job->gpuvms) {
 		return -ENOMEM;
 	}
 
-	for (i = 0; i < args->bo_handle_count; i++) {
-		job->bos[i] =
-			iegd_idr_find_and_get(&iegd_priv->ppgtt.idr, handles[i], offsetof(struct iegd_buffer_object, refcount));
-		if (!job->bos[i]) {
-			ERR("GuC submit: Invalid or dying BO handle %u\n", handles[i]);
+	for (i = 0; i < args->gpuvm_handle_count; i++) {
+		gpuvm = iegd_idr_find_and_get(&iegd_priv->gpuvm_idr, handles[i], offsetof(struct iegd_gpuvm, refcount));
+		job->gpuvms[i] = gpuvm;
+		if (!gpuvm) {
+			ERR("GuC submit: Invalid or dying GPUVM handle %u\n", handles[i]);
 			ret = -ENOENT;
 			goto err_find;
 		}
 
-		/* If this BO is also a batch buffer, record its GPU address now. */
+		oal_mutex_lock(&gpuvm->render->bind_lock);
+		if (!gpuvm->render->ppgtt_vam_node) {
+			oal_mutex_unlock(&gpuvm->render->bind_lock);
+			ERR("GuC submit: GPUVM handle %u does not have valid PPGTT node\n", handles[i]);
+			iegd_gpuvm_put(gpuvm);
+			job->gpuvms[i] = NULL;
+			ret = -EINVAL;
+			goto err_find;
+		}
+		gpuvm->render->active_job_bind_count++;
+
+		/* Pin the node before releasing bind_lock so BIND_GPUVM cannot free it. */
 		for (k = 0; k < args->num_batchbuffers; k++) {
 			if (handles[i] == batch_handles[k]) {
-				job->batch_addr[k] = job->bos[i]->ppgtt_vam_node->addr;
+				job->batch_addr[k] = iegd_render_gpuvm_gpu_addr(gpuvm);
 			}
 		}
+		oal_mutex_unlock(&gpuvm->render->bind_lock);
 	}
 
-	job->num_bos = args->bo_handle_count;
+	job->num_gpuvms = args->gpuvm_handle_count;
 	return 0;
 
 err_find:
-	while (--i >= 0) {
-		iegd_buffer_object_put(job->bos[i]);
-	}
-	oal_free(job->bos);
+	cleanup_gpuvms(job->gpuvms, i);
+	oal_free((void *)job->gpuvms);
 	return ret;
 }
 
 /**
- * cleanup_bos - Clean up the buffer objects associated with a GuC job by
- * releasing their references
- * bos: Array of buffer objects to be cleaned up
- * num_bos: Number of buffer objects in the array
- * Iterates through the array of buffer objects and releases the reference
- * for each non-NULL buffer object using iegd_buffer_object_put.
+ * cleanup_gpuvms - Drop job pins and object references
+ * @gpuvms: Array of GPUVMs being released
+ * @num_gpuvms: Number of entries in @gpuvms
  */
-static void cleanup_bos(struct iegd_buffer_object **bos, u32 num_bos)
+static void cleanup_gpuvms(struct iegd_gpuvm **gpuvms, u32 num_gpuvms)
 {
 	int i = 0;
 
-	for (i = 0; i < num_bos; i++) {
-		if (bos[i]) {
-			iegd_buffer_object_put(bos[i]);
+	for (i = 0; i < num_gpuvms; i++) {
+		if (gpuvms[i]) {
+			oal_mutex_lock(&gpuvms[i]->render->bind_lock);
+			if (!OAL_WARN_ON(gpuvms[i]->render->active_job_bind_count <= 0)) {
+				gpuvms[i]->render->active_job_bind_count--;
+			}
+			oal_mutex_unlock(&gpuvms[i]->render->bind_lock);
+			iegd_gpuvm_put(gpuvms[i]);
 		}
 	}
 }
@@ -1096,22 +1135,21 @@ static void cleanup_bos(struct iegd_buffer_object **bos, u32 num_bos)
  * cleanup_job - Clean up a GuC job after GPU execution completes
  * @job: GuC job to be cleaned up
  *
- * Decrements the PPGTT bind refcount for each BO via unbind_bo_from_ppgtt();
- * the actual GPU page table teardown only happens when the last job referencing
- * a BO unbinds it. Then drops the BO object references and frees the job.
+ * Releases the aggregate PPGTT references, then drops the job-pin counts and
+ * GPUVM object references before freeing the job.
  */
 static void cleanup_job(struct iegd_guc_job *job)
 {
 	struct iegd_file_private *iegd_priv = job->iegd_priv;
 	int i = 0;
 
-	for (i = 0; i < job->num_bos; i++) {
-		if (job->bos[i]) {
-			unbind_bo_from_ppgtt(&iegd_priv->ppgtt, job->bos[i]);
+	for (i = 0; i < job->num_gpuvms; i++) {
+		if (job->gpuvms[i]) {
+			unbind_gpuvm_from_ppgtt(&iegd_priv->render->ppgtt, job->gpuvms[i]);
 		}
 	}
-	cleanup_bos(job->bos, job->num_bos);
-	oal_free(job->bos);
+	cleanup_gpuvms(job->gpuvms, job->num_gpuvms);
+	oal_free((void *)job->gpuvms);
 	oal_free(job);
 }
 
@@ -1140,7 +1178,7 @@ static void job_fence_cb(struct iegd_hw_fence_cb *cb)
  * @work: Work item embedded in the iegd_guc_job
  *
  * Workqueue callback scheduled by job_fence_cb() when the hardware fence
- * fires.  Drops the fence reference and then unbinds BOs, drops context
+ * fires.  Drops the fence reference and then unbinds GPUVMs, drops context
  * references, and frees the job.
  */
 static void handle_job_completed(oal_work_t *work)
@@ -1155,23 +1193,6 @@ static void handle_job_completed(oal_work_t *work)
 	file_priv_put(iegd_priv);
 }
 
-/**
- * iegd_guc_exec_batchbuffer - Submit a batchbuffer to the GuC for execution
- * @q: Exec queue on which the batchbuffer is to be executed
- * @iegd_priv: Per-file private data for batchbuffer execution
- * @args: Batchbuffer execution arguments containing the batch_handles array
- *        (kernel buffer of u32 BO handles, one per batchbuffer),
- *        bo_handles (kernel buffer of BOs to bind for this job), and other
- *        submission metadata.  All arrays are pre-validated by the IAL.
- *
- * Prepares a GuC job, looks up buffer objects, binds them to the PPGTT,
- * emits the job to the ring, and submits it to the GuC.  Returns immediately
- * after submission; GPU completion is signaled via MI_USER_INTERRUPT which
- * triggers iegd_hw_fence_irq_run(), firing job_fence_cb() to schedule
- * cleanup_job() on a workqueue.
- *
- * Returns: 0 on success, negative error code on failure
- */
 /**
  * exec_batchbuffer_check_state - Gate submission against device/queue state
  * @q: target exec queue
@@ -1190,6 +1211,22 @@ static void handle_job_completed(oal_work_t *work)
  *
  * Return: 0 if submission may proceed, negative errno otherwise.
  */
+
+/* __weak fallbacks for iegd_wait_on_fence()/wait_for_fences(): used when
+ * IEGD_ENABLE_OPENGL_FEATURES=0, mirroring the display_dp_get_ops()/
+ * display_hdmi_get_ops() and iegd_sysfs_init()/fini() pattern. The strong
+ * definitions live in guc_fence_wait.c. */
+int __weak iegd_wait_on_fence(struct iegd_device *dev, u32 seqno_global_handle, u32 seqno_value, s64 timeout_ns,
+							  const char *who)
+{
+	return 0;
+}
+
+int __weak wait_for_fences(struct iegd_exec_queue *q, struct iegd_exec_batchbuffer *args)
+{
+	return args->num_fences ? -EOPNOTSUPP : 0;
+}
+
 static int exec_batchbuffer_check_state(struct iegd_exec_queue *q)
 {
 	int ret = 0;
@@ -1221,15 +1258,40 @@ static int exec_batchbuffer_check_state(struct iegd_exec_queue *q)
 	return 0;
 }
 
+/**
+ * iegd_guc_exec_batchbuffer - Submit a batchbuffer to the GuC for execution
+ * @q: Exec queue on which the batchbuffer is to be executed
+ * @iegd_priv: Per-file private data for batchbuffer execution
+ * @args: Batchbuffer execution arguments containing the batch_handles array
+ *        (kernel buffer of u32 GPUVM handles, one per batchbuffer),
+ *        gpuvm_handles (kernel buffer of GPUVMs to bind for this job), and other
+ *        submission metadata.  All arrays are pre-validated by the IAL.
+ *
+ * Prepares a GuC job, looks up GPUVMs, binds them to the PPGTT,
+ * emits the job to the ring, and submits it to the GuC.  Returns immediately
+ * after submission; GPU completion is signaled via MI_USER_INTERRUPT which
+ * triggers iegd_hw_fence_irq_run(), firing job_fence_cb() to schedule
+ * handle_job_completed() on a workqueue.
+ *
+ * Returns: 0 on success, negative error code on failure
+ */
 int iegd_guc_exec_batchbuffer(struct iegd_exec_queue *q, struct iegd_file_private *iegd_priv,
 							  struct iegd_exec_batchbuffer *args)
 {
 	const struct iegd_ring_ops *ops = iegd_ring_ops_get(q->engine_class);
 	struct iegd_guc_job *job = NULL;
 	u32 *batch_handles = NULL;
+	bool inflight_claimed = false;
 	int ret = 0;
 
 	ret = exec_batchbuffer_check_state(q);
+	if (ret) {
+		return ret;
+	}
+
+	/* Block on the CPU until every client in-fence producer has completed,
+	 * before allocating the job or claiming a ring slot. */
+	ret = wait_for_fences(q, args);
 	if (ret) {
 		return ret;
 	}
@@ -1243,12 +1305,12 @@ int iegd_guc_exec_batchbuffer(struct iegd_exec_queue *q, struct iegd_file_privat
 
 	job->q = q;
 	job->iegd_priv = iegd_priv;
-	ret = lookup_bos(args, job, batch_handles);
+	ret = lookup_gpuvms(args, job, batch_handles);
 	if (ret) {
 		goto err_lookup;
 	}
 
-	ret = bind_bos_to_ppgtt(job);
+	ret = bind_gpuvms_to_ppgtt(job);
 	if (ret) {
 		goto err_bind;
 	}
@@ -1269,14 +1331,19 @@ int iegd_guc_exec_batchbuffer(struct iegd_exec_queue *q, struct iegd_file_privat
 	 * only if below the limit.  On completion, job_fence_cb() decrements
 	 * and wakes us.
 	 */
-	ret = oal_wait_event_interruptible(q->inflight_wq, try_claim_inflight(&q->inflight_jobs));
+	ret = oal_wait_event_interruptible(q->inflight_wq, inflight_slot_or_queue_stopped(q, &inflight_claimed));
 	if (ret) {
 		/* Propagate the actual errno (-ERESTARTSYS) so the ioctl layer
 		 * can restart the syscall or return -EINTR as appropriate.
 		 */
-		iegd_hw_fence_put(job->fence);
+		oal_free(job->fence);
 		cleanup_job(job);
 		return ret;
+	}
+	if (!inflight_claimed) {
+		oal_free(job->fence);
+		cleanup_job(job);
+		return -ECANCELED;
 	}
 
 	/*
@@ -1290,14 +1357,30 @@ int iegd_guc_exec_batchbuffer(struct iegd_exec_queue *q, struct iegd_file_privat
 	 * keeping it under submit_lock guarantees ring commands are ordered
 	 * by seqno, which iegd_hw_fence_irq_run() relies on.
 	 *
-	 * Fence alloc, BO lookup, and PPGTT bind are intentionally left
+	 * Fence alloc, GPUVM lookup, and PPGTT bind are intentionally left
 	 * outside the lock because they may sleep and do not touch per-queue
 	 * state.
 	 */
 	oal_mutex_lock(&q->submit_lock);
+	if (exec_queue_killed_or_banned_or_wedged(q)) {
+		oal_mutex_unlock(&q->submit_lock);
+		oal_atomic_dec(&q->inflight_jobs);
+		oal_wake_up(&q->inflight_wq);
+		oal_free(job->fence);
+		cleanup_job(job);
+		return -ECANCELED;
+	}
 
 	if (!q->registered) {
-		register_exec_queue(q);
+		ret = register_exec_queue(q);
+		if (ret) {
+			oal_mutex_unlock(&q->submit_lock);
+			oal_atomic_dec(&q->inflight_jobs);
+			oal_wake_up(&q->inflight_wq);
+			oal_free(job->fence);
+			cleanup_job(job);
+			return ret;
+		}
 	}
 
 	/*
@@ -1307,6 +1390,9 @@ int iegd_guc_exec_batchbuffer(struct iegd_exec_queue *q, struct iegd_file_privat
 	 */
 	iegd_hw_fence_init(job->fence, &q->lrc->fence_ctx);
 	job->seqno = job->fence->seqno;
+	/* Wire the user seqno page: fence_signal_locked will write seqno here
+	 * when the job completes, enabling zero-syscall busy checks in iris. */
+	job->fence->user_seqno_va = q->seqno_kva;
 	/*
 	 * Read args->seqno here, before arming the fence or submitting.
 	 * Once iegd_hw_fence_add_callback() or submit_exec_queue() is called,
@@ -1356,14 +1442,14 @@ int iegd_guc_exec_batchbuffer(struct iegd_exec_queue *q, struct iegd_file_privat
 
 err_fence:
 	/*
-	 * bind_bos_to_ppgtt succeeded; undo PPGTT bindings and free all
+	 * bind_gpuvms_to_ppgtt succeeded; undo PPGTT bindings and free all
 	 * resources via cleanup_job() before returning the error.
 	 */
 	cleanup_job(job);
 	return ret;
 err_bind:
-	cleanup_bos(job->bos, job->num_bos);
-	oal_free(job->bos);
+	cleanup_gpuvms(job->gpuvms, job->num_gpuvms);
+	oal_free((void *)job->gpuvms);
 err_lookup:
 	oal_free(job);
 	return ret;
@@ -1400,12 +1486,17 @@ err_lookup:
  *
  * Queues that were banned (the hang culprit) are skipped — their fences were
  * already cancelled with -ECANCELED by ban_and_recover().
+ *
+ * Return: 0 on success, or a negative GGTT invalidation error. On error,
+ * replay stops before submitting the affected queue; the caller must fail
+ * recovery rather than resume normal submissions.
  */
-void iegd_guc_replay_inflight(struct iegd_device *dev)
+int iegd_guc_replay_inflight(struct iegd_device *dev)
 {
 	struct iegd_exec_queue *q = NULL;
 	int id = 0;
 	int replayed = 0;
+	int ret = 0;
 
 	/*
 	 * Iterate the IDR using the same lock-drop pattern as
@@ -1489,7 +1580,12 @@ void iegd_guc_replay_inflight(struct iegd_device *dev)
 				 * where emit_job() is skipped and submit_exec_queue()
 				 * is called directly.
 				 */
-				register_exec_queue(q);
+				ret = register_exec_queue(q);
+				if (ret) {
+					oal_mutex_unlock(&q->submit_lock);
+					iegd_exec_queue_put(q);
+					return ret;
+				}
 				submit_exec_queue(q);
 
 				/*
@@ -1512,6 +1608,7 @@ void iegd_guc_replay_inflight(struct iegd_device *dev)
 	if (replayed) {
 		INFO("iegd: GT reset recovery: replayed %d in-flight exec queue(s)\n", replayed);
 	}
+	return 0;
 }
 
 /**
@@ -1532,7 +1629,7 @@ int iegd_guc_submit_init(struct iegd_guc *guc)
 	}
 
 	/*
-	 * WQ_MEM_RECLAIM: completion may free pinned BO pages on a reclaim
+	 * WQ_MEM_RECLAIM: completion may free pinned GPUVM pages on a reclaim
 	 *                 path, so the worker must be runnable under memory
 	 *                 pressure.
 	 * WQ_UNBOUND:     any available CPU can pick up the worker (no CPU

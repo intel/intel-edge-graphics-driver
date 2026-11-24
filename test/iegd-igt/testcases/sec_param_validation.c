@@ -5,14 +5,14 @@
 
 /**
  * @file sec_param_validation.c
- * @brief Security parameter validation for ALLOC_BO.
+ * @brief Security parameter validation for ALLOC_GPUVM.
  *
  * @par Subtest Inventory
  * | ## | Pri | Subtest Function Name                                        | Verifies                               |
  * |----|-----|--------------------------------------------------------------|----------------------------------------|
- * | 01 | P2  | subtest_alloc_bo_zero_size                                   | size=0 -> EINVAL                       |
- * | 02 | P2  | subtest_alloc_bo_bad_alignment                               | non-pow2 align -> EINVAL               |
- * | 03 | P2  | subtest_alloc_bo_unknown_flags                               | unknown flags -> EINVAL                |
+ * | 01 | P2  | subtest_01_alloc_gpuvm_zero_size                             | size=0 -> EINVAL                       |
+ * | 02 | P2  | subtest_02_alloc_gpuvm_bad_alignment                         | non-pow2 align -> EINVAL               |
+ * | 03 | P2  | subtest_03_alloc_gpuvm_unknown_flags                         | unknown flags -> EINVAL                |
  */
 
 #include "iegd_igt_core.h"
@@ -55,20 +55,20 @@ static int ioctl_expect_errno(unsigned long request, void *arg, int *out_errno)
 }
 
 /* ------------------------------------------------------------------ */
-/* ALLOC_BO parameter validation                                        */
+/* ALLOC_GPUVM parameter validation                                        */
 /* ------------------------------------------------------------------ */
 
 /**
- * @brief ALLOC_BO with size=0 must return EINVAL.
+ * @brief ALLOC_GPUVM with size=0 must return EINVAL.
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_alloc_bo_zero_size(void)
+static int subtest_01_alloc_gpuvm_zero_size(void)
 {
-	struct iegd_alloc_bo bo = {.size = 0, .vma_alignment = 0, .flags = 0};
+	struct iegd_alloc_gpuvm gpuvm = {.size = 0, .vma_alignment = 0, .flags = 0};
 	int obs_errno = 0;
 	int ret = 0;
 
-	ret = ioctl_expect_errno(IEGD_IOCTL_ALLOC_BO, &bo, &obs_errno);
+	ret = ioctl_expect_errno(IEGD_IOCTL_ALLOC_GPUVM, &gpuvm, &obs_errno);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
 		return ret;
 	}
@@ -76,26 +76,26 @@ static int subtest_alloc_bo_zero_size(void)
 	IEGD_IGT_ASSERT_EQ(obs_errno, EINVAL, "expected EINVAL for size=0, got errno=%d (%s)", obs_errno,
 					   IEGD_STRERR(obs_errno));
 
-	iegd_igt_info("ALLOC_BO correctly rejected size=0 with EINVAL");
+	iegd_igt_info("ALLOC_GPUVM correctly rejected size=0 with EINVAL");
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
 /**
- * @brief ALLOC_BO with non-power-of-two vma_alignment must return EINVAL.
+ * @brief ALLOC_GPUVM with non-power-of-two vma_alignment must return EINVAL.
  *
  * The PPGTT allocator requires power-of-two alignment.  Non-power-of-two
  * values must be caught before the allocation path is entered.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_alloc_bo_bad_alignment(void)
+static int subtest_02_alloc_gpuvm_bad_alignment(void)
 {
 	/* 3 is not a power of two */
-	struct iegd_alloc_bo bo = {.size = 4096, .vma_alignment = 3, .flags = 0};
+	struct iegd_alloc_gpuvm gpuvm = {.size = 4096, .vma_alignment = 3, .flags = 0};
 	int obs_errno = 0;
 	int ret = 0;
 
-	ret = ioctl_expect_errno(IEGD_IOCTL_ALLOC_BO, &bo, &obs_errno);
+	ret = ioctl_expect_errno(IEGD_IOCTL_ALLOC_GPUVM, &gpuvm, &obs_errno);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
 		return ret;
 	}
@@ -105,25 +105,25 @@ static int subtest_alloc_bo_bad_alignment(void)
 					   "got errno=%d (%s)",
 					   obs_errno, IEGD_STRERR(obs_errno));
 
-	iegd_igt_info("ALLOC_BO correctly rejected non-power-of-two alignment=3 with EINVAL");
+	iegd_igt_info("ALLOC_GPUVM correctly rejected non-power-of-two alignment=3 with EINVAL");
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
 /**
- * @brief ALLOC_BO with unknown flags must return EINVAL.
+ * @brief ALLOC_GPUVM with unknown flags must return EINVAL.
  *
  * Only IEGD_ALLOC_WB (bit 0) is currently defined.  Unknown flag bits
  * must be rejected to prevent silent misinterpretation of future flags.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_alloc_bo_unknown_flags(void)
+static int subtest_03_alloc_gpuvm_unknown_flags(void)
 {
-	struct iegd_alloc_bo bo = {.size = 4096, .vma_alignment = 0, .flags = 0xDEADBEEFU};
+	struct iegd_alloc_gpuvm gpuvm = {.size = 4096, .vma_alignment = 0, .flags = 0xDEADBEEFU};
 	int obs_errno = 0;
 	int ret = 0;
 
-	ret = ioctl_expect_errno(IEGD_IOCTL_ALLOC_BO, &bo, &obs_errno);
+	ret = ioctl_expect_errno(IEGD_IOCTL_ALLOC_GPUVM, &gpuvm, &obs_errno);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
 		return ret;
 	}
@@ -131,7 +131,7 @@ static int subtest_alloc_bo_unknown_flags(void)
 	IEGD_IGT_ASSERT_EQ(obs_errno, EINVAL, "expected EINVAL for flags=0xDEADBEEF, got errno=%d (%s)", obs_errno,
 					   IEGD_STRERR(obs_errno));
 
-	iegd_igt_info("ALLOC_BO correctly rejected unknown flags=0xDEADBEEF with EINVAL");
+	iegd_igt_info("ALLOC_GPUVM correctly rejected unknown flags=0xDEADBEEF with EINVAL");
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
@@ -143,19 +143,19 @@ int main(int argc, char **argv)
 {
 	static const struct iegd_igt_subtest subtests[3] = {
 		{
-			.name = "alloc-bo-zero-size",
-			.description = "ALLOC_BO size=0 must return EINVAL",
-			.run = subtest_alloc_bo_zero_size,
+			.name = "subtest_01_alloc_gpuvm_zero_size",
+			.description = "ALLOC_GPUVM size=0 must return EINVAL",
+			.run = subtest_01_alloc_gpuvm_zero_size,
 		},
 		{
-			.name = "alloc-bo-bad-alignment",
-			.description = "ALLOC_BO non-power-of-two vma_alignment must return EINVAL",
-			.run = subtest_alloc_bo_bad_alignment,
+			.name = "subtest_02_alloc_gpuvm_bad_alignment",
+			.description = "ALLOC_GPUVM non-power-of-two vma_alignment must return EINVAL",
+			.run = subtest_02_alloc_gpuvm_bad_alignment,
 		},
 		{
-			.name = "alloc-bo-unknown-flags",
-			.description = "ALLOC_BO unknown flag bits must return EINVAL",
-			.run = subtest_alloc_bo_unknown_flags,
+			.name = "subtest_03_alloc_gpuvm_unknown_flags",
+			.description = "ALLOC_GPUVM unknown flag bits must return EINVAL",
+			.run = subtest_03_alloc_gpuvm_unknown_flags,
 		},
 	};
 

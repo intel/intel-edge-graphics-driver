@@ -18,9 +18,9 @@
 #include "hw_engine.h"
 #include "hw_fence.h"
 #include "iegd.h"
-#include <xe_engine_regs.h>
-#include "regs/xe_guc_regs.h"
-#include "regs/xe_irq_regs.h"
+#include "regs/cmn_engine_regs.h"
+#include "regs/cmn_guc_regs.h"
+#include "regs/cmn_irq_regs.h"
 
 #ifndef _MASKED_BIT_ENABLE
 #define MASKED_BIT_ENABLE(x) (((x) << 16) | (x))
@@ -181,8 +181,13 @@ int iegd_hw_engines_init(struct iegd_device *dev)
 		IEGD_ENGINE_CLASS_BLITTER,
 	};
 	int i = 0;
+	int ret = 0;
 
-	force_wake_get(dev, XE_GT_TYPE_MAIN);
+	ret = force_wake_get(dev, XE_GT_TYPE_MAIN);
+	if (ret) {
+		ERR("HWE: failed to acquire forcewake\n");
+		return ret;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(engine_classes); i++) {
 		dev->hw_engines[engine_classes[i]] = iegd_hw_engine_create(dev, engine_classes[i]);
@@ -220,12 +225,20 @@ void iegd_hw_engines_fini(struct iegd_device *dev)
  *
  * Unlike iegd_hw_engines_init(), this does NOT allocate or rebind any
  * memory — it only re-issues the MMIO programming.
+ *
+ * Return: 0 on success, or a negative error code if GT forcewake could not
+ * be acquired.
  */
-void iegd_hw_engines_restart(struct iegd_device *dev)
+int iegd_hw_engines_restart(struct iegd_device *dev)
 {
 	int i = 0;
+	int ret = 0;
 
-	force_wake_get(dev, XE_GT_TYPE_MAIN);
+	ret = force_wake_get(dev, XE_GT_TYPE_MAIN);
+	if (ret) {
+		ERR("HWE: failed to acquire forcewake for restart\n");
+		return ret;
+	}
 
 	for (i = 0; i < IEGD_ENGINE_CLASS_MAX; i++) {
 		if (dev->hw_engines[i]) {
@@ -234,15 +247,21 @@ void iegd_hw_engines_restart(struct iegd_device *dev)
 	}
 
 	force_wake_put(dev, XE_GT_TYPE_MAIN);
+	return 0;
 }
 
 /**
  * @brief Reset a specific engine domain via GDRST.
+ * @param dev IEGD device.
+ * @param engine_mmio_base MMIO base of the engine to reset.
+ * @param gdrst_domain GDRST domain bit(s) covering the engine.
  *
- * Uses the two-step sequence:
- * 1. Request engine ready-to-reset via RING_RESET_CTL
- * 2. Trigger domain reset via GDRST
- * 3. Wait for HW to ack
+ * Holds GT forcewake and uses the three-step sequence:
+ * 1. Request engine ready-to-reset via RING_RESET_CTL (warns if not ready)
+ * 2. Trigger the domain reset via GDRST and wait for HW to ack
+ * 3. Clear the reset request
+ *
+ * @return 0 on success, a forcewake error, or -EIO if GDRST does not ack.
  */
 int iegd_engine_reset(struct iegd_device *dev, u32 engine_mmio_base, u32 gdrst_domain)
 {
@@ -250,7 +269,10 @@ int iegd_engine_reset(struct iegd_device *dev, u32 engine_mmio_base, u32 gdrst_d
 	u32 val = 0;
 	int ret = 0;
 
-	force_wake_get(dev, XE_GT_TYPE_MAIN);
+	ret = force_wake_get(dev, XE_GT_TYPE_MAIN);
+	if (ret) {
+		return ret;
+	}
 
 	/* Step 1: Request ready-to-reset */
 	val = mmio_read32(dev->mmio_base, XE_REG(RING_RESET_CTL(engine_mmio_base)));
@@ -304,9 +326,14 @@ put_fw:
 
 /**
  * @brief Full GT reset via GDRST.
+ * @param dev IEGD device.
  *
- * Resets the entire GT including all engines. Used on module unload
- * to ensure clean HW state for the next driver load.
+ * Resets the entire GT including all engines. Used on render teardown
+ * (module unload) to leave clean HW state for the next driver load, and by
+ * the GT-reset and wedge-recovery workers to re-establish a known GT baseline
+ * before bring-up.
+ *
+ * @return 0 on success, a forcewake error, or -EIO if GDRST does not ack.
  */
 int iegd_gt_reset(struct iegd_device *dev)
 {
@@ -316,7 +343,10 @@ int iegd_gt_reset(struct iegd_device *dev)
 
 	oal_info("iegd: issuing full GT reset\n");
 
-	force_wake_get(dev, XE_GT_TYPE_MAIN);
+	ret = force_wake_get(dev, XE_GT_TYPE_MAIN);
+	if (ret) {
+		return ret;
+	}
 
 	mmio_write32(dev->mmio_base, GDRST, GRDOM_FULL);
 

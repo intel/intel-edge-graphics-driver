@@ -15,7 +15,7 @@ LIBDIR :=
 SUBDIRS := display-test
 
 # Test programs to build in this directory
-PROGRAMS := iegd_info_test iegd_mode_test iegd_mmap_test iegd_mem_stress_test iegd_bb_sdi iegd_bb_blit iegd_mm_benchmark iegd_render_test iegd_3d_primitive multi-thread-bouncing-ball-cpu iegd_parallel_submit_test iegd_buffer_sharing iegd_prism iegd_tile_test iegd_3dcube iegd_hangcheck_test iegd_telemetry_test iegd_telemetry_app
+PROGRAMS := iegd_info_test iegd_mmap_test iegd_mem_stress_test iegd_bb_sdi iegd_bb_blit iegd_mm_benchmark iegd_render_test iegd_3d_primitive multi-thread-bouncing-ball-cpu iegd_parallel_submit_test iegd_buffer_sharing iegd_prism iegd_tile_test iegd_3dcube iegd_hangcheck_test iegd_telemetry_test iegd_telemetry_app
 
 # Set the object directory
 OBJDIR := obj
@@ -25,11 +25,6 @@ all: $(PROGRAMS) subdirs
 
 # Rule to build iegd_info_test
 iegd_info_test: $(OBJDIR)/iegd_info_test.o
-	@echo "Linking $@..."
-	@$(CC) $(DBG_FLAGS) $(CFLAGS) -o $@ $< $(LIBS)
-
-# Rule to build iegd_mode_test
-iegd_mode_test: $(OBJDIR)/iegd_mode_test.o
 	@echo "Linking $@..."
 	@$(CC) $(DBG_FLAGS) $(CFLAGS) -o $@ $< $(LIBS)
 
@@ -105,10 +100,11 @@ iegd_prism: $(OBJDIR)/iegd_prism.o
 	@$(CC) $(DBG_FLAGS) $(CFLAGS) -pthread -o $@ $< $(LIBS) -lrt -lm
 
 # Rule to build iegd_3dcube (textured rotating 3D cube with depth buffer)
+$(OBJDIR)/iegd_3dcube.o: CFLAGS += -pthread
 $(OBJDIR)/iegd_3dcube.o: iegd_3dcube.c iegd_tiles_helper.h iegd_prism_client.h stb_image.h
 iegd_3dcube: $(OBJDIR)/iegd_3dcube.o
 	@echo "Linking $@..."
-	@$(CC) $(DBG_FLAGS) $(CFLAGS) -o $@ $< $(LIBS) -lrt -lm
+	@$(CC) $(DBG_FLAGS) $(CFLAGS) -pthread -o $@ $< $(LIBS) -lrt -lm
 
 # Rule to build iegd_hangcheck_test (hangcheck/recovery scenario suite)
 iegd_hangcheck_test: $(OBJDIR)/iegd_hangcheck_test.o

@@ -14,9 +14,9 @@
  * @par Subtest Inventory
  * | ## | Pri | Subtest Function Name                             | Verifies                              |
  * |----|-----|---------------------------------------------------|---------------------------------------|
- * | 01 | P2  | subtest_01_noinit_get_display_info_einval         | no active display -> EINVAL           |
+ * | 01 | P2  | subtest_01_noinit_display_list_empty               | no active display -> empty display list |
  * | 02 | P1  | subtest_02_loadtime_proto_bringup                 | load params bring displays up         |
- * | 03 | P2  | subtest_03_loadtime_pipe_sweep                    | pipes 0-3 program+validate            |
+ * | 03 | P2  | subtest_03_loadtime_pipe_sweep                    | all platform-supported pipes validate |
  * | 04 | P1  | subtest_04_loadtime_resolution_sweep              | every supported mode validates        |
  * | 05 | P1  | subtest_05_loadtime_fb_tiling_sweep               | fb_tiling {0,1,2} reflected           |
  * | 06 | P1  | subtest_06_loadtime_refresh_fallback              | unsupported refresh falls back safely |
@@ -30,7 +30,7 @@
  * | 14 | P2  | subtest_14_loadtime_invalid_refresh_param_clamp   | fb_tiling re-applied                  |
  * | 15 | P1  | subtest_15_loadtime_flip_basic                    | one flip; vblank seq advances         |
  * | 16 | P2  | subtest_16_loadtime_flip_pending                  | pending flip contract and recovery    |
- * | 17 | P2  | subtest_17_loadtime_free_in_use                   | free a scanned-out BO: no UAF         |
+ * | 17 | P2  | subtest_17_loadtime_free_in_use                   | free a scanned-out GPUVM: no UAF         |
  * | 18 | P2  | subtest_18_loadtime_present_pipeline              | 300 flips; exact vblank completion    |
  * | 19 | P2  | subtest_19_loadtime_buf_exhaustion                | scanout rejection and recovery        |
  * | 20 | P2  | subtest_20_loadtime_multi_fd_ownership            | non-owner fds denied scanout (EACCES) |
@@ -61,6 +61,8 @@
  * and iegd_tiling_to_tilemode() for the render-and-present workload below. */
 #include "build_render_bb.h"
 #include "iegd_tiles_helper.h"
+
+#define IEGD_WCL_PIPE_COUNT 3U
 
 #include <errno.h>
 #include <fcntl.h>
@@ -233,7 +235,7 @@ static int loadtime_validate(const struct iegd_igt_display *d, u32 w, u32 h, u32
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, -1);
 		return ret;
 	}
-	probe = ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info);
+	probe = iegd_igt_get_first_display(fd, &info);
 	probe_errno = errno;
 	if (probe != 0) {
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
@@ -245,7 +247,7 @@ static int loadtime_validate(const struct iegd_igt_display *d, u32 w, u32 h, u32
 				d->name, d->port, w, h, pipe, fb_tiling, refresh);
 		}
 		if (probe_errno == ENOTTY) {
-			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_GET_DISPLAY_INFO");
+			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_GET_DISPLAY_LIST");
 		}
 		IEGD_IGT_SKIP("%s port %u load-time config did not bring up a display (errno=%d)", d->name, d->port,
 					  probe_errno);
@@ -298,7 +300,7 @@ static int bringup_declared_loadtime(const struct iegd_igt_display *d, int *fd)
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, -1);
 		return ret;
 	}
-	if (ioctl(*fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info) < 0) {
+	if (iegd_igt_get_first_display(*fd, &info) < 0) {
 		int e = errno;
 
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, *fd);
@@ -308,7 +310,7 @@ static int bringup_declared_loadtime(const struct iegd_igt_display *d, int *fd)
 								 "%s port %u declared connected but did not bring up", d->name, d->port);
 		}
 		if (e == ENOTTY) {
-			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_GET_DISPLAY_INFO");
+			IEGD_IGT_SKIP("device does not expose IEGD_IOCTL_GET_DISPLAY_LIST");
 		}
 		IEGD_IGT_SKIP("%s port %u load-time config did not bring up a display (errno=%d)", d->name, d->port, e);
 	}
@@ -348,14 +350,14 @@ static int scn_exhaust(int fd) { return iegd_igt_scn_buf_exhaustion(fd, STRESS_E
 
 /* Non-owner probe: a private fd must be denied scanout allocation (EACCES)
  * and PAGE_FLIP (EACCES or EINVAL). Tracks allocation denials, incorrect
- * allowances, PAGE_FLIP errors, and FREE_BO failures. */
+ * allowances, PAGE_FLIP errors, and CLOSE_GPUVM failures. */
 struct nonowner_probe
 {
-	int denied_alloc;	  /* ALLOC_BO(SCANOUT) returned EACCES */
-	int allowed_alloc;	  /* ALLOC_BO(SCANOUT) wrongly succeeded */
-	int denied_flip;	  /* PAGE_FLIP rejected as non-owner */
-	int free_bo_failures; /* FREE_BO failed after successful ALLOC_BO */
-	int unexpected_errno; /* any other errno from ALLOC_BO */
+	int denied_alloc;		 /* ALLOC_GPUVM(SCANOUT) returned EACCES */
+	int allowed_alloc;		 /* ALLOC_GPUVM(SCANOUT) wrongly succeeded */
+	int denied_flip;		 /* PAGE_FLIP rejected as non-owner */
+	int free_gpuvm_failures; /* CLOSE_GPUVM failed after successful ALLOC_GPUVM */
+	int unexpected_errno;	 /* any other errno from ALLOC_GPUVM */
 };
 
 static void *probe_worker(void *arg)
@@ -368,13 +370,13 @@ static void *probe_worker(void *arg)
 		return NULL;
 	}
 	for (int k = 0; k < MULTIFD_PROBE_ATTEMPTS; k++) {
-		struct iegd_alloc_bo alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
-		int alloc_ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc);
+		struct iegd_alloc_gpuvm alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
+		int alloc_ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc);
 
 		if (alloc_ret == 0) {
-			/* Wrongly allowed a scanout BO; also test PAGE_FLIP rejection. */
-			struct iegd_page_flip flip = {.pad = 0, .handle = alloc.handle};
-			struct iegd_bo_handle boh = {.handle = alloc.handle};
+			/* Wrongly allowed a scanout GPUVM; also test PAGE_FLIP rejection. */
+			struct iegd_page_flip flip = {.flags = 0, .handle = alloc.handle};
+			struct iegd_close_gpuvm boh = {.handle = alloc.handle};
 
 			p->allowed_alloc++;
 			/* Non-owner PAGE_FLIP should fail (EACCES or EINVAL for non-owner). */
@@ -387,9 +389,9 @@ static void *probe_worker(void *arg)
 			} else {
 				p->denied_flip++;
 			}
-			/* Attempt cleanup: FREE_BO should succeed (it's the owner's BO). */
-			if (ioctl(fd, IEGD_IOCTL_FREE_BO, &boh) < 0) {
-				p->free_bo_failures++;
+			/* Attempt cleanup: CLOSE_GPUVM should succeed (it's the owner's GPUVM). */
+			if (ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh) < 0) {
+				p->free_gpuvm_failures++;
 			}
 		} else if (errno == EACCES) {
 			p->denied_alloc++;
@@ -406,7 +408,7 @@ static int assert_owner_responsive(int fd)
 {
 	struct iegd_display_info info = {0};
 
-	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info) < 0) {
+	if (iegd_igt_get_first_display(fd, &info) < 0) {
 		IEGD_IGT_FAIL("display unresponsive after stress (GET_DISPLAY_INFO errno=%d: %s)", errno, IEGD_STRERR(errno));
 	}
 	return iegd_igt_scn_flip_storm(fd, 1);
@@ -433,7 +435,7 @@ static int assert_driver_responsive(void)
 /* Read active geometry; returns 0 or -errno. */
 static int read_info(int fd, struct iegd_display_info *info)
 {
-	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, info) < 0) {
+	if (iegd_igt_get_first_display(fd, info) < 0) {
 		return -errno;
 	}
 	return 0;
@@ -487,19 +489,31 @@ static int emit_precedence(int res)
  * loading); only proto and refresh are pre-clamped/substituted before
  * display_hw_init() runs and can genuinely bring a display up.
  *
- * require_display: when true, "no active display" is a FAIL, not an
- * accepted outcome. Use this for params known to be pre-substituted
- * (proto, fb_tiling) where a display is structurally guaranteed to come
- * up; leave false for params with no substitution path
- * (width/height/port/pipe), where demanding a display would fail every
- * real invocation.
+ * expect: which outcomes are accepted.
+ *   DISPLAY_REQUIRED  — "no active display" is a FAIL. Use for params known
+ *                       to be pre-substituted (proto, fb_tiling) where a
+ *                       display is structurally guaranteed to come up.
+ *   DISPLAY_OPTIONAL  — either outcome is accepted. Use for params with no
+ *                       substitution path where a display may or may not
+ *                       come up (width/height), so demanding one would fail
+ *                       every real invocation.
+ *   DISPLAY_FORBIDDEN — any active display is a FAIL. Use for params that
+ *                       must always be rejected (port/pipe), so a value that
+ *                       aliases to a valid one (e.g. narrowed to u8 before
+ *                       validation) is caught.
  *
  * expected_tiling: when not TILING_DONT_CARE, also requires the resulting
  * display's reported tiling to equal this value — for params (fb_tiling)
  * whose clamp target is a specific known value, not just "some" fallback.
  */
 #define TILING_DONT_CARE 0xFFFFFFFFU
-static int loadtime_bad_param(const struct iegd_igt_display_cfg *cfg, const char *what, int require_display,
+enum display_expect
+{
+	DISPLAY_OPTIONAL,
+	DISPLAY_REQUIRED,
+	DISPLAY_FORBIDDEN,
+};
+static int loadtime_bad_param(const struct iegd_igt_display_cfg *cfg, const char *what, enum display_expect expect,
 							  u32 expected_tiling)
 {
 	struct iegd_info info = {0};
@@ -518,14 +532,20 @@ static int loadtime_bad_param(const struct iegd_igt_display_cfg *cfg, const char
 		res = IEGD_IGT_RESULT_FAIL;
 		goto out;
 	}
-	display_ret = ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &dinfo);
+	display_ret = iegd_igt_get_first_display(fd, &dinfo);
 	if (display_ret == 0 && !iegd_igt_is_supported_mode(&dinfo)) {
 		iegd_igt_warn("%s produced an unsupported active mode %ux%u — bogus param leaked", what, dinfo.width,
 					  dinfo.height);
 		res = IEGD_IGT_RESULT_FAIL;
 		goto out;
 	}
-	if (display_ret != 0 && require_display) {
+	if (display_ret == 0 && expect == DISPLAY_FORBIDDEN) {
+		iegd_igt_warn("%s: expected the param to be rejected, but display %s came up at %ux%u", what,
+					  dinfo.display_name, dinfo.width, dinfo.height);
+		res = IEGD_IGT_RESULT_FAIL;
+		goto out;
+	}
+	if (display_ret != 0 && expect == DISPLAY_REQUIRED) {
 		iegd_igt_warn("%s: expected a substituted fallback mode, but no active display came up (errno=%d)", what,
 					  errno);
 		res = IEGD_IGT_RESULT_FAIL;
@@ -612,7 +632,7 @@ static int measure_flip_hz(int fd, double *hz_out)
 	}
 	clock_gettime(CLOCK_MONOTONIC, &t1);
 	if (iegd_igt_flip_state_cleanup(fd, &state) != IEGD_IGT_RESULT_SUCCESS) {
-		IEGD_IGT_FAIL("FREE_BO failed on a scanout BO that should have been idle after flip timing");
+		IEGD_IGT_FAIL("CLOSE_GPUVM failed on a scanout GPUVM that should have been idle after flip timing");
 	}
 	elapsed = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
 	if (elapsed <= 0.0) {
@@ -671,11 +691,11 @@ struct ownership_race_ctx
 
 static pthread_barrier_t g_ownership_race_barrier;
 
-/* Open a fresh fd, wait at the barrier, then race ALLOC_BO(SCANOUT). */
+/* Open a fresh fd, wait at the barrier, then race ALLOC_GPUVM(SCANOUT). */
 static void *ownership_race_worker(void *arg)
 {
 	struct ownership_race_ctx *ctx = arg;
-	struct iegd_alloc_bo alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
+	struct iegd_alloc_gpuvm alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
 
 	ctx->fd = iegd_igt_open_device();
 	if (ctx->fd < 0) {
@@ -684,7 +704,7 @@ static void *ownership_race_worker(void *arg)
 		return NULL;
 	}
 	pthread_barrier_wait(&g_ownership_race_barrier);
-	ctx->alloc_ret = ioctl(ctx->fd, IEGD_IOCTL_ALLOC_BO, &alloc);
+	ctx->alloc_ret = ioctl(ctx->fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc);
 	ctx->alloc_errno = errno;
 	ctx->handle = alloc.handle;
 	return NULL;
@@ -695,9 +715,9 @@ static void *ownership_race_worker(void *arg)
 static int render_and_present(int fd)
 {
 	struct iegd_display_info info = {0};
-	struct iegd_alloc_bo src_bo = {0};
-	struct iegd_alloc_bo dst_bo = {0};
-	struct iegd_alloc_bo bb_bo = {0};
+	struct iegd_alloc_gpuvm src_gpuvm = {0};
+	struct iegd_alloc_gpuvm dst_gpuvm = {0};
+	struct iegd_alloc_gpuvm bb_gpuvm = {0};
 	void *src_map = NULL;
 	void *bb_map = NULL;
 	struct iegd_exec_queue_create cargs = {.engine_class = IEGD_ENGINE_CLASS_RENDER, .num_batchbuffers = 1};
@@ -705,31 +725,31 @@ static int render_and_present(int fd)
 	struct iegd_wait_seqno wait_args = {0};
 	struct iegd_page_flip_wait wb = {.pipe = 0, .flags = IEGD_PAGE_FLIP_QUERY, .sequence = 0};
 	struct iegd_page_flip flip = {0};
-	u32 bo_handles[3] = {0};
+	u32 gpuvm_handles[3] = {0};
 	u32 src_stride = 0;
 	u32 src_size = 0;
 	int res = IEGD_IGT_RESULT_FAIL;
 	int queue_created = 0;
 
-	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info) < 0) {
+	if (iegd_igt_get_first_display(fd, &info) < 0) {
 		return IEGD_IGT_RESULT_SKIP;
 	}
 	src_stride = info.width * BYTES_PER_PIXEL;
 	src_size = src_stride * info.height;
 
-	dst_bo.size = info.stride * info.height;
-	dst_bo.vma_alignment = 65536;
-	dst_bo.flags = IEGD_ALLOC_SCANOUT;
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &dst_bo) < 0) {
+	dst_gpuvm.size = info.stride * info.height;
+	dst_gpuvm.vma_alignment = 65536;
+	dst_gpuvm.flags = IEGD_ALLOC_SCANOUT;
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &dst_gpuvm) < 0) {
 		return IEGD_IGT_RESULT_SKIP;
 	}
-	src_bo.size = src_size;
-	src_bo.vma_alignment = 65536;
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &src_bo) < 0) {
+	src_gpuvm.size = src_size;
+	src_gpuvm.vma_alignment = 65536;
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &src_gpuvm) < 0) {
 		res = IEGD_IGT_RESULT_SKIP;
 		goto free_dst;
 	}
-	src_map = mmap(NULL, src_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)src_bo.handle);
+	src_map = mmap(NULL, src_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)src_gpuvm.handle);
 	if (src_map == MAP_FAILED) {
 		res = IEGD_IGT_RESULT_SKIP;
 		goto free_src;
@@ -741,13 +761,13 @@ static int render_and_present(int fd)
 	}
 	munmap(src_map, src_size);
 
-	bb_bo.size = 16U * 1024U;
-	bb_bo.vma_alignment = 4096;
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &bb_bo) < 0) {
+	bb_gpuvm.size = 16U * 1024U;
+	bb_gpuvm.vma_alignment = 4096;
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &bb_gpuvm) < 0) {
 		res = IEGD_IGT_RESULT_SKIP;
 		goto free_src;
 	}
-	bb_map = mmap(NULL, bb_bo.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)bb_bo.handle);
+	bb_map = mmap(NULL, bb_gpuvm.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)bb_gpuvm.handle);
 	if (bb_map == MAP_FAILED) {
 		res = IEGD_IGT_RESULT_SKIP;
 		goto free_bb;
@@ -758,34 +778,34 @@ static int render_and_present(int fd)
 										  .stride = src_stride,
 										  .format = SURFACEFORMAT_B8G8R8A8_UNORM,
 										  .tiling = TILEMODE_LINEAR,
-										  .gpu_addr = src_bo.gpu_addr};
+										  .gpu_addr = src_gpuvm.gpu_addr};
 		struct render_surface dst_surf = {.width = info.width,
 										  .height = info.height,
 										  .stride = info.stride,
 										  .format = SURFACEFORMAT_B8G8R8A8_UNORM,
 										  .tiling = iegd_tiling_to_tilemode(info.tiling),
-										  .gpu_addr = dst_bo.gpu_addr};
+										  .gpu_addr = dst_gpuvm.gpu_addr};
 		struct render_rect full = {.x = 0, .y = 0, .w = info.width, .h = info.height};
 
 		/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
-		memset(bb_map, 0, bb_bo.size);
-		render_build_batch((uint32_t *)bb_map, bb_bo.gpu_addr, RENDER_MODE_COPY, &src_surf, &full, &dst_surf, &full);
+		memset(bb_map, 0, bb_gpuvm.size);
+		render_build_batch((uint32_t *)bb_map, bb_gpuvm.gpu_addr, RENDER_MODE_COPY, &src_surf, &full, &dst_surf, &full);
 	}
-	munmap(bb_map, bb_bo.size);
+	munmap(bb_map, bb_gpuvm.size);
 
 	if (iegd_igt_exec_queue_create(fd, &cargs) != IEGD_IGT_RESULT_SUCCESS) {
 		res = IEGD_IGT_RESULT_SKIP;
 		goto free_bb;
 	}
 	queue_created = 1;
-	bo_handles[0] = bb_bo.handle;
-	bo_handles[1] = src_bo.handle;
-	bo_handles[2] = dst_bo.handle;
-	exec.batch_handles = (u64)(uintptr_t)&bb_bo.handle;
+	gpuvm_handles[0] = bb_gpuvm.handle;
+	gpuvm_handles[1] = src_gpuvm.handle;
+	gpuvm_handles[2] = dst_gpuvm.handle;
+	exec.batch_handles = (u64)(uintptr_t)&bb_gpuvm.handle;
 	exec.num_batchbuffers = 1;
 	exec.exec_queue_id = cargs.exec_queue_id;
-	exec.bo_handles = (u64)(uintptr_t)bo_handles;
-	exec.bo_handle_count = 3;
+	exec.gpuvm_handles = (u64)(uintptr_t)gpuvm_handles;
+	exec.gpuvm_handle_count = 3;
 	if (iegd_igt_exec_batchbuffer(fd, &exec) != IEGD_IGT_RESULT_SUCCESS || exec.seqno == 0) {
 		iegd_igt_warn("render_and_present: render_copy submit failed or returned seqno==0");
 		goto free_bb;
@@ -804,7 +824,7 @@ static int render_and_present(int fd)
 		goto free_bb;
 	}
 	wb.flags = 0;
-	flip.handle = dst_bo.handle;
+	flip.handle = dst_gpuvm.handle;
 	if (ioctl(fd, IEGD_IOCTL_PAGE_FLIP, &flip) < 0) {
 		iegd_igt_warn("render_and_present: PAGE_FLIP of rendered surface failed (errno=%d: %s)", errno,
 					  IEGD_STRERR(errno));
@@ -820,34 +840,34 @@ static int render_and_present(int fd)
 	res = IEGD_IGT_RESULT_SUCCESS;
 
 free_bb: {
-	struct iegd_bo_handle boh = {.handle = bb_bo.handle};
+	struct iegd_close_gpuvm boh = {.handle = bb_gpuvm.handle};
 
 	if (queue_created) {
 		(void)iegd_igt_exec_queue_destroy(fd, cargs.exec_queue_id);
 	}
-	(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &boh);
+	(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 }
 free_src: {
-	struct iegd_bo_handle boh = {.handle = src_bo.handle};
+	struct iegd_close_gpuvm boh = {.handle = src_gpuvm.handle};
 
-	(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &boh);
+	(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 }
 free_dst: {
-	struct iegd_bo_handle boh = {.handle = dst_bo.handle};
+	struct iegd_close_gpuvm boh = {.handle = dst_gpuvm.handle};
 
-	(void)ioctl(fd, IEGD_IOCTL_FREE_BO, &boh);
+	(void)ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 }
 	return res;
 }
 
 /**
- * @brief Confirms GET_DISPLAY_INFO returns EINVAL when no display is active.
+ * @brief Confirms no display is reported when no display is active.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
-static int subtest_01_noinit_get_display_info_einval(void)
+static int subtest_01_noinit_display_list_empty(void)
 {
-	struct iegd_display_info info = {0};
+	struct iegd_display_list list = {0};
 	int result = IEGD_IGT_RESULT_FAIL;
 	int fd = -1;
 	int ret = 0;
@@ -863,25 +883,23 @@ static int subtest_01_noinit_get_display_info_einval(void)
 		result = IEGD_IGT_RESULT_SKIP;
 		goto restore;
 	}
-	ret = ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info);
+	ret = iegd_igt_get_display_list(fd, &list);
 	saved_errno = errno;
 	iegd_igt_close_device(fd);
-	if (ret == 0) {
-		iegd_igt_warn("GET_DISPLAY_INFO succeeded with no active display (%ux%u) — expected EINVAL", info.width,
-					  info.height);
+	if (ret == 0 && list.count == 0) {
+		iegd_igt_info("GET_DISPLAY_LIST correctly returned no active displays");
+		result = IEGD_IGT_RESULT_SUCCESS;
+	} else if (ret == 0) {
+		iegd_igt_warn("GET_DISPLAY_LIST returned %u display(s) with no active display expected", list.count);
 		result = IEGD_IGT_RESULT_FAIL;
 	} else if (saved_errno == ENOTTY) {
 		result = IEGD_IGT_RESULT_SKIP;
-	} else if (saved_errno == EINVAL) {
-		iegd_igt_info("GET_DISPLAY_INFO correctly returned EINVAL with no active display");
-		result = IEGD_IGT_RESULT_SUCCESS;
 	} else {
-		iegd_igt_warn("GET_DISPLAY_INFO returned errno=%d (%s); expected EINVAL", saved_errno,
-					  IEGD_STRERR(saved_errno));
+		iegd_igt_warn("GET_DISPLAY_LIST returned errno=%d (%s)", saved_errno, IEGD_STRERR(saved_errno));
 		result = IEGD_IGT_RESULT_FAIL;
 	}
 restore:
-	record_case_result("subtest_01_noinit_get_display_info_einval", "port=99", result);
+	record_case_result("subtest_01_noinit_display_list_empty", "port=99", result);
 	restore_default_module();
 	return result;
 }
@@ -913,22 +931,46 @@ static int subtest_02_loadtime_proto_bringup(void)
 }
 
 /**
- * @brief Confirms every declared display comes up at each supported pipe (0-3).
+ * @brief Confirms every declared display comes up on each pipe implemented by the platform.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
 static int subtest_03_loadtime_pipe_sweep(void)
 {
 	struct iegd_igt_display displays[IEGD_IGT_MAX_DISPLAYS];
+	struct iegd_info device_info = {0};
 	int proto = iegd_igt_connected_displays(displays, IEGD_IGT_MAX_DISPLAYS);
 	int status = IEGD_IGT_RESULT_SKIP;
+	int fd = -1;
+	u32 pipe_count = IEGD_MAX_PIPE + 1;
 	char case_name[64] = {0};
 
 	if (proto < 1) {
 		IEGD_IGT_SKIP("no display to sweep pipes on");
 	}
+	fd = iegd_igt_open_device();
+	if (fd < 0) {
+		IEGD_IGT_SKIP("IEGD device unavailable for platform detection (errno=%d: %s)", errno, IEGD_STRERR(errno));
+	}
+	if (ioctl(fd, IEGD_IOCTL_GET_INFO, &device_info) != 0) {
+		int saved_errno = errno;
+		iegd_igt_close_device(fd);
+		IEGD_IGT_FAIL("IEGD_IOCTL_GET_INFO failed for pipe sweep (errno=%d: %s)", saved_errno,
+					  IEGD_STRERR(saved_errno));
+	}
+	iegd_igt_close_device(fd);
+	if (device_info.vendor_id != 0x8086U) {
+		IEGD_IGT_FAIL("unexpected vendor ID 0x%04x during pipe sweep", device_info.vendor_id);
+	}
+
+	/* WCL (0xFD80/0xFD81) implements pipes A-C; pipe D is absent. */
+	if (device_info.device_id == 0xFD80U || device_info.device_id == 0xFD81U) {
+		pipe_count = IEGD_WCL_PIPE_COUNT;
+	}
+	iegd_igt_info("pipe sweep: device=0x%04x, testing pipes 0-%u", device_info.device_id, pipe_count - 1);
+
 	for (int i = 0; i < proto; i++) {
-		for (u32 pipe = 0; pipe <= IEGD_MAX_PIPE; pipe++) {
+		for (u32 pipe = 0; pipe < pipe_count; pipe++) {
 			int pipe_result = loadtime_validate(&displays[i], 1920, 1080, pipe, 2, 60, 0);
 
 			status = fold(status, pipe_result);
@@ -1063,7 +1105,7 @@ static int subtest_07_loadtime_invalid_width_param_clamp(void)
 
 		/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
 		(void)snprintf(what, sizeof(what), "invalid width=%u height=%u", widths[i], cfg.height);
-		status = fold(status, loadtime_bad_param(&cfg, what, 0, TILING_DONT_CARE));
+		status = fold(status, loadtime_bad_param(&cfg, what, DISPLAY_OPTIONAL, TILING_DONT_CARE));
 	}
 	return emit_bad_param(status);
 }
@@ -1097,15 +1139,17 @@ static int subtest_08_loadtime_invalid_height_param_clamp(void)
 
 		/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
 		(void)snprintf(what, sizeof(what), "invalid width=%u height=%u", cfg.width, heights[i]);
-		status = fold(status, loadtime_bad_param(&cfg, what, 0, TILING_DONT_CARE));
+		status = fold(status, loadtime_bad_param(&cfg, what, DISPLAY_OPTIONAL, TILING_DONT_CARE));
 	}
 	return emit_bad_param(status);
 }
 
 /**
- * @brief Confirms an out-of-range port clamps/rejects without a bogus mode
- *        leaking through, and the driver stays responsive: the immediate
- *        boundary (IEGD_MAX_PORT+1) and a value wildly out of range.
+ * @brief Confirms an out-of-range port is rejected (no display comes up) and
+ *        the driver stays responsive: the immediate
+ *        boundary (IEGD_MAX_PORT+1), a value wildly out of range, and
+ *        256 + the connected port, which would alias to that port (and bring
+ *        a display up) if the value were narrowed to u8 before validation.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
@@ -1113,12 +1157,13 @@ static int subtest_09_loadtime_invalid_port_param_clamp(void)
 {
 	struct iegd_igt_display displays[IEGD_IGT_MAX_DISPLAYS];
 	int proto = iegd_igt_connected_displays(displays, IEGD_IGT_MAX_DISPLAYS);
-	static const u32 ports[] = {IEGD_MAX_PORT + 1, 99}; /* immediate boundary, wildly out of range */
 	int status = IEGD_IGT_RESULT_SKIP;
 
 	if (proto < 1) {
 		IEGD_IGT_SKIP("no display to bring up");
 	}
+	/* immediate boundary, wildly out of range, u8-alias of the connected port */
+	const u32 ports[] = {IEGD_MAX_PORT + 1, 99, 256U + displays[0].port};
 	for (size_t i = 0; i < sizeof(ports) / sizeof(ports[0]); i++) {
 		const struct iegd_igt_display *connected_display = &displays[0];
 		struct iegd_igt_display_cfg cfg = {.width = 1920,
@@ -1132,7 +1177,7 @@ static int subtest_09_loadtime_invalid_port_param_clamp(void)
 
 		/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
 		(void)snprintf(what, sizeof(what), "invalid port=%u", ports[i]);
-		status = fold(status, loadtime_bad_param(&cfg, what, 0, TILING_DONT_CARE));
+		status = fold(status, loadtime_bad_param(&cfg, what, DISPLAY_FORBIDDEN, TILING_DONT_CARE));
 	}
 	return emit_bad_param(status);
 }
@@ -1167,15 +1212,16 @@ static int subtest_10_loadtime_invalid_fb_tiling_param_clamp(void)
 
 		/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
 		(void)snprintf(what, sizeof(what), "invalid fb_tiling=%u", tilings[i]);
-		status = fold(status, loadtime_bad_param(&cfg, what, 1, IEGD_TILING_4));
+		status = fold(status, loadtime_bad_param(&cfg, what, DISPLAY_REQUIRED, IEGD_TILING_4));
 	}
 	return emit_bad_param(status);
 }
 
 /**
- * @brief Confirms an out-of-range pipe clamps/rejects and the driver stays
- *        responsive: the immediate boundary (IEGD_MAX_PIPE+1) and a value
- *        wildly out of range.
+ * @brief Confirms an out-of-range pipe is rejected (no display comes up) and
+ *        the driver stays responsive: the immediate boundary (IEGD_MAX_PIPE+1), a value
+ *        wildly out of range, and 256, which would alias to pipe 0 if the
+ *        value were narrowed to u8 before validation.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
@@ -1183,8 +1229,8 @@ static int subtest_11_loadtime_bad_pipe_param(void)
 {
 	struct iegd_igt_display displays[IEGD_IGT_MAX_DISPLAYS];
 	int proto = iegd_igt_connected_displays(displays, IEGD_IGT_MAX_DISPLAYS);
-	/* IEGD_MAX_PIPE+1: the immediate boundary; wildly out of range. */
-	static const u32 pipes[] = {IEGD_MAX_PIPE + 1, 99};
+	/* IEGD_MAX_PIPE+1: the immediate boundary; wildly out of range; u8-alias of pipe 0. */
+	static const u32 pipes[] = {IEGD_MAX_PIPE + 1, 99, 256};
 	int status = IEGD_IGT_RESULT_SKIP;
 
 	if (proto < 1) {
@@ -1203,7 +1249,7 @@ static int subtest_11_loadtime_bad_pipe_param(void)
 
 		/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
 		(void)snprintf(what, sizeof(what), "invalid pipe=%u", pipes[i]);
-		status = fold(status, loadtime_bad_param(&cfg, what, 0, TILING_DONT_CARE));
+		status = fold(status, loadtime_bad_param(&cfg, what, DISPLAY_FORBIDDEN, TILING_DONT_CARE));
 	}
 	return emit_bad_param(status);
 }
@@ -1242,7 +1288,7 @@ static int subtest_12_loadtime_bad_proto_param(void)
 
 		/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
 		(void)snprintf(what, sizeof(what), "invalid proto=%u", protos[i]);
-		status = fold(status, loadtime_bad_param(&cfg, what, 1, TILING_DONT_CARE));
+		status = fold(status, loadtime_bad_param(&cfg, what, DISPLAY_REQUIRED, TILING_DONT_CARE));
 	}
 	return emit_bad_param(status);
 }
@@ -1288,7 +1334,7 @@ static int subtest_13_loadtime_unsupported_resolution(void)
 
 			/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
 			(void)snprintf(what, sizeof(what), "unsupported mode %ux%u on port %u", cfg.width, cfg.height, cfg.port);
-			status = fold(status, loadtime_bad_param(&cfg, what, 0, TILING_DONT_CARE));
+			status = fold(status, loadtime_bad_param(&cfg, what, DISPLAY_OPTIONAL, TILING_DONT_CARE));
 		}
 	}
 	return emit_bad_param(status);
@@ -1323,9 +1369,9 @@ static int subtest_14_loadtime_invalid_refresh_param_clamp(void)
 
 		/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
 		(void)snprintf(what, sizeof(what), "invalid refresh=%u", refreshes[i]);
-		/* require_display=1: the driver clamps unsupported refresh to 60 and
+		/* DISPLAY_REQUIRED: the driver clamps unsupported refresh to 60 and
 		 * continues init, so a display must come up — catches refresh-clamp regressions. */
-		status = fold(status, loadtime_bad_param(&cfg, what, 1, TILING_DONT_CARE));
+		status = fold(status, loadtime_bad_param(&cfg, what, DISPLAY_REQUIRED, TILING_DONT_CARE));
 	}
 	return emit_bad_param(status);
 }
@@ -1347,8 +1393,8 @@ static int subtest_15_loadtime_flip_basic(void) { return run_over_displays(scn_f
 static int subtest_16_loadtime_flip_pending(void) { return run_over_displays(iegd_igt_scn_flip_pending); }
 
 /**
- * @brief Confirms a live load-time scanout BO can be freed safely and replaced
- *        by a new BO, without a use-after-free or display-pipeline failure.
+ * @brief Confirms a live load-time scanout GPUVM can be freed safely and replaced
+ *        by a new GPUVM, without a use-after-free or display-pipeline failure.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
@@ -1435,7 +1481,7 @@ static int subtest_20_loadtime_multi_fd_ownership(void)
 		denied_alloc += probe[i].denied_alloc;
 		allowed_alloc += probe[i].allowed_alloc;
 		denied_flip += probe[i].denied_flip;
-		free_failures += probe[i].free_bo_failures;
+		free_failures += probe[i].free_gpuvm_failures;
 		if (probe[i].unexpected_errno != 0 && unexpected == 0) {
 			unexpected = probe[i].unexpected_errno;
 		}
@@ -1454,28 +1500,28 @@ static int subtest_20_loadtime_multi_fd_ownership(void)
 	{
 		int new_fd = iegd_igt_open_device();
 		int rival_fd = -1;
-		struct iegd_alloc_bo alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
-		struct iegd_alloc_bo rival_alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
-		struct iegd_bo_handle boh = {.handle = 0};
+		struct iegd_alloc_gpuvm alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
+		struct iegd_alloc_gpuvm rival_alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
+		struct iegd_close_gpuvm boh = {.handle = 0};
 		int rival_ret = 0;
 		int rival_errno = 0;
 
 		if (new_fd >= 0) {
-			if (ioctl(new_fd, IEGD_IOCTL_ALLOC_BO, &alloc) == 0) {
-				iegd_igt_info("ownership handoff: new fd became owner and allocated scanout BO");
+			if (ioctl(new_fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc) == 0) {
+				iegd_igt_info("ownership handoff: new fd became owner and allocated scanout GPUVM");
 				boh.handle = alloc.handle;
-				(void)ioctl(new_fd, IEGD_IOCTL_FREE_BO, &boh);
+				(void)ioctl(new_fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 				handoff_r = IEGD_IGT_RESULT_SUCCESS;
 
 				/* A rival fd must still be denied: only one owner after handoff. */
 				rival_fd = iegd_igt_open_device();
 				if (rival_fd >= 0) {
-					rival_ret = ioctl(rival_fd, IEGD_IOCTL_ALLOC_BO, &rival_alloc);
+					rival_ret = ioctl(rival_fd, IEGD_IOCTL_ALLOC_GPUVM, &rival_alloc);
 					rival_errno = errno;
 					if (rival_ret == 0) {
 						iegd_igt_warn("rival fd wrongly became a second owner after handoff");
 						boh.handle = rival_alloc.handle;
-						(void)ioctl(rival_fd, IEGD_IOCTL_FREE_BO, &boh);
+						(void)ioctl(rival_fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 						handoff_r = IEGD_IGT_RESULT_FAIL;
 					} else if (rival_errno == EACCES) {
 						iegd_igt_info("rival fd correctly denied ownership (single owner enforced)");
@@ -1514,9 +1560,10 @@ static int subtest_20_loadtime_multi_fd_ownership(void)
 	}
 	IEGD_IGT_ASSERT_EQ(allowed_alloc, 0, "%d non-owner scanout allocations wrongly succeeded (ownership not enforced)",
 					   allowed_alloc);
-	IEGD_IGT_ASSERT_EQ(free_failures, 0, "%d worker FREE_BO calls failed after successful ALLOC_BO", free_failures);
+	IEGD_IGT_ASSERT_EQ(free_failures, 0, "%d worker CLOSE_GPUVM calls failed after successful ALLOC_GPUVM",
+					   free_failures);
 	IEGD_IGT_ASSERT_EQ(unexpected, 0, "non-owner alloc returned unexpected errno=%d (expected EACCES)", unexpected);
-	IEGD_IGT_ASSERT(denied_alloc > 0, "no non-owner ALLOC_BO attempts were denied — ownership not exercised");
+	IEGD_IGT_ASSERT(denied_alloc > 0, "no non-owner ALLOC_GPUVM attempts were denied — ownership not exercised");
 	return IEGD_IGT_RESULT_SUCCESS;
 }
 
@@ -1532,8 +1579,8 @@ static int subtest_21_loadtime_unload_pending_flip(void)
 {
 	struct iegd_igt_display displays[IEGD_IGT_MAX_DISPLAYS];
 	int count = iegd_igt_connected_displays(displays, IEGD_IGT_MAX_DISPLAYS);
-	struct iegd_alloc_bo alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
-	struct iegd_page_flip flip = {.pad = 0};
+	struct iegd_alloc_gpuvm alloc = {.size = 0, .vma_alignment = 0, .flags = IEGD_ALLOC_SCANOUT};
+	struct iegd_page_flip flip = {.flags = 0};
 	struct iegd_page_flip_wait wb_query = {.pipe = 0, .flags = IEGD_PAGE_FLIP_QUERY, .sequence = 0};
 	struct timespec t0 = {0};
 	struct timespec t1 = {0};
@@ -1550,11 +1597,11 @@ static int subtest_21_loadtime_unload_pending_flip(void)
 	if (r != IEGD_IGT_RESULT_SUCCESS) {
 		return r;
 	}
-	if (ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc) < 0) {
+	if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc) < 0) {
 		int e = errno;
 
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
-		IEGD_IGT_SKIP("could not allocate scanout BO for pending flip (errno=%d: %s)", e, IEGD_STRERR(e));
+		IEGD_IGT_SKIP("could not allocate scanout GPUVM for pending flip (errno=%d: %s)", e, IEGD_STRERR(e));
 	}
 
 	/* Capture initial completed sequence number. */
@@ -1666,7 +1713,7 @@ static int subtest_22_loadtime_load_unload_soak(void)
 				iegd_igt_warn("soak cycle %u: GET_INFO failed after load (errno=%d: %s)", cycle_index + 1, errno,
 							  IEGD_STRERR(errno));
 				cycle_result = IEGD_IGT_RESULT_FAIL;
-			} else if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &info) != 0) {
+			} else if (iegd_igt_get_first_display(fd, &info) != 0) {
 				iegd_igt_warn("soak cycle %u: GET_DISPLAY_INFO failed (errno=%d: %s)", cycle_index + 1, errno,
 							  IEGD_STRERR(errno));
 				cycle_result = IEGD_IGT_RESULT_FAIL;
@@ -1900,7 +1947,7 @@ static int subtest_25_loadtime_edid_auto_mode_matrix(void)
 		}
 		wait_for_device_node();
 		device_fd = iegd_igt_open_device();
-		if (device_fd >= 0 && ioctl(device_fd, IEGD_IOCTL_GET_DISPLAY_INFO, &display_info) == 0 &&
+		if (device_fd >= 0 && iegd_igt_get_first_display(device_fd, &display_info) == 0 &&
 			iegd_igt_is_supported_mode(&display_info)) {
 			default_result = iegd_igt_display_validate(device_fd, NULL);
 			if (default_result == IEGD_IGT_RESULT_SUCCESS) {
@@ -1954,7 +2001,7 @@ static int subtest_25_loadtime_edid_auto_mode_matrix(void)
 		}
 		if (ioctl(device_fd, IEGD_IOCTL_GET_INFO, &driver_info) != 0 || driver_info.vendor_id != 0x8086U) {
 			iegd_igt_warn("EDID case %zu (%ux%u): GET_INFO failed", case_index + 1, cfg.width, cfg.height);
-		} else if (ioctl(device_fd, IEGD_IOCTL_GET_DISPLAY_INFO, &display_info) != 0) {
+		} else if (iegd_igt_get_first_display(device_fd, &display_info) != 0) {
 			iegd_igt_warn("EDID case %zu (%ux%u): GET_DISPLAY_INFO failed (errno=%d: %s)", case_index + 1, cfg.width,
 						  cfg.height, errno, IEGD_STRERR(errno));
 		} else if (!iegd_igt_is_supported_mode(&display_info)) {
@@ -2013,7 +2060,7 @@ static int subtest_26_loadtime_undeclared_proto(void)
 			/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
 			(void)snprintf(what, sizeof(what), "undeclared proto=%u (%s) port=%u", proto, iegd_igt_proto_name(proto),
 						   displays[d].port);
-			status = fold(status, loadtime_bad_param(&cfg, what, 0, TILING_DONT_CARE));
+			status = fold(status, loadtime_bad_param(&cfg, what, DISPLAY_OPTIONAL, TILING_DONT_CARE));
 		}
 	}
 	return emit_bad_param(status);
@@ -2097,10 +2144,10 @@ static int subtest_28_loadtime_ownership_race(void)
 
 	for (int i = 0; i < 2; i++) {
 		if (racers[i].alloc_ret == 0) {
-			struct iegd_bo_handle boh = {.handle = racers[i].handle};
+			struct iegd_close_gpuvm boh = {.handle = racers[i].handle};
 
 			winners++;
-			(void)ioctl(racers[i].fd, IEGD_IOCTL_FREE_BO, &boh);
+			(void)ioctl(racers[i].fd, IEGD_IOCTL_CLOSE_GPUVM, &boh);
 		} else if (racers[i].alloc_errno != EACCES) {
 			iegd_igt_warn("ownership race: racer %d got unexpected errno=%d (expected EACCES)", i,
 						  racers[i].alloc_errno);
@@ -2119,9 +2166,9 @@ static int subtest_28_loadtime_ownership_race(void)
 int main(int argc, char **argv)
 {
 	static const struct iegd_igt_subtest subtests[] = {
-		{.name = "subtest_01_noinit_get_display_info_einval",
-		 .description = "no active display -> GET_DISPLAY_INFO returns EINVAL",
-		 .run = subtest_01_noinit_get_display_info_einval},
+		{.name = "subtest_01_noinit_display_list_empty",
+		 .description = "no active display -> GET_DISPLAY_LIST returns no entries",
+		 .run = subtest_01_noinit_display_list_empty},
 		{.name = "subtest_02_loadtime_proto_bringup",
 		 .description = "load params bring each declared display up and validate",
 		 .run = subtest_02_loadtime_proto_bringup},
@@ -2168,7 +2215,7 @@ int main(int argc, char **argv)
 		 .description = "pending flip returns 0 or EBUSY; follow-up flip recovers",
 		 .run = subtest_16_loadtime_flip_pending},
 		{.name = "subtest_17_loadtime_free_in_use",
-		 .description = "free a scanned-out BO: no use-after-free",
+		 .description = "free a scanned-out GPUVM: no use-after-free",
 		 .run = subtest_17_loadtime_free_in_use},
 		{.name = "subtest_18_loadtime_present_pipeline",
 		 .description = "300 flips with exact vblank completion and clean scanout teardown",

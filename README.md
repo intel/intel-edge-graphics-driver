@@ -10,8 +10,10 @@ used as the reference implementation.
 
 ## Supported Hardware
 
-IEGD currently supports Panther Lake (PTL) and Wildcat Lake (WCL) integrated
-GPUs. Supported PCI device matching is defined in `ial/iegd_pci.c`.
+IEGD currently supports Panther Lake (PTL), Wildcat Lake (WCL), and Tiger Lake
+(TGL) integrated GPUs. Tiger Lake is display-only: GPU rendering is available
+on PTL and WCL only. Supported PCI device matching is defined in
+`ial/iegd_pci.c`.
 
 ## Build
 
@@ -29,13 +31,27 @@ header package, set `KDIR`:
 KDIR=/path/to/kernel/headers make -j$(nproc)
 ```
 
+The driver features (platforms, DP, HDMI, EDID, rendering, sysfs controls) are
+selected with Kconfig. The first build generates `.config` from `defconfig`
+using the kernel's `scripts/kconfig/conf` tool from `KDIR`; if that tool is not
+available, seed the configuration manually with `cp defconfig .config`. To
+change the configuration:
+
+```bash
+make menuconfig   # interactive configuration
+```
+
+`IEGD_ENABLE_<FEATURE>=...` on the `make` command line is rejected when it
+disagrees with `.config`; use the Kconfig targets instead.
+
 Useful build targets:
 
 ```bash
 make help       # list available targets
 make debug      # build with debug symbols
 make test       # build test programs only
-make clean      # remove build artifacts
+make clean      # remove build artifacts (keeps .config)
+make mrproper   # remove build artifacts and .config
 ```
 
 ## Load the Driver
@@ -76,7 +92,7 @@ driver loaded, run individual tests from the repository root, for example:
 
 ```bash
 sudo ./test/iegd_info_test
-sudo ./test/iegd_mode_test
+sudo ./test/display-test/iegd_display_show_display_info
 ```
 
 Some tests require display hardware access, render command submission, or a
@@ -97,8 +113,8 @@ Public documentation:
 
 The configurator is an optional packaging tool for producing a smaller source
 bundle for a selected implementation configuration. It currently supports
-choosing DP and HDMI display components and generates a `.tar.gz` archive with
-the selected configuration baked into the bundle.
+choosing the DP, HDMI, EDID, and rendering components and generates a `.tar.gz`
+archive that contains a matching Kconfig `.config` and `defconfig`.
 
 Run the configurator locally:
 
@@ -110,3 +126,15 @@ The command starts a local server at `http://127.0.0.1:8000` and attempts to
 open a browser. In headless environments, open the URL manually. Generated
 archives are saved under `tools/configurator/output/`.
 
+Multiple display configuration:
+  Display outputs can be configured with `display0` through `display3`. Each
+  parameter uses the format `DISPLAY-NAME,PIPE,WIDTH,HEIGHT,REFRESH`.
+  The port and protocol are derived from the display name: `HDMI-N`, `DP-N`,
+  or `DP_USBC-N` for DP Alt-mode over USB-C.
+  Set width and height to 0 to use the display's EDID mode.
+
+    `sudo insmod ./iegd.ko display0=HDMI-0,0,1920,1200,60 display1=DP_USBC-1,1,3840,2160,60`
+
+  When no `displayN` parameters are provided, the legacy single-display
+  parameters (`port`, `pipe`, `proto`, `width`, `height`, and `refresh`) are
+  used. Display entries must be well-formed and use unique ports and pipes.

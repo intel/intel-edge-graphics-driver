@@ -7,7 +7,8 @@
 #include "iegd.h"
 #include "hal.h"
 #include "mocs.h"
-#include "regs/xe_gt_regs.h"
+#include "device_platform.h"
+#include "regs/cmn_gt_regs.h"
 
 /*
  * Xe2/Xe3 canonical MOCS table (Bspec 71582).
@@ -34,6 +35,12 @@ static const u32 xe2_mocs_table[] = {
  */
 void mocs_init(struct iegd_device *iegd_dev, enum xe_gt_type gt_type)
 {
+	const struct iegd_device_platform_ops *ops = iegd_dev->platform_desc->device_ops;
+
+	if (!ops->has_mocs) {
+		return;
+	}
+
 	for (u32 i = 0; i < XE2_NUM_MOCS_ENTRIES; i++) {
 		u32 value = (i < ARRAY_SIZE(xe2_mocs_table)) ? xe2_mocs_table[i] : xe2_mocs_table[XE2_MOCS_UNUSED_INDEX];
 		struct xe_reg reg = XELP_GLOBAL_MOCS(i);

@@ -8,25 +8,25 @@
  * @brief EXEC_QUEUE_CREATE/DESTROY lifecycle and fd-teardown tests.
  *
  * @par Subtest Inventory
- * | ## | Pri | Subtest Function Name                                        | Verifies                               |
- * |----|-----|--------------------------------------------------------------|----------------------------------------|
- * | 01 | P1  | subtest_exec_render_queue_lifecycle                          | RENDER create/destroy lifecycle        |
- * | 02 | P1  | subtest_exec_blitter_queue_lifecycle                         | BLITTER create/destroy lifecycle       |
- * | 03 | P2  | subtest_exec_queue_invalid_engine_class                      | bad engine class -> EINVAL             |
- * | 04 | P2  | subtest_exec_queue_destroy_invalid_id                        | bad destroy id -> EINVAL               |
- * | 05 | P2  | subtest_exec_queue_zero_batchbuffers                         | num_bbs=0 -> EINVAL                    |
- * | 06 | P2  | subtest_exec_queue_too_many_batchbuffers                     | num_bbs>max -> EINVAL                  |
- * | 07 | P1  | subtest_exec_queue_close_fd_active                           | close fd with active queue: ok         |
- * | 08 | P1  | subtest_exec_queue_multi_close_fd                            | multi-fd teardown: ok                  |
- * | 09 | P2  | subtest_exec_close_fd_with_alloc_no_free                     | close fd + unfree BO: ok               |
- * | 10 | P2  | subtest_exec_close_fd_with_queue_no_destroy                  | close fd + live queue: ok              |
- * | 11 | P2  | subtest_exec_queue_recreate_render                           | RENDER recreate: new id                |
- * | 12 | P2  | subtest_exec_queue_recreate_blitter                          | BLITTER recreate: new id               |
- * | 13 | P3  | subtest_exec_queue_idr_hole_fill                             | IDR slot reuse: ok                     |
- * | 14 | P3  | subtest_exec_queue_fault_recover                             | fault + recover: queue ok              |
- * | 15 | P3  | subtest_exec_queue_no_exec_render                            | RENDER no-exec teardown: ok            |
- * | 16 | P3  | subtest_exec_queue_no_exec_blitter                           | BLITTER no-exec teardown: ok           |
- * | 17 | P1  | subtest_exec_queue_multi_ctx_fd_isolation                    | fd1 ids invisible on fd2               |
+ * | ## | Pri | Subtest Function Name                     | Verifies                        |
+ * |----|-----|-------------------------------------------|---------------------------------|
+ * | 01 | P1  | subtest_01_render_queue_lifecycle         | RENDER create/destroy lifecycle |
+ * | 02 | P1  | subtest_02_blitter_queue_lifecycle        | BLITTER create/destroy lifecycle|
+ * | 03 | P2  | subtest_03_queue_invalid_engine_class     | bad engine class -> EINVAL      |
+ * | 04 | P2  | subtest_04_queue_destroy_invalid_id       | bad destroy id -> EINVAL        |
+ * | 05 | P2  | subtest_05_queue_zero_batchbuffers        | num_bbs=0 -> EINVAL             |
+ * | 06 | P2  | subtest_06_queue_too_many_batchbuffers    | num_bbs>max -> EINVAL           |
+ * | 07 | P1  | subtest_07_queue_close_fd_active          | close fd with active queue: ok  |
+ * | 08 | P1  | subtest_08_queue_multi_close_fd           | multi-fd teardown: ok           |
+ * | 09 | P2  | subtest_09_close_fd_with_alloc_no_free    | close fd + unfree GPUVM: ok        |
+ * | 10 | P2  | subtest_10_close_fd_with_queue_no_destroy | close fd + live queue: ok       |
+ * | 11 | P2  | subtest_11_queue_recreate_render          | RENDER recreate: new id         |
+ * | 12 | P2  | subtest_12_queue_recreate_blitter         | BLITTER recreate: new id        |
+ * | 13 | P3  | subtest_13_queue_idr_hole_fill            | IDR slot reuse: ok              |
+ * | 14 | P3  | subtest_14_queue_fault_recover            | fault + recover: queue ok       |
+ * | 15 | P3  | subtest_15_queue_no_exec_render           | RENDER no-exec teardown: ok     |
+ * | 16 | P3  | subtest_16_queue_no_exec_blitter          | BLITTER no-exec teardown: ok    |
+ * | 17 | P1  | subtest_17_queue_multi_ctx_fd_isolation   | fd1 ids invisible on fd2        |
  */
 
 #include "core_exec_common.h"
@@ -53,7 +53,7 @@
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_render_queue_lifecycle(void)
+static int subtest_01_render_queue_lifecycle(void)
 {
 	uint32_t eq_id = 0;
 	uint32_t eq_id2 = 0;
@@ -156,7 +156,7 @@ static int subtest_exec_render_queue_lifecycle(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_blitter_queue_lifecycle(void)
+static int subtest_02_blitter_queue_lifecycle(void)
 {
 	uint32_t eq_id = 0;
 	int fd = 0;
@@ -198,7 +198,7 @@ static int subtest_exec_blitter_queue_lifecycle(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_invalid_engine_class(void)
+static int subtest_03_queue_invalid_engine_class(void)
 {
 	static const uint32_t bad_classes[] = {
 		IEGD_ENGINE_CLASS_MAX,
@@ -258,7 +258,7 @@ static int subtest_exec_queue_invalid_engine_class(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_destroy_invalid_id(void)
+static int subtest_04_queue_destroy_invalid_id(void)
 {
 	static const uint32_t bad_ids[] = {
 		0U,
@@ -311,7 +311,7 @@ static int subtest_exec_queue_destroy_invalid_id(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_zero_batchbuffers(void)
+static int subtest_05_queue_zero_batchbuffers(void)
 {
 	static const uint32_t classes[] = {
 		IEGD_ENGINE_CLASS_RENDER,
@@ -372,7 +372,7 @@ static int subtest_exec_queue_zero_batchbuffers(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_too_many_batchbuffers(void)
+static int subtest_06_queue_too_many_batchbuffers(void)
 {
 	static const uint32_t bad_counts[] = {
 		EXEC_QUEUE_MAX_INSTANCE + 1U,
@@ -442,15 +442,15 @@ static int subtest_exec_queue_too_many_batchbuffers(void)
 /**
  * @brief Submit a noop batch then close fd without explicit teardown; driver must survive.
  *
- * Closes without EXEC_QUEUE_DESTROY or FREE_BO; confirms device availability
+ * Closes without EXEC_QUEUE_DESTROY or CLOSE_GPUVM; confirms device availability
  * via GET_INFO on a fresh fd, then verifies GuC context deregistration by
  * creating a new queue on the fresh fd and asserting exec_queue_id=1.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_close_fd_active(void)
+static int subtest_07_queue_close_fd_active(void)
 {
-	struct iegd_alloc_bo alloc;
+	struct iegd_alloc_gpuvm alloc;
 	uint32_t eq_id = 0;
 	uint64_t seqno = 0;
 	struct iegd_info info;
@@ -466,12 +466,12 @@ static int subtest_exec_queue_close_fd_active(void)
 		return err;
 	}
 
-	IEGD_IGT_ASSERT(alloc.gpu_addr != 0, "exec-close-fd-active: ALLOC_BO returned gpu_addr=0 — "
+	IEGD_IGT_ASSERT(alloc.gpu_addr != 0, "exec-close-fd-active: ALLOC_GPUVM returned gpu_addr=0 — "
 										 "PPGTT mapping failed");
 
 	err = exec_create_queue(fd, IEGD_ENGINE_CLASS_RENDER, &eq_id);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
-		exec_free_bo(fd, alloc.handle);
+		exec_free_gpuvm(fd, alloc.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
@@ -479,14 +479,14 @@ static int subtest_exec_queue_close_fd_active(void)
 	err = exec_submit_noop(fd, eq_id, &alloc, &seqno);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
 		(void)exec_destroy_queue(fd, eq_id);
-		(void)exec_free_bo(fd, alloc.handle);
+		(void)exec_free_gpuvm(fd, alloc.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
 
 	IEGD_IGT_ASSERT(seqno != 0, "exec-close-fd-active: seqno=0 after submission");
 
-	/* Abrupt close without EXEC_QUEUE_DESTROY or FREE_BO. */
+	/* Abrupt close without EXEC_QUEUE_DESTROY or CLOSE_GPUVM. */
 	iegd_igt_close_device(fd);
 
 	fd2 = iegd_igt_open_device();
@@ -543,10 +543,10 @@ static int subtest_exec_queue_close_fd_active(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_multi_close_fd(void)
+static int subtest_08_queue_multi_close_fd(void)
 {
-	struct iegd_alloc_bo alloc_r;
-	struct iegd_alloc_bo alloc_b;
+	struct iegd_alloc_gpuvm alloc_r;
+	struct iegd_alloc_gpuvm alloc_b;
 	uint32_t eq_render = 0;
 	uint32_t eq_blitter = 0;
 	uint64_t seqno_r = 0;
@@ -564,21 +564,21 @@ static int subtest_exec_queue_multi_close_fd(void)
 		return err;
 	}
 
-	IEGD_IGT_ASSERT(alloc_r.gpu_addr != 0, "multi-queue-close-fd: render BO gpu_addr=0 — PPGTT mapping failed");
+	IEGD_IGT_ASSERT(alloc_r.gpu_addr != 0, "multi-queue-close-fd: render GPUVM gpu_addr=0 — PPGTT mapping failed");
 
 	err = exec_setup_noop_bb(fd, &alloc_b);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
-		(void)exec_free_bo(fd, alloc_r.handle);
+		(void)exec_free_gpuvm(fd, alloc_r.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
 
-	IEGD_IGT_ASSERT(alloc_b.gpu_addr != 0, "multi-queue-close-fd: blitter BO gpu_addr=0 — PPGTT mapping failed");
+	IEGD_IGT_ASSERT(alloc_b.gpu_addr != 0, "multi-queue-close-fd: blitter GPUVM gpu_addr=0 — PPGTT mapping failed");
 
 	err = exec_create_queue(fd, IEGD_ENGINE_CLASS_RENDER, &eq_render);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
-		(void)exec_free_bo(fd, alloc_r.handle);
-		(void)exec_free_bo(fd, alloc_b.handle);
+		(void)exec_free_gpuvm(fd, alloc_r.handle);
+		(void)exec_free_gpuvm(fd, alloc_b.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
@@ -586,8 +586,8 @@ static int subtest_exec_queue_multi_close_fd(void)
 	err = exec_create_queue(fd, IEGD_ENGINE_CLASS_BLITTER, &eq_blitter);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
 		(void)exec_destroy_queue(fd, eq_render);
-		(void)exec_free_bo(fd, alloc_r.handle);
-		(void)exec_free_bo(fd, alloc_b.handle);
+		(void)exec_free_gpuvm(fd, alloc_r.handle);
+		(void)exec_free_gpuvm(fd, alloc_b.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
@@ -596,8 +596,8 @@ static int subtest_exec_queue_multi_close_fd(void)
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
 		(void)exec_destroy_queue(fd, eq_render);
 		(void)exec_destroy_queue(fd, eq_blitter);
-		(void)exec_free_bo(fd, alloc_r.handle);
-		(void)exec_free_bo(fd, alloc_b.handle);
+		(void)exec_free_gpuvm(fd, alloc_r.handle);
+		(void)exec_free_gpuvm(fd, alloc_b.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
@@ -606,8 +606,8 @@ static int subtest_exec_queue_multi_close_fd(void)
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
 		(void)exec_destroy_queue(fd, eq_render);
 		(void)exec_destroy_queue(fd, eq_blitter);
-		(void)exec_free_bo(fd, alloc_r.handle);
-		(void)exec_free_bo(fd, alloc_b.handle);
+		(void)exec_free_gpuvm(fd, alloc_r.handle);
+		(void)exec_free_gpuvm(fd, alloc_b.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
@@ -618,7 +618,7 @@ static int subtest_exec_queue_multi_close_fd(void)
 	iegd_igt_info("multi-queue-close-fd: submitted render eq=%u seqno=%llu blitter eq=%u seqno=%llu, closing fd",
 				  eq_render, (unsigned long long)seqno_r, eq_blitter, (unsigned long long)seqno_b);
 
-	/* Abrupt close — driver release must destroy both queues and free both BOs. */
+	/* Abrupt close — driver release must destroy both queues and free both GPUVMs. */
 	iegd_igt_close_device(fd);
 
 	fd2 = iegd_igt_open_device();
@@ -647,17 +647,17 @@ static int subtest_exec_queue_multi_close_fd(void)
 }
 
 /**
- * @brief Open fd, allocate a BO, then close fd without FREE_BO; driver must release the BO on file close.
+ * @brief Open fd, allocate a GPUVM, then close fd without CLOSE_GPUVM; driver must release the GPUVM on file close.
  *
- * Verifies the per-context ALLOC_BO cleanup path exercised during
+ * Verifies the per-context ALLOC_GPUVM cleanup path exercised during
  * file_operations release.  After the abrupt close the device must remain
  * fully functional — confirmed via GET_INFO on a fresh fd.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_close_fd_with_alloc_no_free(void)
+static int subtest_09_close_fd_with_alloc_no_free(void)
 {
-	struct iegd_alloc_bo alloc;
+	struct iegd_alloc_gpuvm alloc;
 	struct iegd_info info;
 	int fd = 0;
 	int err = 0;
@@ -668,21 +668,21 @@ static int subtest_exec_close_fd_with_alloc_no_free(void)
 	alloc.size = EXEC_BB_SIZE;
 	alloc.vma_alignment = 4096;
 
-	err = iegd_igt_alloc_bo(fd, &alloc);
+	err = iegd_igt_alloc_gpuvm(fd, &alloc);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
 		iegd_igt_close_device(fd);
 		return err;
 	}
 
-	IEGD_IGT_ASSERT(alloc.handle != 0, "exec-close-fd-with-alloc-no-free: ALLOC_BO returned handle=0");
-	IEGD_IGT_ASSERT(alloc.gpu_addr != 0, "exec-close-fd-with-alloc-no-free: ALLOC_BO returned gpu_addr=0 — "
+	IEGD_IGT_ASSERT(alloc.handle != 0, "exec-close-fd-with-alloc-no-free: ALLOC_GPUVM returned handle=0");
+	IEGD_IGT_ASSERT(alloc.gpu_addr != 0, "exec-close-fd-with-alloc-no-free: ALLOC_GPUVM returned gpu_addr=0 — "
 										 "PPGTT mapping failed");
 
 	iegd_igt_info("exec-close-fd-with-alloc-no-free: handle=%u gpu_addr=0x%llx, "
-				  "closing fd without FREE_BO",
+				  "closing fd without CLOSE_GPUVM",
 				  alloc.handle, (unsigned long long)alloc.gpu_addr);
 
-	/* Close without FREE_BO — driver release must free the BO. */
+	/* Close without CLOSE_GPUVM — driver release must free the GPUVM. */
 	iegd_igt_close_device(fd);
 
 	fd = iegd_igt_open_device();
@@ -705,7 +705,7 @@ static int subtest_exec_close_fd_with_alloc_no_free(void)
 					"expected 0x8086",
 					(unsigned int)info.vendor_id);
 
-	iegd_igt_info("exec-close-fd-with-alloc-no-free: driver alive after BO-only fd close");
+	iegd_igt_info("exec-close-fd-with-alloc-no-free: driver alive after GPUVM-only fd close");
 	iegd_igt_close_device(fd);
 	return IEGD_IGT_RESULT_SUCCESS;
 }
@@ -721,7 +721,7 @@ static int subtest_exec_close_fd_with_alloc_no_free(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_close_fd_with_queue_no_destroy(void)
+static int subtest_10_close_fd_with_queue_no_destroy(void)
 {
 	struct iegd_info info;
 	uint32_t eq_id = 0;
@@ -804,9 +804,9 @@ static int subtest_exec_close_fd_with_queue_no_destroy(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_recreate_render(void)
+static int subtest_11_queue_recreate_render(void)
 {
-	struct iegd_alloc_bo alloc;
+	struct iegd_alloc_gpuvm alloc;
 	uint32_t eq_id1 = 0;
 	uint32_t eq_id2 = 0;
 	uint64_t seqno = 0;
@@ -821,26 +821,27 @@ static int subtest_exec_queue_recreate_render(void)
 		return err;
 	}
 
-	IEGD_IGT_ASSERT(alloc.gpu_addr != 0, "exec-queue-recreate: ALLOC_BO returned gpu_addr=0 — "
+	IEGD_IGT_ASSERT(alloc.gpu_addr != 0, "exec-queue-recreate: ALLOC_GPUVM returned gpu_addr=0 — "
 										 "PPGTT mapping failed");
 
 	err = exec_create_queue(fd, IEGD_ENGINE_CLASS_RENDER, &eq_id1);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
-		(void)exec_free_bo(fd, alloc.handle);
+		(void)exec_free_gpuvm(fd, alloc.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
 
 	err = exec_destroy_queue(fd, eq_id1);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
-		(void)exec_free_bo(fd, alloc.handle);
+		(void)exec_free_gpuvm(fd, alloc.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
 
-	err = exec_create_queue(fd, IEGD_ENGINE_CLASS_RENDER, &eq_id2);
+	/* EXEC_QUEUE_DESTROY defers id recycling to an async worker; poll for it. */
+	err = exec_create_queue_wait_recycled(fd, IEGD_ENGINE_CLASS_RENDER, eq_id1, &eq_id2);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
-		(void)exec_free_bo(fd, alloc.handle);
+		(void)exec_free_gpuvm(fd, alloc.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
@@ -850,7 +851,7 @@ static int subtest_exec_queue_recreate_render(void)
 	err = exec_submit_noop(fd, eq_id2, &alloc, &seqno);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
 		exec_destroy_queue(fd, eq_id2);
-		exec_free_bo(fd, alloc.handle);
+		exec_free_gpuvm(fd, alloc.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
@@ -866,7 +867,7 @@ static int subtest_exec_queue_recreate_render(void)
 								"recycled queue did not accept GPU work");
 
 	err = exec_destroy_queue(fd, eq_id2);
-	err = exec_err_combine(err, exec_free_bo(fd, alloc.handle));
+	err = exec_err_combine(err, exec_free_gpuvm(fd, alloc.handle));
 	iegd_igt_close_device(fd);
 	return err;
 }
@@ -879,9 +880,9 @@ static int subtest_exec_queue_recreate_render(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_recreate_blitter(void)
+static int subtest_12_queue_recreate_blitter(void)
 {
-	struct iegd_alloc_bo alloc;
+	struct iegd_alloc_gpuvm alloc;
 	uint32_t eq_id1 = 0;
 	uint32_t eq_id2 = 0;
 	uint64_t seqno = 0;
@@ -897,25 +898,26 @@ static int subtest_exec_queue_recreate_blitter(void)
 	}
 
 	IEGD_IGT_ASSERT(alloc.gpu_addr != 0,
-					"exec-queue-recreate-blitter: ALLOC_BO returned gpu_addr=0 — PPGTT mapping failed");
+					"exec-queue-recreate-blitter: ALLOC_GPUVM returned gpu_addr=0 — PPGTT mapping failed");
 
 	err = exec_create_queue(fd, IEGD_ENGINE_CLASS_BLITTER, &eq_id1);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
-		(void)exec_free_bo(fd, alloc.handle);
+		(void)exec_free_gpuvm(fd, alloc.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
 
 	err = exec_destroy_queue(fd, eq_id1);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
-		(void)exec_free_bo(fd, alloc.handle);
+		(void)exec_free_gpuvm(fd, alloc.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
 
-	err = exec_create_queue(fd, IEGD_ENGINE_CLASS_BLITTER, &eq_id2);
+	/* EXEC_QUEUE_DESTROY defers id recycling to an async worker; poll for it. */
+	err = exec_create_queue_wait_recycled(fd, IEGD_ENGINE_CLASS_BLITTER, eq_id1, &eq_id2);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
-		(void)exec_free_bo(fd, alloc.handle);
+		(void)exec_free_gpuvm(fd, alloc.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
@@ -925,7 +927,7 @@ static int subtest_exec_queue_recreate_blitter(void)
 	err = exec_submit_noop(fd, eq_id2, &alloc, &seqno);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
 		exec_destroy_queue(fd, eq_id2);
-		exec_free_bo(fd, alloc.handle);
+		exec_free_gpuvm(fd, alloc.handle);
 		iegd_igt_close_device(fd);
 		return err;
 	}
@@ -940,7 +942,7 @@ static int subtest_exec_queue_recreate_blitter(void)
 	IEGD_IGT_ASSERT(seqno != 0, "exec-queue-recreate-blitter: seqno after queue recreate must be non-zero");
 
 	err = exec_destroy_queue(fd, eq_id2);
-	err = exec_err_combine(err, exec_free_bo(fd, alloc.handle));
+	err = exec_err_combine(err, exec_free_gpuvm(fd, alloc.handle));
 	iegd_igt_close_device(fd);
 	return err;
 }
@@ -953,7 +955,7 @@ static int subtest_exec_queue_recreate_blitter(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_idr_hole_fill(void)
+static int subtest_13_queue_idr_hole_fill(void)
 {
 	uint32_t eq1 = 0;
 	uint32_t eq2 = 0;
@@ -999,8 +1001,9 @@ static int subtest_exec_queue_idr_hole_fill(void)
 	}
 	iegd_igt_info("exec-queue-idr-hole-fill: id=2 destroyed, hole created (ids 1 and 3 live)");
 
-	/* Next create must reclaim the hole at id=2, not append id=4. */
-	err = exec_create_queue(fd, IEGD_ENGINE_CLASS_RENDER, &eq4);
+	/* Next create must reclaim the hole at id=2, not append id=4. EXEC_QUEUE_DESTROY
+	 * defers id recycling to an async worker, so poll for it. */
+	err = exec_create_queue_wait_recycled(fd, IEGD_ENGINE_CLASS_RENDER, 2U, &eq4);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
 		(void)exec_destroy_queue(fd, eq1);
 		(void)exec_destroy_queue(fd, eq3);
@@ -1032,9 +1035,9 @@ static int subtest_exec_queue_idr_hole_fill(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_fault_recover(void)
+static int subtest_14_queue_fault_recover(void)
 {
-	struct iegd_alloc_bo alloc;
+	struct iegd_alloc_gpuvm alloc;
 	uint32_t eq_id = 0;
 	uint64_t seqno = 0;
 	unsigned int i = 0;
@@ -1049,15 +1052,18 @@ static int subtest_exec_queue_fault_recover(void)
 		return err;
 	}
 
-	IEGD_IGT_ASSERT(alloc.gpu_addr != 0, "exec-queue-fault-recover: ALLOC_BO returned gpu_addr=0");
+	IEGD_IGT_ASSERT(alloc.gpu_addr != 0, "exec-queue-fault-recover: ALLOC_GPUVM returned gpu_addr=0");
 
 	for (i = 0; i < EXEC_RECOVER_CYCLES; i++) {
 		seqno = 0;
 		eq_id = 0;
 
-		err = exec_create_queue(fd, IEGD_ENGINE_CLASS_RENDER, &eq_id);
+		/* EXEC_QUEUE_DESTROY (previous cycle) defers id recycling to an async
+		 * worker; poll for it. The very first cycle matches immediately since
+		 * a fresh create already assigns id=1. */
+		err = exec_create_queue_wait_recycled(fd, IEGD_ENGINE_CLASS_RENDER, 1U, &eq_id);
 		if (err != IEGD_IGT_RESULT_SUCCESS) {
-			exec_free_bo(fd, alloc.handle);
+			exec_free_gpuvm(fd, alloc.handle);
 			iegd_igt_close_device(fd);
 			return err;
 		}
@@ -1070,14 +1076,14 @@ static int subtest_exec_queue_fault_recover(void)
 		err = exec_submit_noop(fd, eq_id, &alloc, &seqno);
 		if (err != IEGD_IGT_RESULT_SUCCESS) {
 			exec_destroy_queue(fd, eq_id);
-			exec_free_bo(fd, alloc.handle);
+			exec_free_gpuvm(fd, alloc.handle);
 			iegd_igt_close_device(fd);
 			return err;
 		}
 
 		if (seqno == 0) {
 			exec_destroy_queue(fd, eq_id);
-			exec_free_bo(fd, alloc.handle);
+			exec_free_gpuvm(fd, alloc.handle);
 			iegd_igt_close_device(fd);
 			IEGD_IGT_FAIL("exec-queue-fault-recover: cycle %u seqno=0", i);
 		}
@@ -1086,13 +1092,13 @@ static int subtest_exec_queue_fault_recover(void)
 
 		err = exec_destroy_queue(fd, eq_id);
 		if (err != IEGD_IGT_RESULT_SUCCESS) {
-			(void)exec_free_bo(fd, alloc.handle);
+			(void)exec_free_gpuvm(fd, alloc.handle);
 			iegd_igt_close_device(fd);
 			return err;
 		}
 	}
 
-	err = exec_free_bo(fd, alloc.handle);
+	err = exec_free_gpuvm(fd, alloc.handle);
 	iegd_igt_close_device(fd);
 	return err;
 }
@@ -1104,7 +1110,7 @@ static int subtest_exec_queue_fault_recover(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_no_exec_render(void)
+static int subtest_15_queue_no_exec_render(void)
 {
 	uint32_t eq_ids[EXEC_NO_EXEC_QUEUES];
 	struct iegd_info info;
@@ -1163,7 +1169,7 @@ static int subtest_exec_queue_no_exec_render(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_no_exec_blitter(void)
+static int subtest_16_queue_no_exec_blitter(void)
 {
 	uint32_t eq_ids[EXEC_NO_EXEC_QUEUES];
 	struct iegd_info info;
@@ -1223,10 +1229,10 @@ static int subtest_exec_queue_no_exec_blitter(void)
  *
  * @return IEGD_IGT_RESULT_SUCCESS, FAIL, or SKIP.
  */
-static int subtest_exec_queue_multi_ctx_fd_isolation(void)
+static int subtest_17_queue_multi_ctx_fd_isolation(void)
 {
-	struct iegd_alloc_bo alloc_a;
-	struct iegd_alloc_bo alloc_b;
+	struct iegd_alloc_gpuvm alloc_a;
+	struct iegd_alloc_gpuvm alloc_b;
 	uint32_t eq_a = 0;
 	uint32_t eq_b = 0;
 	uint64_t seqno_a = 0;
@@ -1251,22 +1257,24 @@ static int subtest_exec_queue_multi_ctx_fd_isolation(void)
 		iegd_igt_close_device(fd_b);
 		return err;
 	}
-	IEGD_IGT_ASSERT(alloc_a.gpu_addr != 0U, "exec-multi-ctx-fd-isolation: fd_a BO gpu_addr=0 — PPGTT mapping failed");
+	IEGD_IGT_ASSERT(alloc_a.gpu_addr != 0U,
+					"exec-multi-ctx-fd-isolation: fd_a GPUVM gpu_addr=0 — PPGTT mapping failed");
 
 	err = exec_setup_noop_bb(fd_b, &alloc_b);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
-		(void)exec_free_bo(fd_a, alloc_a.handle);
+		(void)exec_free_gpuvm(fd_a, alloc_a.handle);
 		iegd_igt_close_device(fd_a);
 		iegd_igt_close_device(fd_b);
 		return err;
 	}
-	IEGD_IGT_ASSERT(alloc_b.gpu_addr != 0U, "exec-multi-ctx-fd-isolation: fd_b BO gpu_addr=0 — PPGTT mapping failed");
+	IEGD_IGT_ASSERT(alloc_b.gpu_addr != 0U,
+					"exec-multi-ctx-fd-isolation: fd_b GPUVM gpu_addr=0 — PPGTT mapping failed");
 
 	/* Each context must independently start IDR at exec_queue_id=1. */
 	err = exec_create_queue(fd_a, IEGD_ENGINE_CLASS_RENDER, &eq_a);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
-		(void)exec_free_bo(fd_a, alloc_a.handle);
-		(void)exec_free_bo(fd_b, alloc_b.handle);
+		(void)exec_free_gpuvm(fd_a, alloc_a.handle);
+		(void)exec_free_gpuvm(fd_b, alloc_b.handle);
 		iegd_igt_close_device(fd_a);
 		iegd_igt_close_device(fd_b);
 		return err;
@@ -1275,8 +1283,8 @@ static int subtest_exec_queue_multi_ctx_fd_isolation(void)
 	err = exec_create_queue(fd_b, IEGD_ENGINE_CLASS_RENDER, &eq_b);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
 		(void)exec_destroy_queue(fd_a, eq_a);
-		(void)exec_free_bo(fd_a, alloc_a.handle);
-		(void)exec_free_bo(fd_b, alloc_b.handle);
+		(void)exec_free_gpuvm(fd_a, alloc_a.handle);
+		(void)exec_free_gpuvm(fd_b, alloc_b.handle);
 		iegd_igt_close_device(fd_a);
 		iegd_igt_close_device(fd_b);
 		return err;
@@ -1293,8 +1301,8 @@ static int subtest_exec_queue_multi_ctx_fd_isolation(void)
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
 		(void)exec_destroy_queue(fd_a, eq_a);
 		(void)exec_destroy_queue(fd_b, eq_b);
-		(void)exec_free_bo(fd_a, alloc_a.handle);
-		(void)exec_free_bo(fd_b, alloc_b.handle);
+		(void)exec_free_gpuvm(fd_a, alloc_a.handle);
+		(void)exec_free_gpuvm(fd_b, alloc_b.handle);
 		iegd_igt_close_device(fd_a);
 		iegd_igt_close_device(fd_b);
 		return err;
@@ -1306,8 +1314,8 @@ static int subtest_exec_queue_multi_ctx_fd_isolation(void)
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
 		(void)exec_destroy_queue(fd_a, eq_a);
 		(void)exec_destroy_queue(fd_b, eq_b);
-		(void)exec_free_bo(fd_a, alloc_a.handle);
-		(void)exec_free_bo(fd_b, alloc_b.handle);
+		(void)exec_free_gpuvm(fd_a, alloc_a.handle);
+		(void)exec_free_gpuvm(fd_b, alloc_b.handle);
 		iegd_igt_close_device(fd_a);
 		iegd_igt_close_device(fd_b);
 		return err;
@@ -1324,7 +1332,7 @@ static int subtest_exec_queue_multi_ctx_fd_isolation(void)
 	memset(&info, 0, sizeof(info)); /* NOLINT(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
 	if (ioctl(fd_b, IEGD_IOCTL_GET_INFO, &info) != 0) {
 		(void)exec_destroy_queue(fd_b, eq_b);
-		(void)exec_free_bo(fd_b, alloc_b.handle);
+		(void)exec_free_gpuvm(fd_b, alloc_b.handle);
 		iegd_igt_close_device(fd_b);
 		IEGD_IGT_FAIL("exec-multi-ctx-fd-isolation: GET_INFO on fd_b failed after fd_a close: %s",
 					  iegd_igt_strerr(errno));
@@ -1338,7 +1346,7 @@ static int subtest_exec_queue_multi_ctx_fd_isolation(void)
 	err = exec_submit_noop(fd_b, eq_b, &alloc_b, &seqno_b2);
 	if (err != IEGD_IGT_RESULT_SUCCESS) {
 		(void)exec_destroy_queue(fd_b, eq_b);
-		(void)exec_free_bo(fd_b, alloc_b.handle);
+		(void)exec_free_gpuvm(fd_b, alloc_b.handle);
 		iegd_igt_close_device(fd_b);
 		return err;
 	}
@@ -1350,7 +1358,7 @@ static int subtest_exec_queue_multi_ctx_fd_isolation(void)
 				  (unsigned long long)seqno_b2);
 
 	err = exec_destroy_queue(fd_b, eq_b);
-	err = exec_err_combine(err, exec_free_bo(fd_b, alloc_b.handle));
+	err = exec_err_combine(err, exec_free_gpuvm(fd_b, alloc_b.handle));
 	iegd_igt_close_device(fd_b);
 	return err;
 }
@@ -1363,62 +1371,62 @@ int main(int argc, char **argv)
 {
 	static const struct iegd_igt_subtest subtests[] = {
 		/* Lifecycle */
-		{.name = "exec-queue-render-lifecycle",
+		{.name = "subtest_01_render_queue_lifecycle",
 		 .description = "RENDER queue create/destroy lifecycle; double-destroy rejected; IDR per-context",
-		 .run = subtest_exec_render_queue_lifecycle},
-		{.name = "exec-queue-blitter-lifecycle",
+		 .run = subtest_01_render_queue_lifecycle},
+		{.name = "subtest_02_blitter_queue_lifecycle",
 		 .description = "BLITTER queue create/destroy lifecycle",
-		 .run = subtest_exec_blitter_queue_lifecycle},
+		 .run = subtest_02_blitter_queue_lifecycle},
 		/* Input validation */
-		{.name = "exec-queue-invalid-engine-class",
+		{.name = "subtest_03_queue_invalid_engine_class",
 		 .description = "EXEC_QUEUE_CREATE with invalid engine class must return EINVAL",
-		 .run = subtest_exec_queue_invalid_engine_class},
-		{.name = "exec-queue-destroy-invalid-id",
+		 .run = subtest_03_queue_invalid_engine_class},
+		{.name = "subtest_04_queue_destroy_invalid_id",
 		 .description = "EXEC_QUEUE_DESTROY with a non-existent ID must return EINVAL",
-		 .run = subtest_exec_queue_destroy_invalid_id},
-		{.name = "exec-queue-zero-batchbuffers",
+		 .run = subtest_04_queue_destroy_invalid_id},
+		{.name = "subtest_05_queue_zero_batchbuffers",
 		 .description = "EXEC_QUEUE_CREATE with num_batchbuffers=0 must return EINVAL",
-		 .run = subtest_exec_queue_zero_batchbuffers},
-		{.name = "exec-queue-too-many-batchbuffers",
+		 .run = subtest_05_queue_zero_batchbuffers},
+		{.name = "subtest_06_queue_too_many_batchbuffers",
 		 .description = "EXEC_QUEUE_CREATE with num_batchbuffers > cap must return EINVAL",
-		 .run = subtest_exec_queue_too_many_batchbuffers},
+		 .run = subtest_06_queue_too_many_batchbuffers},
 		/* fd teardown */
-		{.name = "exec-queue-close-fd-active",
+		{.name = "subtest_07_queue_close_fd_active",
 		 .description = "Submit batch then close fd without explicit destroy; driver must survive",
-		 .run = subtest_exec_queue_close_fd_active},
-		{.name = "exec-queue-multi-close-fd",
+		 .run = subtest_07_queue_close_fd_active},
+		{.name = "subtest_08_queue_multi_close_fd",
 		 .description = "Submit to RENDER+BLITTER then abrupt fd close; driver must survive",
-		 .run = subtest_exec_queue_multi_close_fd},
-		{.name = "exec-close-fd-with-alloc-no-free",
-		 .description = "Allocate BO then close fd without FREE_BO; driver release must free the BO",
-		 .run = subtest_exec_close_fd_with_alloc_no_free},
-		{.name = "exec-close-fd-with-queue-no-destroy",
+		 .run = subtest_08_queue_multi_close_fd},
+		{.name = "subtest_09_close_fd_with_alloc_no_free",
+		 .description = "Allocate GPUVM then close fd without CLOSE_GPUVM; driver release must free the GPUVM",
+		 .run = subtest_09_close_fd_with_alloc_no_free},
+		{.name = "subtest_10_close_fd_with_queue_no_destroy",
 		 .description = "Create queue without submitting then close fd without EXEC_QUEUE_DESTROY; driver must survive",
-		 .run = subtest_exec_close_fd_with_queue_no_destroy},
+		 .run = subtest_10_close_fd_with_queue_no_destroy},
 		/* IDR slot management */
-		{.name = "exec-queue-recreate-render",
+		{.name = "subtest_11_queue_recreate_render",
 		 .description = "Destroy RENDER queue then recreate; IDR slot must be recycled",
-		 .run = subtest_exec_queue_recreate_render},
-		{.name = "exec-queue-recreate-blitter",
+		 .run = subtest_11_queue_recreate_render},
+		{.name = "subtest_12_queue_recreate_blitter",
 		 .description = "Destroy BLITTER queue then recreate; IDR slot must be recycled",
-		 .run = subtest_exec_queue_recreate_blitter},
-		{.name = "exec-queue-idr-hole-fill",
+		 .run = subtest_12_queue_recreate_blitter},
+		{.name = "subtest_13_queue_idr_hole_fill",
 		 .description = "Destroy middle queue of three; fourth create must reclaim the freed slot",
-		 .run = subtest_exec_queue_idr_hole_fill},
+		 .run = subtest_13_queue_idr_hole_fill},
 		/* Stress and no-exec */
-		{.name = "exec-queue-fault-recover",
+		{.name = "subtest_14_queue_fault_recover",
 		 .description = "Create->submit->destroy cycle x16; IDR slot recycled to 1 on each cycle",
-		 .run = subtest_exec_queue_fault_recover},
-		{.name = "exec-queue-no-exec-render",
+		 .run = subtest_14_queue_fault_recover},
+		{.name = "subtest_15_queue_no_exec_render",
 		 .description = "Create 16 RENDER queues without submitting; abrupt fd close",
-		 .run = subtest_exec_queue_no_exec_render},
-		{.name = "exec-queue-no-exec-blitter",
+		 .run = subtest_15_queue_no_exec_render},
+		{.name = "subtest_16_queue_no_exec_blitter",
 		 .description = "Create 16 BLITTER queues without submitting; abrupt fd close",
-		 .run = subtest_exec_queue_no_exec_blitter},
+		 .run = subtest_16_queue_no_exec_blitter},
 		/* Multi-context isolation */
-		{.name = "exec-queue-multi-ctx-fd-isolation",
+		{.name = "subtest_17_queue_multi_ctx_fd_isolation",
 		 .description = "Two fds with active queues; close one; verify the other is unaffected",
-		 .run = subtest_exec_queue_multi_ctx_fd_isolation},
+		 .run = subtest_17_queue_multi_ctx_fd_isolation},
 	};
 
 	return iegd_igt_main("core_exec_queue", "Exec queue lifecycle and fd-teardown tests", subtests,

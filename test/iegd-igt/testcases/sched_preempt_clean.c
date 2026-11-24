@@ -7,6 +7,13 @@
  * @file sched_preempt_clean.c
  * @brief Verify clean GuC priority preemption at MI_ARB_CHECK (no engine reset).
  *
+ * @par Subtest Inventory
+ * | ## | Pri | Subtest Function Name             | Verifies                                                |
+ * |----|-----|----------------------------------|----------------------------------------------------------|
+ * | 01 | P1  | subtest_01_preempt_clean         | HIGH priority checker preempts NORMAL hog at MI_ARB_CHECK|
+ * | 02 | P2  | subtest_02_preempt_normal_checker| NORMAL vs NORMAL timeslice scheduling stays live         |
+ * | 03 | P2  | subtest_03_preempt_timeout       | stubborn hog forces preempt_timeout / GT reset fallback  |
+ *
  * Mirrors xe_spin_batch.c::spin-fixed-duration-with-preempter from the Xe IGT
  * suite.  A HIGH-priority "preempter" short batch must interrupt a running
  * NORMAL-priority preemptable spinner AT AN MI_ARB_CHECK POINT — without
@@ -16,24 +23,24 @@
  *       MI_ARB_CHECK loop — GuC may preempt here each iteration.
  *
  *   Queue B ("checker", HIGH priority): short batch (like xe preempter()):
- *       MI_STORE_DATA_IMM → scratch BO, then MI_BATCH_BUFFER_END.
+ *       MI_STORE_DATA_IMM → scratch GPUVM, then MI_BATCH_BUFFER_END.
  *
  * Test sequence (mirrors xe_spin_fixed_duration / preempter()):
  *   1. Submit hog (NORMAL priority, preemptable MI_ARB_CHECK loop).
- *   2. Poll hog_bo[HOG_STARTED_DW] until GPU writes 0xc0ffee — mirrors
+ *   2. Poll hog_gpuvm[HOG_STARTED_DW] until GPU writes 0xc0ffee — mirrors
  *      xe_spin_wait_started(); guarantees hog is on-GPU before checker submits.
  *   3. Submit checker (HIGH priority).
  *   4. WAIT_SEQNO checker with CLEAN_PREEMPT_TIMEOUT_US (200 ms) deadline.
- *   5. Verify checker wrote CHECKER_SENTINEL to scratch BO.
+ *   5. Verify checker wrote CHECKER_SENTINEL to scratch GPUVM.
  *   6. Assert elapsed < 200 ms (proves MI_ARB_CHECK preemption, not engine reset).
  *
  * The 200 ms deadline is well under the 640 ms preempt_timeout fallback, so
  * the test FAILS if GuC falls back to the engine-reset path.
  *
  * SUBTESTS
- *   preempt-clean
- *   preempt-normal-checker
- *   preempt-timeout
+ *   subtest_01_preempt_clean
+ *   subtest_02_preempt_normal_checker
+ *   subtest_03_preempt_timeout
  */
 
 #include "core_exec_common.h"
@@ -88,7 +95,7 @@
 /* Constants                                                           */
 /* ------------------------------------------------------------------ */
 
-/** Value written by checker to scratch_bo — same role as 0xc0ffeeee in
+/** Value written by checker to scratch_gpuvm — same role as 0xc0ffeeee in
  *  iegd_bb_sdi.c and 0x123456 in xe preempter(). */
 #define CHECKER_SENTINEL 0xC0FFEE42u
 
@@ -116,15 +123,15 @@
  */
 #define PREEMPT_TIMEOUT_BUDGET_US 10000000u /* 10 s */
 
-/** Sentinel written by the hog MI_SDI preamble to hog_bo[HOG_STARTED_DW].
+/** Sentinel written by the hog MI_SDI preamble to hog_gpuvm[HOG_STARTED_DW].
  *  Mirrors xe_spin::start = 0xc0ffee written before the loop in xe_spin_init(). */
 #define HOG_STARTED_SENTINEL 0xc0ffeeU
 
-/** DW index within hog_bo where the started sentinel is written by the GPU. */
+/** DW index within hog_gpuvm where the started sentinel is written by the GPU. */
 #define HOG_STARTED_DW 12U
 
 /**
- * DW index within hog_bo for the self-exit stop flag.
+ * DW index within hog_gpuvm for the self-exit stop flag.
  * Initialised to 0xffffffff; checker writes 0 → CBBE fires → hog exits.
  * Mirrors xe_spin's spin->end / xe_spin_end() mechanism.
  */
@@ -172,25 +179,25 @@ static int create_exec_queue(int fd, int priority, uint32_t *out_eq)
 }
 
 /**
- * wait_hog_started - Poll hog_bo until the GPU writes the started sentinel.
+ * wait_hog_started - Poll hog_gpuvm until the GPU writes the started sentinel.
  * @fd:     Device file descriptor.
- * @hog_bo: Hog batch buffer object.
+ * @hog_gpuvm: Hog batch GPUVM.
  *
- * Mirrors xe_spin_wait_started(): mmaps hog_bo read-only and spins until
- * hog_bo[HOG_STARTED_DW] equals HOG_STARTED_SENTINEL, proving the hog is
+ * Mirrors xe_spin_wait_started(): mmaps hog_gpuvm read-only and spins until
+ * hog_gpuvm[HOG_STARTED_DW] equals HOG_STARTED_SENTINEL, proving the hog is
  * executing on the GPU.
  *
  * Returns IEGD_IGT_RESULT_SUCCESS, or IEGD_IGT_RESULT_FAIL on mmap failure
  * or timeout.
  */
-static int wait_hog_started(int fd, const struct iegd_alloc_bo *hog_bo)
+static int wait_hog_started(int fd, const struct iegd_alloc_gpuvm *hog_gpuvm)
 {
 	volatile uint32_t *hpoll = NULL;
 	uint64_t deadline = now_us() + HOG_SPIN_POLL_TIMEOUT_US;
 
-	hpoll = mmap(NULL, EXEC_BB_SIZE, PROT_READ, MAP_SHARED, fd, (off_t)hog_bo->handle);
+	hpoll = mmap(NULL, EXEC_BB_SIZE, PROT_READ, MAP_SHARED, fd, (off_t)hog_gpuvm->handle);
 	if (hpoll == MAP_FAILED) {
-		iegd_igt_failf(__FILE__, __LINE__, "mmap hog_bo poll failed: %s", iegd_igt_strerr(errno));
+		iegd_igt_failf(__FILE__, __LINE__, "mmap hog_gpuvm poll failed: %s", iegd_igt_strerr(errno));
 		return IEGD_IGT_RESULT_FAIL;
 	}
 	while (hpoll[HOG_STARTED_DW] != HOG_STARTED_SENTINEL) {
@@ -215,9 +222,9 @@ static int wait_hog_started(int fd, const struct iegd_alloc_bo *hog_bo)
 /* ------------------------------------------------------------------ */
 
 /**
- * build_hog_bb - Write a spinner batch into hog_bo.
+ * build_hog_bb - Write a spinner batch into hog_gpuvm.
  * @fd:      Device file descriptor.
- * @hog_bo:  BO to fill (must be at least one page).
+ * @hog_gpuvm:  GPUVM to fill (must be at least one page).
  * @stubborn: When false, inserts MI_ARB_CHECK + MI_COND_BATCH_BUFFER_END so
  *            GuC can cleanly preempt at each loop iteration.
  *            When true, uses a bare MI_BB_START tight loop with no
@@ -240,12 +247,12 @@ static int wait_hog_started(int fd, const struct iegd_alloc_bo *hog_bo)
  *   DW[12]:   started field (CPU polls; GPU writes HOG_STARTED_SENTINEL)
  *   DW[13]:   stop flag (init 0xffffffff; not consulted by the tight loop)
  */
-static int build_hog_bb(int fd, const struct iegd_alloc_bo *hog_bo, bool stubborn)
+static int build_hog_bb(int fd, const struct iegd_alloc_gpuvm *hog_gpuvm, bool stubborn)
 {
 	uint32_t *map = NULL;
 	int i = 0;
 
-	map = mmap(NULL, EXEC_BB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)hog_bo->handle);
+	map = mmap(NULL, EXEC_BB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)hog_gpuvm->handle);
 	if (map == MAP_FAILED) {
 		iegd_igt_failf(__FILE__, __LINE__, "build_hog_bb: mmap failed: %s", iegd_igt_strerr(errno));
 		return IEGD_IGT_RESULT_FAIL;
@@ -253,25 +260,25 @@ static int build_hog_bb(int fd, const struct iegd_alloc_bo *hog_bo, bool stubbor
 
 	/* Common preamble: write HOG_STARTED_SENTINEL to DW[12] */
 	i = 0;
-	map[i++] = SPIN_MI_SDI;													  /* DW[0]  */
-	map[i++] = ADDR_LO(hog_bo->gpu_addr + HOG_STARTED_DW * sizeof(uint32_t)); /* DW[1]  */
-	map[i++] = ADDR_HI(hog_bo->gpu_addr + HOG_STARTED_DW * sizeof(uint32_t)); /* DW[2]  */
-	map[i++] = HOG_STARTED_SENTINEL;										  /* DW[3]  */
+	map[i++] = SPIN_MI_SDI;														 /* DW[0]  */
+	map[i++] = ADDR_LO(hog_gpuvm->gpu_addr + HOG_STARTED_DW * sizeof(uint32_t)); /* DW[1]  */
+	map[i++] = ADDR_HI(hog_gpuvm->gpu_addr + HOG_STARTED_DW * sizeof(uint32_t)); /* DW[2]  */
+	map[i++] = HOG_STARTED_SENTINEL;											 /* DW[3]  */
 
 	if (stubborn) {
 		/* Tight loop — NO MI_ARB_CHECK, forcing GuC into the preempt_timeout path */
-		map[i++] = SPIN_MI_BB_START;								 /* DW[4]  loop back to self */
-		map[i++] = ADDR_LO(hog_bo->gpu_addr + 4 * sizeof(uint32_t)); /* DW[5]  → DW[4] */
-		map[i++] = ADDR_HI(hog_bo->gpu_addr + 4 * sizeof(uint32_t)); /* DW[6]  */
+		map[i++] = SPIN_MI_BB_START;									/* DW[4]  loop back to self */
+		map[i++] = ADDR_LO(hog_gpuvm->gpu_addr + 4 * sizeof(uint32_t)); /* DW[5]  → DW[4] */
+		map[i++] = ADDR_HI(hog_gpuvm->gpu_addr + 4 * sizeof(uint32_t)); /* DW[6]  */
 	} else {
-		map[i++] = SPIN_MI_ARB_CHECK;										   /* DW[4]  loop label */
-		map[i++] = SPIN_MI_CBBE;											   /* DW[5]  exit check */
-		map[i++] = 0u;														   /* DW[6]  compare 0 */
-		map[i++] = ADDR_LO(hog_bo->gpu_addr + HOG_STOP_DW * sizeof(uint32_t)); /* DW[7]  */
-		map[i++] = ADDR_HI(hog_bo->gpu_addr + HOG_STOP_DW * sizeof(uint32_t)); /* DW[8]  */
-		map[i++] = SPIN_MI_BB_START;										   /* DW[9]  jump back */
-		map[i++] = ADDR_LO(hog_bo->gpu_addr + 4 * sizeof(uint32_t));		   /* DW[10] → DW[4] */
-		map[i++] = ADDR_HI(hog_bo->gpu_addr + 4 * sizeof(uint32_t));		   /* DW[11] */
+		map[i++] = SPIN_MI_ARB_CHECK;											  /* DW[4]  loop label */
+		map[i++] = SPIN_MI_CBBE;												  /* DW[5]  exit check */
+		map[i++] = 0u;															  /* DW[6]  compare 0 */
+		map[i++] = ADDR_LO(hog_gpuvm->gpu_addr + HOG_STOP_DW * sizeof(uint32_t)); /* DW[7]  */
+		map[i++] = ADDR_HI(hog_gpuvm->gpu_addr + HOG_STOP_DW * sizeof(uint32_t)); /* DW[8]  */
+		map[i++] = SPIN_MI_BB_START;											  /* DW[9]  jump back */
+		map[i++] = ADDR_LO(hog_gpuvm->gpu_addr + 4 * sizeof(uint32_t));			  /* DW[10] → DW[4] */
+		map[i++] = ADDR_HI(hog_gpuvm->gpu_addr + 4 * sizeof(uint32_t));			  /* DW[11] */
 	}
 
 	map[HOG_STARTED_DW] = 0u;		/* DW[12]: cleared; GPU writes HOG_STARTED_SENTINEL */
@@ -282,41 +289,41 @@ static int build_hog_bb(int fd, const struct iegd_alloc_bo *hog_bo, bool stubbor
 }
 
 /**
- * build_checker_bb - Write the preempter batch into checker_bo.
+ * build_checker_bb - Write the preempter batch into checker_gpuvm.
  * @fd:         Device file descriptor.
- * @checker_bo: BO to fill.
- * @scratch_bo: Target for the CHECKER_SENTINEL write.
- * @hog_bo:     Hog BO whose stop flag (DW[13]) the checker clears.
+ * @checker_gpuvm: GPUVM to fill.
+ * @scratch_gpuvm: Target for the CHECKER_SENTINEL write.
+ * @hog_gpuvm:     Hog GPUVM whose stop flag (DW[13]) the checker clears.
  *
  * Mirrors xe preempter(): stores sentinel to scratch, clears hog stop flag,
  * then ends. Clearing DW[13] triggers the hog's MI_COND_BATCH_BUFFER_END.
  *
- *   DW[0-3]: MI_SDI → write CHECKER_SENTINEL to scratch_bo
- *   DW[4-7]: MI_SDI → write 0 to hog_bo[HOG_STOP_DW] (triggers CBBE exit)
+ *   DW[0-3]: MI_SDI → write CHECKER_SENTINEL to scratch_gpuvm
+ *   DW[4-7]: MI_SDI → write 0 to hog_gpuvm[HOG_STOP_DW] (triggers CBBE exit)
  *   DW[8]:   MI_BATCH_BUFFER_END
  */
-static int build_checker_bb(int fd, const struct iegd_alloc_bo *checker_bo, const struct iegd_alloc_bo *scratch_bo,
-							const struct iegd_alloc_bo *hog_bo)
+static int build_checker_bb(int fd, const struct iegd_alloc_gpuvm *checker_gpuvm,
+							const struct iegd_alloc_gpuvm *scratch_gpuvm, const struct iegd_alloc_gpuvm *hog_gpuvm)
 {
 	uint32_t *map = NULL;
 	int i = 0;
 
-	map = mmap(NULL, EXEC_BB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)checker_bo->handle);
+	map = mmap(NULL, EXEC_BB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)checker_gpuvm->handle);
 	if (map == MAP_FAILED) {
 		iegd_igt_failf(__FILE__, __LINE__, "build_checker_bb: mmap failed: %s", iegd_igt_strerr(errno));
 		return IEGD_IGT_RESULT_FAIL;
 	}
 
 	i = 0;
-	map[i++] = SPIN_MI_SDI;												   /* DW[0] */
-	map[i++] = ADDR_LO(scratch_bo->gpu_addr);							   /* DW[1] */
-	map[i++] = ADDR_HI(scratch_bo->gpu_addr);							   /* DW[2] */
-	map[i++] = CHECKER_SENTINEL;										   /* DW[3] */
-	map[i++] = SPIN_MI_SDI;												   /* DW[4] clear stop flag */
-	map[i++] = ADDR_LO(hog_bo->gpu_addr + HOG_STOP_DW * sizeof(uint32_t)); /* DW[5] */
-	map[i++] = ADDR_HI(hog_bo->gpu_addr + HOG_STOP_DW * sizeof(uint32_t)); /* DW[6] */
-	map[i++] = 0u;														   /* DW[7] → CBBE fires */
-	map[i++] = MI_BATCH_BUFFER_END;										   /* DW[8] */
+	map[i++] = SPIN_MI_SDI;													  /* DW[0] */
+	map[i++] = ADDR_LO(scratch_gpuvm->gpu_addr);							  /* DW[1] */
+	map[i++] = ADDR_HI(scratch_gpuvm->gpu_addr);							  /* DW[2] */
+	map[i++] = CHECKER_SENTINEL;											  /* DW[3] */
+	map[i++] = SPIN_MI_SDI;													  /* DW[4] clear stop flag */
+	map[i++] = ADDR_LO(hog_gpuvm->gpu_addr + HOG_STOP_DW * sizeof(uint32_t)); /* DW[5] */
+	map[i++] = ADDR_HI(hog_gpuvm->gpu_addr + HOG_STOP_DW * sizeof(uint32_t)); /* DW[6] */
+	map[i++] = 0u;															  /* DW[7] → CBBE fires */
+	map[i++] = MI_BATCH_BUFFER_END;											  /* DW[8] */
 
 	munmap(map, EXEC_BB_SIZE);
 	return IEGD_IGT_RESULT_SUCCESS;
@@ -330,25 +337,25 @@ static int build_checker_bb(int fd, const struct iegd_alloc_bo *checker_bo, cons
  * submit_hog - Submit the hog batch fire-and-forget (no WAIT_SEQNO).
  * @fd:     Device file descriptor.
  * @hog_eq: Hog exec queue (NORMAL priority).
- * @hog_bo: Hog batch BO built by build_hog_bb().
+ * @hog_gpuvm: Hog batch GPUVM built by build_hog_bb().
  *
- * The hog runs until the checker writes hog_bo[HOG_STOP_DW] = 0,
+ * The hog runs until the checker writes hog_gpuvm[HOG_STOP_DW] = 0,
  * triggering the MI_COND_BATCH_BUFFER_END self-exit.
  */
-static int submit_hog(int fd, uint32_t hog_eq, const struct iegd_alloc_bo *hog_bo)
+static int submit_hog(int fd, uint32_t hog_eq, const struct iegd_alloc_gpuvm *hog_gpuvm)
 {
 	struct iegd_exec_batchbuffer exec;
 	uint32_t hog_handles[1];
 	int ret = 0;
 
-	hog_handles[0] = hog_bo->handle;
+	hog_handles[0] = hog_gpuvm->handle;
 
 	memset(&exec, 0, sizeof(exec));
-	exec.batch_handles = (uintptr_t)&hog_bo->handle;
+	exec.batch_handles = (uintptr_t)&hog_gpuvm->handle;
 	exec.num_batchbuffers = 1;
 	exec.exec_queue_id = hog_eq;
-	exec.bo_handles = (uintptr_t)hog_handles;
-	exec.bo_handle_count = 1;
+	exec.gpuvm_handles = (uintptr_t)hog_handles;
+	exec.gpuvm_handle_count = 1;
 
 	ret = iegd_igt_exec_batchbuffer(fd, &exec);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
@@ -362,32 +369,32 @@ static int submit_hog(int fd, uint32_t hog_eq, const struct iegd_alloc_bo *hog_b
  * submit_checker - Submit the checker batch and capture its seqno.
  * @fd:            Device file descriptor.
  * @checker_eq:    Checker exec queue.
- * @checker_bo:    Checker batch BO built by build_checker_bb().
- * @scratch_bo:    Scratch BO referenced by the checker batch.
- * @hog_bo:        Hog BO (checker writes hog_bo[HOG_STOP_DW]).
+ * @checker_gpuvm:    Checker batch GPUVM built by build_checker_bb().
+ * @scratch_gpuvm:    Scratch GPUVM referenced by the checker batch.
+ * @hog_gpuvm:        Hog GPUVM (checker writes hog_gpuvm[HOG_STOP_DW]).
  * @checker_label: Priority label for the log ("HIGH" or "NORMAL").
  * @out_seqno:     Receives the seqno for subsequent wait_checker().
  *
  * Mirrors preempter() in xe_spin_batch.c.
  */
-static int submit_checker(int fd, uint32_t checker_eq, const struct iegd_alloc_bo *checker_bo,
-						  const struct iegd_alloc_bo *scratch_bo, const struct iegd_alloc_bo *hog_bo,
+static int submit_checker(int fd, uint32_t checker_eq, const struct iegd_alloc_gpuvm *checker_gpuvm,
+						  const struct iegd_alloc_gpuvm *scratch_gpuvm, const struct iegd_alloc_gpuvm *hog_gpuvm,
 						  const char *checker_label, uint32_t *out_seqno)
 {
 	struct iegd_exec_batchbuffer exec;
 	uint32_t checker_handles[3];
 	int ret = 0;
 
-	checker_handles[0] = checker_bo->handle;
-	checker_handles[1] = scratch_bo->handle;
-	checker_handles[2] = hog_bo->handle;
+	checker_handles[0] = checker_gpuvm->handle;
+	checker_handles[1] = scratch_gpuvm->handle;
+	checker_handles[2] = hog_gpuvm->handle;
 
 	memset(&exec, 0, sizeof(exec));
-	exec.batch_handles = (uintptr_t)&checker_bo->handle;
+	exec.batch_handles = (uintptr_t)&checker_gpuvm->handle;
 	exec.num_batchbuffers = 1;
 	exec.exec_queue_id = checker_eq;
-	exec.bo_handles = (uintptr_t)checker_handles;
-	exec.bo_handle_count = 3;
+	exec.gpuvm_handles = (uintptr_t)checker_handles;
+	exec.gpuvm_handle_count = 3;
 
 	ret = iegd_igt_exec_batchbuffer(fd, &exec);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
@@ -506,9 +513,9 @@ static int wait_checker(int fd, uint32_t checker_eq, uint32_t seqno, uint64_t t0
  * wait_checker_with_cancel_retry - Wait for checker with one ECANCELED retry.
  * @fd:            Device file descriptor.
  * @checker_eq:    Checker exec queue id.
- * @checker_bo:    Checker batch BO (needed for re-submit on ECANCELED).
- * @scratch_bo:    Scratch BO (needed for re-submit on ECANCELED).
- * @hog_bo:        Hog BO (needed for re-submit on ECANCELED).
+ * @checker_gpuvm:    Checker batch GPUVM (needed for re-submit on ECANCELED).
+ * @scratch_gpuvm:    Scratch GPUVM (needed for re-submit on ECANCELED).
+ * @hog_gpuvm:        Hog GPUVM (needed for re-submit on ECANCELED).
  * @checker_label: Priority label string for log messages.
  * @seqno:         Initial seqno from submit_checker(); updated on re-submit.
  * @t0:            Wall-clock timestamp taken just before the first submit.
@@ -524,10 +531,10 @@ static int wait_checker(int fd, uint32_t checker_eq, uint32_t seqno, uint64_t t0
  * Returns IEGD_IGT_RESULT_SUCCESS when the checker completes, or
  * IEGD_IGT_RESULT_FAIL on timeout, double-cancel, or other ioctl error.
  */
-static int wait_checker_with_cancel_retry(int fd, uint32_t checker_eq, const struct iegd_alloc_bo *checker_bo,
-										  const struct iegd_alloc_bo *scratch_bo, const struct iegd_alloc_bo *hog_bo,
-										  const char *checker_label, uint32_t *seqno, uint64_t t0, uint64_t budget_us,
-										  uint64_t *out_elapsed_us)
+static int wait_checker_with_cancel_retry(int fd, uint32_t checker_eq, const struct iegd_alloc_gpuvm *checker_gpuvm,
+										  const struct iegd_alloc_gpuvm *scratch_gpuvm,
+										  const struct iegd_alloc_gpuvm *hog_gpuvm, const char *checker_label,
+										  uint32_t *seqno, uint64_t t0, uint64_t budget_us, uint64_t *out_elapsed_us)
 {
 	int attempt = 0;
 
@@ -566,7 +573,7 @@ static int wait_checker_with_cancel_retry(int fd, uint32_t checker_eq, const str
 				*out_elapsed_us = now_us() - t0;
 				return IEGD_IGT_RESULT_FAIL;
 			}
-			ret = submit_checker(fd, checker_eq, checker_bo, scratch_bo, hog_bo, checker_label, seqno);
+			ret = submit_checker(fd, checker_eq, checker_gpuvm, scratch_gpuvm, hog_gpuvm, checker_label, seqno);
 			if (ret != IEGD_IGT_RESULT_SUCCESS) {
 				*out_elapsed_us = now_us() - t0;
 				return ret;
@@ -595,19 +602,19 @@ static int wait_checker_with_cancel_retry(int fd, uint32_t checker_eq, const str
 }
 
 /**
- * verify_scratch - Confirm the checker wrote CHECKER_SENTINEL to scratch_bo.
+ * verify_scratch - Confirm the checker wrote CHECKER_SENTINEL to scratch_gpuvm.
  * @fd:         Device file descriptor.
- * @scratch_bo: Scratch BO to read back.
+ * @scratch_gpuvm: Scratch GPUVM to read back.
  *
  * Mirrors check_buf() in iegd_bb_sdi.c.
  */
-static int verify_scratch(int fd, const struct iegd_alloc_bo *scratch_bo)
+static int verify_scratch(int fd, const struct iegd_alloc_gpuvm *scratch_gpuvm)
 {
-	uint32_t val = exec_read_scratch(fd, scratch_bo);
+	uint32_t val = exec_read_scratch(fd, scratch_gpuvm);
 
 	if (val != CHECKER_SENTINEL) {
 		iegd_igt_failf(__FILE__, __LINE__,
-					   "scratch_bo[0]: expected 0x%08x, got 0x%08x "
+					   "scratch_gpuvm[0]: expected 0x%08x, got 0x%08x "
 					   "— checker batch did not execute",
 					   CHECKER_SENTINEL, val);
 		return IEGD_IGT_RESULT_FAIL;
@@ -625,14 +632,14 @@ static int verify_scratch(int fd, const struct iegd_alloc_bo *scratch_bo)
  * @s: Scenario parameters — see struct preempt_scenario.
  *
  * Opens the device, creates a NORMAL-priority hog queue and a checker queue
- * at s->checker_priority, allocates three BOs, builds both batches, submits
+ * at s->checker_priority, allocates three GPUVMs, builds both batches, submits
  * the hog, waits for it to reach the MI_ARB_CHECK loop, then submits the
  * checker and waits for its completion.  Verifies CHECKER_SENTINEL was
- * written to scratch_bo.
+ * written to scratch_gpuvm.
  */
 static int run_preempt_scenario(const struct preempt_scenario *s)
 {
-	struct iegd_alloc_bo hog_bo, checker_bo, scratch_bo;
+	struct iegd_alloc_gpuvm hog_gpuvm, checker_gpuvm, scratch_gpuvm;
 	uint32_t hog_eq = 0, checker_eq = 0;
 	uint32_t checker_seqno = 0;
 	uint64_t t0 = 0;
@@ -641,9 +648,9 @@ static int run_preempt_scenario(const struct preempt_scenario *s)
 	const char *checker_label = NULL;
 
 	checker_label = (s->checker_priority == IEGD_EXEC_QUEUE_PRIORITY_HIGH) ? "HIGH" : "NORMAL";
-	memset(&hog_bo, 0, sizeof(hog_bo));
-	memset(&checker_bo, 0, sizeof(checker_bo));
-	memset(&scratch_bo, 0, sizeof(scratch_bo));
+	memset(&hog_gpuvm, 0, sizeof(hog_gpuvm));
+	memset(&checker_gpuvm, 0, sizeof(checker_gpuvm));
+	memset(&scratch_gpuvm, 0, sizeof(scratch_gpuvm));
 
 	/* ---- Open device ---- */
 	IEGD_IGT_REQUIRE_DEVICE(fd);
@@ -670,57 +677,57 @@ static int run_preempt_scenario(const struct preempt_scenario *s)
 
 	iegd_igt_info("hog_eq=%u (NORMAL)  checker_eq=%u (%s)", hog_eq, checker_eq, checker_label);
 
-	/* ---- Allocate BOs ---- */
-	hog_bo.size = EXEC_BB_SIZE;
-	hog_bo.vma_alignment = 4096;
-	checker_bo.size = EXEC_BB_SIZE;
-	checker_bo.vma_alignment = 4096;
-	scratch_bo.size = EXEC_BB_SIZE;
-	scratch_bo.vma_alignment = 4096;
+	/* ---- Allocate GPUVMs ---- */
+	hog_gpuvm.size = EXEC_BB_SIZE;
+	hog_gpuvm.vma_alignment = 4096;
+	checker_gpuvm.size = EXEC_BB_SIZE;
+	checker_gpuvm.vma_alignment = 4096;
+	scratch_gpuvm.size = EXEC_BB_SIZE;
+	scratch_gpuvm.vma_alignment = 4096;
 
-	ret = iegd_igt_alloc_bo(fd, &hog_bo);
+	ret = iegd_igt_alloc_gpuvm(fd, &hog_gpuvm);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
 		goto cleanup_queues;
 	}
 
-	ret = iegd_igt_alloc_bo(fd, &checker_bo);
+	ret = iegd_igt_alloc_gpuvm(fd, &checker_gpuvm);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
-		goto cleanup_hog_bo;
+		goto cleanup_hog_gpuvm;
 	}
 
-	ret = iegd_igt_alloc_bo(fd, &scratch_bo);
+	ret = iegd_igt_alloc_gpuvm(fd, &scratch_gpuvm);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
-		goto cleanup_checker_bo;
+		goto cleanup_checker_gpuvm;
 	}
 
-	ret = exec_zero_scratch(fd, &scratch_bo, "run_preempt_scenario");
+	ret = exec_zero_scratch(fd, &scratch_gpuvm, "run_preempt_scenario");
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
-		goto cleanup_scratch_bo;
+		goto cleanup_scratch_gpuvm;
 	}
 
-	iegd_igt_info("hog=0x%llx  checker=0x%llx  scratch=0x%llx", (unsigned long long)hog_bo.gpu_addr,
-				  (unsigned long long)checker_bo.gpu_addr, (unsigned long long)scratch_bo.gpu_addr);
+	iegd_igt_info("hog=0x%llx  checker=0x%llx  scratch=0x%llx", (unsigned long long)hog_gpuvm.gpu_addr,
+				  (unsigned long long)checker_gpuvm.gpu_addr, (unsigned long long)scratch_gpuvm.gpu_addr);
 
 	/* ---- Build batches ---- */
-	ret = build_hog_bb(fd, &hog_bo, s->stubborn_hog);
+	ret = build_hog_bb(fd, &hog_gpuvm, s->stubborn_hog);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
-		goto cleanup_scratch_bo;
+		goto cleanup_scratch_gpuvm;
 	}
 
-	ret = build_checker_bb(fd, &checker_bo, &scratch_bo, &hog_bo);
+	ret = build_checker_bb(fd, &checker_gpuvm, &scratch_gpuvm, &hog_gpuvm);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
-		goto cleanup_scratch_bo;
+		goto cleanup_scratch_gpuvm;
 	}
 
 	/* ---- Submit hog (fire-and-forget) and wait for it to reach the loop ---- */
-	ret = submit_hog(fd, hog_eq, &hog_bo);
+	ret = submit_hog(fd, hog_eq, &hog_gpuvm);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
-		goto cleanup_scratch_bo;
+		goto cleanup_scratch_gpuvm;
 	}
 
-	ret = wait_hog_started(fd, &hog_bo);
+	ret = wait_hog_started(fd, &hog_gpuvm);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
-		goto cleanup_scratch_bo;
+		goto cleanup_scratch_gpuvm;
 	}
 
 	if (s->stubborn_hog) {
@@ -731,7 +738,7 @@ static int run_preempt_scenario(const struct preempt_scenario *s)
 
 	/* ---- Submit checker and wait for completion ---- */
 	t0 = now_us();
-	ret = submit_checker(fd, checker_eq, &checker_bo, &scratch_bo, &hog_bo, checker_label, &checker_seqno);
+	ret = submit_checker(fd, checker_eq, &checker_gpuvm, &scratch_gpuvm, &hog_gpuvm, checker_label, &checker_seqno);
 	if (ret != IEGD_IGT_RESULT_SUCCESS) {
 		goto cleanup_hog;
 	}
@@ -739,7 +746,7 @@ static int run_preempt_scenario(const struct preempt_scenario *s)
 	if (s->allow_cancel_retry) {
 		uint64_t budget_us = s->wait_budget_us ? s->wait_budget_us : PREEMPT_TIMEOUT_BUDGET_US;
 
-		ret = wait_checker_with_cancel_retry(fd, checker_eq, &checker_bo, &scratch_bo, &hog_bo, checker_label,
+		ret = wait_checker_with_cancel_retry(fd, checker_eq, &checker_gpuvm, &scratch_gpuvm, &hog_gpuvm, checker_label,
 											 &checker_seqno, t0, budget_us, &elapsed_us);
 		if (ret != IEGD_IGT_RESULT_SUCCESS) {
 			goto cleanup_hog;
@@ -760,19 +767,19 @@ static int run_preempt_scenario(const struct preempt_scenario *s)
 		}
 	}
 
-	ret = verify_scratch(fd, &scratch_bo);
+	ret = verify_scratch(fd, &scratch_gpuvm);
 
 cleanup_hog:
 	/* Hog exits via CBBE once checker writes HOG_STOP_DW=0; destroy for cleanup. */
 	exec_destroy_queue(fd, hog_eq);
 	hog_eq = 0;
 
-cleanup_scratch_bo:
-	(void)exec_free_bo(fd, scratch_bo.handle);
-cleanup_checker_bo:
-	(void)exec_free_bo(fd, checker_bo.handle);
-cleanup_hog_bo:
-	(void)exec_free_bo(fd, hog_bo.handle);
+cleanup_scratch_gpuvm:
+	(void)exec_free_gpuvm(fd, scratch_gpuvm.handle);
+cleanup_checker_gpuvm:
+	(void)exec_free_gpuvm(fd, checker_gpuvm.handle);
+cleanup_hog_gpuvm:
+	(void)exec_free_gpuvm(fd, hog_gpuvm.handle);
 cleanup_queues:
 	if (checker_eq) {
 		exec_destroy_queue(fd, checker_eq);
@@ -786,17 +793,17 @@ cleanup_queues:
 }
 
 /* ------------------------------------------------------------------ */
-/* Subtest: preempt-clean                                              */
+/* Subtest: subtest_01_preempt_clean                                  */
 /* ------------------------------------------------------------------ */
 
 /**
- * subtest_preempt_clean - HIGH-priority checker preempts hog at MI_ARB_CHECK.
+ * subtest_01_preempt_clean - HIGH-priority checker preempts hog at MI_ARB_CHECK.
  *
  * Orchestrates hog setup, checker submission, and preemption verification.
  * Overall flow mirrors xe_spin_fixed_duration(SPIN_FIX_DURATION_PREEMPT) +
  * preempter() in xe_spin_batch.c.
  */
-static int subtest_preempt_clean(void)
+static int subtest_01_preempt_clean(void)
 {
 	static const struct preempt_scenario s = {
 		.checker_priority = IEGD_EXEC_QUEUE_PRIORITY_HIGH,
@@ -817,11 +824,11 @@ static int subtest_preempt_clean(void)
  * the GuC will NOT preempt the hog at an MI_ARB_CHECK point immediately;
  * instead the checker must wait for the 1 ms timeslice boundary.  Verifies
  * that the fair-scheduler still allows the checker to run and write
- * CHECKER_SENTINEL to scratch_bo — i.e., equal-priority scheduling is live.
+ * CHECKER_SENTINEL to scratch_gpuvm — i.e., equal-priority scheduling is live.
  *
- * Contrasts with preempt-clean: no tight timing assertion.
+ * Contrasts with subtest_01_preempt_clean: no tight timing assertion.
  */
-static int subtest_preempt_normal_checker(void)
+static int subtest_02_preempt_normal_checker(void)
 {
 	static const struct preempt_scenario s = {
 		.checker_priority = IEGD_EXEC_QUEUE_PRIORITY_NORMAL,
@@ -846,7 +853,7 @@ static int subtest_preempt_normal_checker(void)
  * within 10 s.  Elapsed must be >= 500 ms to exclude clean MI_ARB_CHECK
  * preemption (which would indicate build_hog_bb() has a bug).
  */
-static int subtest_preempt_timeout(void)
+static int subtest_03_preempt_timeout(void)
 {
 	static const struct preempt_scenario s = {
 		.checker_priority = IEGD_EXEC_QUEUE_PRIORITY_NORMAL,
@@ -866,28 +873,28 @@ static int subtest_preempt_timeout(void)
 
 static const struct iegd_igt_subtest subtests[] = {
 	{
-		.name = "preempt-clean",
+		.name = "subtest_01_preempt_clean",
 		.description = "HIGH-priority exec queue preempts NORMAL-priority hog via "
 					   "MI_ARB_CHECK (clean preemption, no engine reset required). "
 					   "Checker must complete within 200 ms.",
-		.run = subtest_preempt_clean,
+		.run = subtest_01_preempt_clean,
 	},
 	{
-		.name = "preempt-normal-checker",
+		.name = "subtest_02_preempt_normal_checker",
 		.description = "NORMAL-priority checker competes with NORMAL-priority hog via "
 					   "timeslice rotation (no priority preemption). "
 					   "Verifies equal-priority fair scheduling is live.",
-		.run = subtest_preempt_normal_checker,
+		.run = subtest_02_preempt_normal_checker,
 	},
 	{
-		.name = "preempt-timeout",
+		.name = "subtest_03_preempt_timeout",
 		.description = "NORMAL-priority checker is blocked by a stubborn NORMAL-priority "
 					   "hog with no MI_ARB_CHECK (no clean preemption point). "
 					   "GuC must fall back to force-preemption (preempt_timeout_us=640 ms) "
 					   "or IEGD hangcheck (2 s) triggers a GT reset. "
 					   "Checker must complete within 10 s; elapsed must be >= 500 ms "
 					   "(proving the clean MI_ARB_CHECK path did not fire).",
-		.run = subtest_preempt_timeout,
+		.run = subtest_03_preempt_timeout,
 	},
 };
 

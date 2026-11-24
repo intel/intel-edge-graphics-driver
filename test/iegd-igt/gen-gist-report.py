@@ -76,20 +76,7 @@ def generate(data, result_dir, redact_values):
         f' | {summary.get("skip", 0)} |'
     )
     lines.append('')
-    lines.append('## Results')
-    lines.append('')
-    lines.append('| # | Test | Subtest | Status | Time |')
-    lines.append('|--:|------|---------|--------|-----:|')
-    for i, r in enumerate(results, 1):
-        status = r.get('status', 'fail')
-        icon = {'success': '✅', 'skip': '⏭️'}.get(status, '❌')
-        elapsed = f'{r.get("elapsed_ms", 0) / 1000:.3f}s'
-        lines.append(
-            f'| {i} | `{r.get("binary", "")}` | `{r.get("subtest", "")}`'
-            f' | {icon} {status} | {elapsed} |'
-        )
-
-    # Use the same default as the results table so entries with a missing
+    # Use the same default as the results table below so entries with a missing
     # 'status' field are consistently treated as failures in both places.
     failures = [r for r in results if r.get('status', 'fail') == 'fail']
     if failures:
@@ -122,6 +109,22 @@ def generate(data, result_dir, redact_values):
             lines.append('</code></pre>')
             lines.append('</details>')
             lines.append('')
+
+    # The full results table is long (one row per subtest), so it goes after
+    # the failure logs: failures are what the reader opened the report for.
+    table = ['## Results', '']
+    table.append('| # | Test | Subtest | Status | Time |')
+    table.append('|--:|------|---------|--------|-----:|')
+    for i, r in enumerate(results, 1):
+        status = r.get('status', 'fail')
+        icon = {'success': '✅', 'skip': '⏭️'}.get(status, '❌')
+        elapsed = f'{r.get("elapsed_ms", 0) / 1000:.3f}s'
+        table.append(
+            f'| {i} | `{r.get("binary", "")}` | `{r.get("subtest", "")}`'
+            f' | {icon} {status} | {elapsed} |'
+        )
+    lines.append('')
+    lines.extend(table)
 
     md = '\n'.join(lines) + '\n'
 

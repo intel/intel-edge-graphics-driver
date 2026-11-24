@@ -5,13 +5,17 @@
 
 #include "oal.h"
 #include "iegd.h"
+#include "iegd_render.h"
 #include "hal.h"
 #include "idr.h"
 #include "vam.h"
 #include "ggtt.h"
 #include "ppgtt.h"
+#include "exec_queue.h"
 #include "file_priv.h"
 #include "pciids.h"
+#include "platform.h"
+#include "device_platform.h"
 #include "iegd_sysfs.h"
 
 /*
@@ -24,8 +28,7 @@ void __weak iegd_sysfs_fini(struct iegd_device *dev) {}
 
 static const oal_pci_device_id_t iegd_pci_ids[] = {
 	// clang-format off
-	INTEL_PTL_IDS(INTEL_VGA_DEVICE, IEGD_PLATFORM_PTL),
-	INTEL_WCL_IDS(INTEL_VGA_DEVICE, IEGD_PLATFORM_WCL),
+	IEGD_PLATFORM_PCI_IDS
 	{ }
 	// clang-format on
 };
@@ -52,6 +55,7 @@ static const oal_file_ops_t iegd_fops = {
 	.open = iegd_open,
 	.release = iegd_release,
 	.read = iegd_read,
+	.poll = iegd_poll,
 	.mmap = iegd_mmap,
 	.unlocked_ioctl = iegd_ioctl,
 	.llseek = oal_noop_llseek,
@@ -89,6 +93,7 @@ static s32 iegd_pci_probe(oal_pci_dev_t *pdev, UNUSED const oal_pci_device_id_t 
 {
 	s32 ret = 0;
 	struct iegd_device *iegd_dev = NULL;
+	const struct iegd_platform_desc *platform_desc = NULL;
 
 	INFO("iegd: Probing device %04x:%04x\n", oal_pci_vendor_id(pdev), oal_pci_device_id(pdev));
 
@@ -98,17 +103,29 @@ static s32 iegd_pci_probe(oal_pci_dev_t *pdev, UNUSED const oal_pci_device_id_t 
 		ERR("iegd: Failed to allocate device structure\n");
 		return -ENOMEM;
 	}
+	oal_mutex_init(&iegd_dev->exec_queue_destroy_lock);
+	iegd_dev->exec_queue_destroy_stopping = false;
+	oal_atomic_set(&iegd_dev->exec_queue_destroy_count, 0);
+	oal_init_waitqueue_head(&iegd_dev->exec_queue_destroy_wq);
 
 	/* Initialize device structure */
 	iegd_dev->pdev = pdev;
 
 	/* Identify platform from PCI device ID table driver_data */
-	iegd_dev->platform = (enum iegd_platform)id->driver_data;
-	INFO("iegd: Platform: %s\n", iegd_dev->platform == IEGD_PLATFORM_WCL ? "WCL" : "PTL");
+	platform_desc = (const struct iegd_platform_desc *)(uintptr_t)id->driver_data;
+	if (!platform_desc) {
+		ERR("iegd: Missing platform descriptor\n");
+		ret = -ENODEV;
+		goto err_free_dev;
+	}
+	iegd_dev->platform = platform_desc->platform;
+	iegd_dev->platform_desc = platform_desc;
+	iegd_dev->render_enabled = IEGD_ENABLE_RENDER && !platform_desc->device_ops->display_only;
+	INFO("iegd: Platform: %s\n", platform_desc->name);
 
-	/* Assume flat-CCS is available on Xe2; flat_ccs_probe() downgrades
-	 * this to false at bring-up if BIOS did not enable the carveout. */
-	iegd_dev->has_flat_ccs = true;
+	/* Assume flat-CCS is disabled by default; flat_ccs_probe() enables
+	 * or downgrades this as appropriate for flat-CCS platforms. */
+	iegd_dev->has_flat_ccs = false;
 
 	/* Enable PCI device */
 	ret = oal_pci_enable_device(pdev);
@@ -207,6 +224,14 @@ static s32 iegd_pci_probe(oal_pci_dev_t *pdev, UNUSED const oal_pci_device_id_t 
 	oal_spin_lock_init(&iegd_dev->rc6_lock);
 	oal_spin_lock_init(&iegd_dev->freq_lock);
 
+	/* Async page-flip offload: one in-flight slot per pipe + completion worker. */
+	for (u32 pipe = 0; pipe < MAX_NUM_PIPES; pipe++) {
+		iegd_dev->async_flip[pipe].dev = iegd_dev;
+		iegd_dev->async_flip[pipe].pending = false;
+		iegd_dev->async_flip[pipe].stopping = false;
+		oal_init_work(&iegd_dev->async_flip[pipe].work, iegd_async_flip_work_fn);
+	}
+
 	/* initialize global idr */
 	iegd_idr_init(&iegd_dev->global_idr);
 
@@ -266,6 +291,7 @@ err_device_destroy:
 	oal_device_destroy(iegd_class, iegd_devt);
 err_cdev_del:
 	oal_cdev_del(&iegd_dev->cdev);
+	IEGD_RENDER_EXEC_QUEUE_DRAIN(iegd_dev);
 err_after_interrupt_install:
 	interrupt_uninstall(iegd_dev);
 	device_deinit(iegd_dev);
@@ -279,6 +305,7 @@ err_release_regions:
 err_disable_device:
 	oal_pci_disable_device(pdev);
 err_free_dev:
+	oal_mutex_destroy(&iegd_dev->exec_queue_destroy_lock);
 	oal_free(iegd_dev);
 	return ret;
 }
@@ -295,6 +322,13 @@ static void iegd_pci_remove(oal_pci_dev_t *pdev)
 	INFO("iegd: Removing device\n");
 
 	if (dev) {
+		/* Stop new opens and drain accepted queue teardown before device teardown. */
+		oal_cdev_del(&dev->cdev);
+		IEGD_RENDER_EXEC_QUEUE_DRAIN(dev);
+
+		/* Remove sysfs callbacks before canceling workers they can request. */
+		iegd_sysfs_fini(dev);
+
 		/*
 		 * Stop the async recovery/reset workers before tearing down.
 		 * Either may be queued or running (e.g. a wedge recovery in
@@ -302,28 +336,21 @@ static void iegd_pci_remove(oal_pci_dev_t *pdev)
 		 * use-after-free.  cancel_work_sync waits for any in-flight
 		 * worker to finish and prevents requeued ones from starting.
 		 */
-		oal_cancel_work_sync(&dev->wedge_recovery_worker);
-		oal_cancel_work_sync(&dev->gt_reset_worker);
+		IEGD_RENDER_CANCEL_RECOVERY_WORKERS(dev);
 
-		/*
-		 * Remove sysfs group first, before any resources it accesses
-		 * are freed. sysfs_remove_group() is synchronous — it waits for
-		 * any in-flight show/store callback to finish before returning,
-		 * ensuring no callback races against the teardown below.
-		 */
-		iegd_sysfs_fini(dev);
-
+		/* Gate new async flips, drain a running worker, and release queued work. */
+		iegd_async_flip_shutdown(dev);
 		interrupt_uninstall(dev);
 		device_deinit(dev);
 		iegd_idr_fini(&dev->global_idr);
 		oal_mutex_destroy(&dev->scanout_owner_lock);
 		oal_mutex_destroy(&dev->display_lock);
 		oal_mutex_destroy(&dev->fw_lock);
+		oal_mutex_destroy(&dev->exec_queue_destroy_lock);
 
 		ggtt_fini(&dev->ggtt);
 
 		oal_device_destroy(iegd_class, iegd_devt);
-		oal_cdev_del(&dev->cdev);
 		oal_iounmap(dev->mmio_base);
 		iegd_release_requested_regions(pdev, dev);
 
@@ -334,7 +361,6 @@ static void iegd_pci_remove(oal_pci_dev_t *pdev)
 		 * blocking pci_reset_function()/FLR here: on this integrated
 		 * part an FLR in the detach path can stall indefinitely (the
 		 * function never signals reset-complete once BARs are released),
-		 * wedging rmmod in uninterruptible D state.  The GT reset is the
 		 * safe, bounded equivalent for handing back clean hardware.
 		 */
 		oal_pci_disable_device(pdev);

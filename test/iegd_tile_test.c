@@ -5,7 +5,7 @@
  * iegd_tiling - Visual tiling test with color blocks.
  *
  * Step 1 (CPU access):
- *   Query display geometry, allocate a scanout BO, fill it with color
+ *   Query display geometry, allocate a scanout GPUVM, fill it with color
  *   blocks using CPU writes (tile-aware), page flip, wait for keypress.
  *
  * Step 2 (GPU render_copy loop):
@@ -104,6 +104,8 @@ struct local_fb_info
 	uint64_t gpu_addr;
 };
 
+static char g_target_display[IEGD_DISPLAY_NAME_LEN] = {0};
+
 static int page_flip(int fd, uint32_t handle)
 {
 	struct iegd_page_flip flip;
@@ -112,6 +114,10 @@ static int page_flip(int fd, uint32_t handle)
 
 	memset(&flip, 0, sizeof(flip));
 	memset(&wb, 0, sizeof(wb));
+	if (g_target_display[0] != '\0') {
+		snprintf(flip.display_name, sizeof(flip.display_name), "%s", g_target_display);
+		snprintf(wb.display_name, sizeof(wb.display_name), "%s", g_target_display);
+	}
 	wb.flags = IEGD_PAGE_FLIP_QUERY;
 	ret = ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb);
 	if (ret < 0)
@@ -126,7 +132,7 @@ static int page_flip(int fd, uint32_t handle)
 	return ioctl(fd, IEGD_IOCTL_WAIT_PAGE_FLIP, &wb);
 }
 
-static int alloc_and_map(int fd, uint32_t size, struct iegd_alloc_bo *alloc, void **map_out)
+static int alloc_and_map(int fd, uint32_t size, struct iegd_alloc_gpuvm *alloc, void **map_out)
 {
 	int ret = 0;
 
@@ -134,17 +140,17 @@ static int alloc_and_map(int fd, uint32_t size, struct iegd_alloc_bo *alloc, voi
 	alloc->size = size;
 	alloc->vma_alignment = 4096;
 
-	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, alloc);
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, alloc);
 	if (ret < 0) {
-		(void)dprintf(STDERR_FILENO, "ALLOC_BO (%u bytes) failed: %s\n", size, IEGD_TEST_STRERR(errno));
+		(void)dprintf(STDERR_FILENO, "ALLOC_GPUVM (%u bytes) failed: %s\n", size, IEGD_TEST_STRERR(errno));
 		return -1;
 	}
 
 	*map_out = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, alloc->handle);
 	if (*map_out == MAP_FAILED) {
 		(void)dprintf(STDERR_FILENO, "mmap (handle=0x%x) failed: %s\n", alloc->handle, IEGD_TEST_STRERR(errno));
-		struct iegd_bo_handle fh = {.handle = alloc->handle};
-		ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+		struct iegd_close_gpuvm fh = {.handle = alloc->handle};
+		ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 		return -1;
 	}
 	return 0;
@@ -153,29 +159,47 @@ static int alloc_and_map(int fd, uint32_t size, struct iegd_alloc_bo *alloc, voi
 static int alloc_scanout(int fd, struct local_fb_info *fb)
 {
 	struct iegd_display_info disp;
-	struct iegd_alloc_bo alloc;
+	struct iegd_display_list display_list;
+	struct iegd_alloc_gpuvm alloc;
 	int ret = 0;
 
-	memset(&disp, 0, sizeof(disp));
-	ret = ioctl(fd, IEGD_IOCTL_GET_DISPLAY_INFO, &disp);
-	if (ret < 0) {
+	memset(&display_list, 0, sizeof(display_list));
+	ret = ioctl(fd, IEGD_IOCTL_GET_DISPLAY_LIST, &display_list);
+	if (ret < 0 || display_list.count == 0) {
 		int saved_errno = errno;
-		(void)dprintf(STDERR_FILENO, "GET_DISPLAY_INFO failed: %s\n", IEGD_TEST_STRERR(saved_errno));
+		(void)dprintf(STDERR_FILENO, "GET_DISPLAY_LIST failed: %s\n", IEGD_TEST_STRERR(saved_errno));
 		errno = saved_errno;
 		return -1;
 	}
+	disp = display_list.displays[0];
+	if (g_target_display[0] != '\0') {
+		for (u32 i = 0; i < display_list.count; i++) {
+			if (strcmp(display_list.displays[i].display_name, g_target_display) == 0) {
+				disp = display_list.displays[i];
+				break;
+			}
+		}
+		if (strcmp(disp.display_name, g_target_display) != 0) {
+			errno = EINVAL;
+			(void)dprintf(STDERR_FILENO, "Display %s not found\n", g_target_display);
+			return -1;
+		}
+	}
+	printf("Output display: %s (index %u)%s\n", disp.display_name, disp.display_index,
+		   g_target_display[0] != '\0' ? "" : " [default]");
 
 	memset(&alloc, 0, sizeof(alloc));
 	alloc.vma_alignment = 1;
 	alloc.flags = IEGD_ALLOC_SCANOUT;
-	ret = ioctl(fd, IEGD_IOCTL_ALLOC_BO, &alloc);
+	snprintf(alloc.display_name, sizeof(alloc.display_name), "%s", disp.display_name);
+	ret = ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &alloc);
 	if (ret < 0) {
 		int saved_errno = errno;
 		if (saved_errno == EACCES) {
-			(void)dprintf(STDERR_FILENO, "ALLOC_BO(SCANOUT) denied: not the display owner "
+			(void)dprintf(STDERR_FILENO, "ALLOC_GPUVM(SCANOUT) denied: not the display owner "
 										 "(another process holds scanout/page-flip permission)\n");
 		} else {
-			(void)dprintf(STDERR_FILENO, "ALLOC_BO(SCANOUT) failed: %s\n", IEGD_TEST_STRERR(saved_errno));
+			(void)dprintf(STDERR_FILENO, "ALLOC_GPUVM(SCANOUT) failed: %s\n", IEGD_TEST_STRERR(saved_errno));
 		}
 		errno = saved_errno;
 		return -1;
@@ -192,10 +216,10 @@ static int alloc_scanout(int fd, struct local_fb_info *fb)
 	return 0;
 }
 
-static void free_bo(int fd, uint32_t handle)
+static void free_gpuvm(int fd, uint32_t handle)
 {
-	struct iegd_bo_handle fh = {.handle = handle};
-	ioctl(fd, IEGD_IOCTL_FREE_BO, &fh);
+	struct iegd_close_gpuvm fh = {.handle = handle};
+	ioctl(fd, IEGD_IOCTL_CLOSE_GPUVM, &fh);
 }
 
 /**
@@ -231,60 +255,73 @@ static const struct tiling_test tiling_tests[] = {
 };
 #define NUM_TILING_TESTS (sizeof(tiling_tests) / sizeof(tiling_tests[0]))
 
-/* ── Main ────────────────────────────────────────────────────────────── */
-
-int main(void)
+static int discover_all_displays(int fd, struct iegd_display_info *displays, int max_displays)
 {
-	int fd = -1, ret = 0;
-	int display_denied = 0; /* set to 1 when EACCES prevents display output */
+	struct iegd_display_list list = {0};
+	int count = 0;
+
+	if (ioctl(fd, IEGD_IOCTL_GET_DISPLAY_LIST, &list) < 0) {
+		return -1;
+	}
+	count = (int)list.count;
+	if (count > max_displays) {
+		count = max_displays;
+	}
+	memcpy(displays, list.displays, (size_t)count * sizeof(*displays));
+	return count;
+}
+
+static int run_tile_test_for_display(int fd, const char *disp_name, size_t stage)
+{
+	int ret = 0;
+	int display_denied = 0;
 	struct local_fb_info fb;
 
-	fd = open("/dev/iegd", O_RDWR);
-	if (fd < 0) {
-		(void)dprintf(STDERR_FILENO, "Failed to open /dev/iegd: %s\n", IEGD_TEST_STRERR(errno));
-		return 1;
+	if (disp_name && disp_name[0] != '\0') {
+		snprintf(g_target_display, sizeof(g_target_display), "%s", disp_name);
+	} else {
+		g_target_display[0] = '\0';
 	}
 
 	/* ════════════════════════════════════════════════════════════════
 	 * Step 1: CPU access — fill backbuffer with color blocks directly
 	 * ════════════════════════════════════════════════════════════════ */
-	printf("=== Step 1: CPU access (color blocks -> backbuffer) ===\n");
+	if (stage == 0) {
+		printf("=== Step 1: CPU access on %s (color blocks -> backbuffer) ===\n", disp_name[0] ? disp_name : "default");
 
-	memset(&fb, 0, sizeof(fb));
-	if (alloc_scanout(fd, &fb) < 0) {
-		int rc = (errno == EACCES) ? 0 : 1;
-		close(fd);
-		return rc;
+		memset(&fb, 0, sizeof(fb));
+		if (alloc_scanout(fd, &fb) < 0) {
+			int rc = (errno == EACCES) ? 0 : 1;
+			return rc;
+		}
+		printf("FB: %ux%u stride=%u tiling=%u handle=0x%x gpu=0x%llx\n", fb.width, fb.height, fb.stride, fb.tiling,
+			   fb.handle, (unsigned long long)fb.gpu_addr);
+
+		void *map = mmap(NULL, fb.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, fb.handle);
+		if (map == MAP_FAILED) {
+			(void)dprintf(STDERR_FILENO, "mmap backbuffer failed: %s\n", IEGD_TEST_STRERR(errno));
+			free_gpuvm(fd, fb.handle);
+			return 1;
+		}
+
+		memset(map, 0, fb.size);
+		fill_color_blocks(map, fb.width, fb.height, fb.stride, fb.tiling, palette_cpu, NCOLORS(palette_cpu), 128, 15);
+		if (munmap(map, fb.size) < 0) {
+			perror("munmap backbuffer failed");
+			free_gpuvm(fd, fb.handle);
+			return 1;
+		}
+
+		ret = page_flip(fd, fb.handle);
+		if (ret < 0) {
+			(void)dprintf(STDERR_FILENO, "Page flip (step 1) failed: %s\n", IEGD_TEST_STRERR(errno));
+			free_gpuvm(fd, fb.handle);
+			return 1;
+		}
+
+		free_gpuvm(fd, fb.handle);
+		return 0;
 	}
-	printf("FB: %ux%u stride=%u tiling=%u handle=0x%x gpu=0x%llx\n", fb.width, fb.height, fb.stride, fb.tiling,
-		   fb.handle, (unsigned long long)fb.gpu_addr);
-
-	void *map = mmap(NULL, fb.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, fb.handle);
-	if (map == MAP_FAILED) {
-		(void)dprintf(STDERR_FILENO, "mmap backbuffer failed: %s\n", IEGD_TEST_STRERR(errno));
-		free_bo(fd, fb.handle);
-		close(fd);
-		return 1;
-	}
-
-	memset(map, 0, fb.size);
-	fill_color_blocks(map, fb.width, fb.height, fb.stride, fb.tiling, palette_cpu, NCOLORS(palette_cpu), 128, 15);
-	if (munmap(map, fb.size) < 0) {
-		perror("munmap backbuffer failed");
-		ret = -1;
-		free_bo(fd, fb.handle);
-		goto out;
-	}
-
-	ret = page_flip(fd, fb.handle);
-	if (ret < 0) {
-		(void)dprintf(STDERR_FILENO, "Page flip (step 1) failed: %s\n", IEGD_TEST_STRERR(errno));
-		goto out;
-	}
-	printf("Step 1 displayed. Check for corruption. Press Enter to continue...\n");
-	getchar();
-
-	free_bo(fd, fb.handle);
 
 	/* ════════════════════════════════════════════════════════════════
 	 * Step 2: GPU render_copy loop — linear, xtile, tile4
@@ -298,13 +335,14 @@ int main(void)
 	ret = ioctl(fd, IEGD_IOCTL_EXEC_QUEUE_CREATE, &eq);
 	if (ret < 0) {
 		(void)dprintf(STDERR_FILENO, "EXEC_QUEUE_CREATE failed: %s\n", IEGD_TEST_STRERR(errno));
-		goto out;
+		return 1;
 	}
 	int eq_id = (int)eq.exec_queue_id;
+	struct iegd_exec_queue_destroy destroy_eq = {.exec_queue_id = (uint32_t)eq_id};
 
-	for (size_t t = 0; t < NUM_TILING_TESTS; t++) {
+	for (size_t t = stage - 1; t < stage; t++) {
 		const struct tiling_test *tt = &tiling_tests[t];
-		/* Allocate a fresh scanout BO for this presentation */
+		/* Allocate a fresh scanout GPUVM for this presentation */
 		struct local_fb_info dst_fb;
 		memset(&dst_fb, 0, sizeof(dst_fb));
 		if (alloc_scanout(fd, &dst_fb) < 0) {
@@ -315,8 +353,8 @@ int main(void)
 			goto out_destroy_eq;
 		}
 
-		printf("\n=== Step 2.%zu: GPU render_copy (%s src -> %s backbuffer) ===\n", t + 1, tt->name,
-			   tiling_name(dst_fb.tiling));
+		printf("\n=== Step 2.%zu on %s: GPU render_copy (%s src -> %s backbuffer) ===\n", t + 1,
+			   disp_name[0] ? disp_name : "default", tt->name, tiling_name(dst_fb.tiling));
 
 		/* Compute source buffer geometry */
 		uint32_t src_stride = compute_stride(dst_fb.width, tt->tiling);
@@ -327,7 +365,7 @@ int main(void)
 			   dst_fb.stride, dst_fb.handle);
 
 		/* Allocate and fill source buffer */
-		struct iegd_alloc_bo src_alloc;
+		struct iegd_alloc_gpuvm src_alloc;
 		void *src_map = NULL;
 		if (alloc_and_map(fd, src_size, &src_alloc, &src_map) < 0) {
 			goto out_free_dst;
@@ -358,10 +396,10 @@ int main(void)
 		struct render_rect full_rect = {.x = 0, .y = 0, .w = dst_fb.width, .h = dst_fb.height};
 
 		/* Allocate batch buffer, build, submit */
-		struct iegd_alloc_bo bb_alloc;
+		struct iegd_alloc_gpuvm bb_alloc;
 		void *bb_map = NULL;
 		if (alloc_and_map(fd, BB_SIZE, &bb_alloc, &bb_map) < 0) {
-			free_bo(fd, src_alloc.handle);
+			free_gpuvm(fd, src_alloc.handle);
 			goto out_free_dst;
 		}
 
@@ -372,26 +410,26 @@ int main(void)
 
 		/* Submit */
 		uint32_t bb_handle = bb_alloc.handle;
-		uint32_t bo_handles[3] = {bb_alloc.handle, src_alloc.handle, dst_fb.handle};
+		uint32_t gpuvm_handles[3] = {bb_alloc.handle, src_alloc.handle, dst_fb.handle};
 		struct iegd_exec_batchbuffer exec = {
 			.batch_handles = (uintptr_t)&bb_handle,
 			.num_batchbuffers = 1,
 			.exec_queue_id = (uint32_t)eq_id,
-			.bo_handles = (uintptr_t)bo_handles,
-			.bo_handle_count = 3,
+			.gpuvm_handles = (uintptr_t)gpuvm_handles,
+			.gpuvm_handle_count = 3,
 		};
 		ret = ioctl(fd, IEGD_IOCTL_EXEC_BATCHBUFFER, &exec);
 		if (ret < 0) {
 			(void)dprintf(STDERR_FILENO, "EXEC_BATCHBUFFER (%s) failed: %s\n", tt->name, IEGD_TEST_STRERR(errno));
-			free_bo(fd, bb_alloc.handle);
-			free_bo(fd, src_alloc.handle);
+			free_gpuvm(fd, bb_alloc.handle);
+			free_gpuvm(fd, src_alloc.handle);
 			goto out_free_dst;
 		}
 		printf("  GPU blit submitted (seqno=%llu)\n", (unsigned long long)exec.seqno);
 
-		/* Kernel holds kref on BOs — free batch and src immediately */
-		free_bo(fd, bb_alloc.handle);
-		free_bo(fd, src_alloc.handle);
+		/* Kernel holds kref on GPUVMs — free batch and src immediately */
+		free_gpuvm(fd, bb_alloc.handle);
+		free_gpuvm(fd, src_alloc.handle);
 
 		/* Page flip and wait */
 		ret = page_flip(fd, dst_fb.handle);
@@ -399,22 +437,79 @@ int main(void)
 			(void)dprintf(STDERR_FILENO, "Page flip (%s) failed: %s\n", tt->name, IEGD_TEST_STRERR(errno));
 			goto out_free_dst;
 		}
-		printf("  %s displayed. Check for corruption. Press Enter to continue...\n", tt->name);
-		getchar();
+		printf("  %s displayed.\n", tt->name);
 
 	out_free_dst:
-		free_bo(fd, dst_fb.handle);
+		free_gpuvm(fd, dst_fb.handle);
 		if (ret < 0)
 			break;
 	}
 
-	printf("\nDone.\n");
+out_destroy_eq:
+	ioctl(fd, IEGD_IOCTL_EXEC_QUEUE_DESTROY, &destroy_eq);
 
-out_destroy_eq: {
-	struct iegd_exec_queue_destroy d = {.exec_queue_id = (uint32_t)eq_id};
-	ioctl(fd, IEGD_IOCTL_EXEC_QUEUE_DESTROY, &d);
-}
-out:
-	close(fd);
 	return (ret < 0 && !display_denied) ? 1 : 0;
+}
+
+/* ── Main ────────────────────────────────────────────────────────────── */
+
+int main(int argc, char *argv[])
+{
+	int fd = -1, ret = 0;
+	char target_display[IEGD_DISPLAY_NAME_LEN] = {0};
+	struct iegd_display_info displays[4] = {{0}};
+	int display_count = 0;
+
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+			snprintf(target_display, sizeof(target_display), "%s", argv[++i]);
+		} else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+			printf("Usage: %s [-h|--help] [-d display]\n", argv[0]);
+			return 0;
+		}
+	}
+
+	fd = open("/dev/iegd", O_RDWR);
+	if (fd < 0) {
+		(void)dprintf(STDERR_FILENO, "Failed to open /dev/iegd: %s\n", IEGD_TEST_STRERR(errno));
+		return 1;
+	}
+
+	if (target_display[0] != '\0') {
+		snprintf(displays[0].display_name, sizeof(displays[0].display_name), "%s", target_display);
+		display_count = 1;
+	} else {
+		display_count = discover_all_displays(fd, displays, 4);
+		if (display_count < 0) {
+			(void)dprintf(STDERR_FILENO, "GET_DISPLAY_LIST failed: %s\n", IEGD_TEST_STRERR(errno));
+			close(fd);
+			return 1;
+		}
+		if (display_count == 0) {
+			(void)dprintf(STDERR_FILENO, "No active displays found\n");
+			close(fd);
+			return 1;
+		}
+	}
+
+	for (size_t stage = 0; stage <= NUM_TILING_TESTS && ret == 0; stage++) {
+		printf("\n============================================================\n");
+		printf("Running %s on all initialized displays\n",
+			   stage == 0 ? "CPU access test" : tiling_tests[stage - 1].name);
+		printf("============================================================\n");
+
+		for (int d = 0; d < display_count; d++) {
+			ret = run_tile_test_for_display(fd, displays[d].display_name, stage);
+			if (ret != 0) {
+				break;
+			}
+		}
+		if (ret == 0) {
+			printf("Stage complete on all displays. Check for corruption. Press Enter to continue...\n");
+			getchar();
+		}
+	}
+
+	close(fd);
+	return ret;
 }

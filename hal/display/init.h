@@ -13,7 +13,7 @@
 
 struct pci_dev;
 struct iegd_device;
-struct iegd_buffer;
+struct iegd_buffer_object;
 struct display_proto_ops;
 
 /**
@@ -33,8 +33,8 @@ void display_gop_teardown_all(struct iegd_device *iegd_dev);
  * @iegd_dev: IEGD device structure
  * @width: Display width in pixels
  * @height: Display height in pixels
- * @port: DDI port (0=A, 1=B, etc.)
- * @pipe: Pipe number (0=A, 1=B, etc.)
+ * @port_param: DDI port (0=A, 1=B, etc.); values above IEGD_MAX_PORT return -EINVAL
+ * @pipe_param: Pipe number (0=A, 1=B, etc.); values above IEGD_MAX_PIPE return -EINVAL
  * @proto: display output protocol (IEGD_PROTO_HDMI, IEGD_PROTO_DP, etc.)
  *
  * 5-phase init: Power → PHY/PLL → Pipe/Transcoder → DDI → Pipe/runtime setup
@@ -44,7 +44,7 @@ void display_gop_teardown_all(struct iegd_device *iegd_dev);
  *
  * Return: 0 on success, negative on failure
  */
-int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port, u8 pipe,
+int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u32 port_param, u32 pipe_param,
 					enum iegd_display_proto proto, u32 preferred_refresh);
 
 /**
@@ -54,9 +54,8 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u8 port
  *
  * Writes a surface base address into the plane surface register.
  *
- * Return: 0 on success, negative on failure
  */
-int display_program_plane_surface(u8 pipe, u64 gpu_addr);
+void display_program_plane_surface(u8 pipe, u64 gpu_addr);
 
 /**
  * display_hw_cleanup_port - Cleanup a specific display port
@@ -74,47 +73,6 @@ void display_hw_cleanup_port(struct iegd_device *iegd_dev, u8 port);
  * Reverses initialization for all ports. Called during driver removal.
  */
 void display_hw_cleanup(struct iegd_device *dev);
-
-struct iegd_display_config *display_hw_get_active_port(struct iegd_device *iegd_dev);
-
-/*
- * =============================================================================
- * Power Well Management
- * =============================================================================
- */
-
-/**
- * power_enable_dbuf - Enable Display Buffer (DBUF) power wells
- *
- * Enables the DBUF power wells required for display scanout.
- * For DISPLAY_VER 14 (Wildcat Lake), this enables DBUF_S0.
- *
- * Return: 0 on success, negative error code on failure
- */
-int power_enable_dbuf(void);
-
-/**
- * power_disable_dbuf - Disable Display Buffer (DBUF) power wells
- *
- * Disables the DBUF power wells during cleanup.
- */
-void power_disable_dbuf(void);
-
-/**
- * power_enable_ddi - Enable DDI power wells
- * @port: DDI port number (0=A, 1=B, etc.)
- *
- * Enables power well for the specified DDI port.
- *
- * Return: 0 on success, negative error code on failure
- */
-int power_enable_ddi(u8 port);
-
-/**
- * power_disable_ddi - Disable DDI power wells
- * @port: DDI port number (0=A, 1=B, etc.)
- */
-void power_disable_ddi(u8 port);
 
 /*
  * =============================================================================
@@ -245,34 +203,17 @@ int setup_pipe_and_transcoder(const struct pipe_config *config);
 void disable_pipe_and_transcoder(u8 pipe);
 
 /**
- * enable_ddi_buf - Enable the DDI buffer for a port
- * @port: DDI port number
- * @lane_count: Number of lanes (1, 2, or 4)
- * @proto_ops: Active protocol ops (for PORT_BUF_CTL1 width encoding)
- *
- * Protocol-agnostic DDI buffer bring-up.  Exposed so the DP protocol module
- * can bounce the DDI buffer in-place during its link-training retry/fallback
- * sequence (PHY reprogram between attempts requires the buffer to be cycled).
- *
- * Return: 0 on success, negative error code on failure
+ * disable_transcoder_clock - Clear the clock selection for a transcoder
+ * @pipe: Pipe number
  */
-int enable_ddi_buf(u8 port, u8 lane_count, const struct display_proto_ops *proto_ops);
-
-/**
- * disable_ddi_buf - Disable the DDI buffer for a port
- * @port: DDI port number
- *
- * Clears the DDI buffer enable bit.  Exposed alongside enable_ddi_buf() for the
- * DP module's in-place PHY-bounce retrain sequence.
- */
-void disable_ddi_buf(u8 port);
+void disable_transcoder_clock(u8 pipe);
 
 /**
  * display_plane_enable_for_frame - Enable prepared plane on a specific frame
  * @iegd_dev: IEGD device structure
  * @port: DDI port number
  * @gpu_addr: GGTT-mapped surface address to display
- * @is_compressed: true if the BO is flat-CCS compressed (enables display-side
+ * @is_compressed: true if the GPUVM is flat-CCS compressed (enables display-side
  *                 Render Decompression)
  *
  * Enables the pre-configured plane for @port and programs PLANE_SURF to
@@ -283,6 +224,7 @@ void disable_ddi_buf(u8 port);
  * Return: 0 on success, negative error code on failure
  */
 int display_plane_enable_for_frame(struct iegd_device *iegd_dev, u8 port, u64 gpu_addr, bool is_compressed);
+int display_plane_check_compression(u8 pipe, bool is_compressed);
 
 /**
  * disable_plane - Disable the primary plane on a pipe
