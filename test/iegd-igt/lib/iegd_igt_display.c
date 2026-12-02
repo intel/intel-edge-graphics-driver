@@ -113,7 +113,7 @@ int iegd_igt_display_validate(int fd, const struct iegd_igt_display_expect *exp)
 					info.width * 4U);
 	IEGD_IGT_ASSERT(info.stride % 64U == 0, "stride %u is not 64-byte aligned", info.stride);
 	IEGD_IGT_ASSERT_EQ(info.format, 0U, "expected XRGB8888 (format 0), got format %u", info.format);
-	IEGD_IGT_ASSERT(info.tiling <= IEGD_TILING_4, "tiling %u out of range (max %u)", info.tiling, IEGD_TILING_4);
+	IEGD_IGT_ASSERT(info.tiling <= IEGD_TILING_Y, "tiling %u out of range (max %u)", info.tiling, IEGD_TILING_Y);
 
 	if (exp) {
 		if (exp->width) {

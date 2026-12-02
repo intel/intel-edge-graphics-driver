@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import urlparse
 
-from kconfig_model import STRUCTURAL, KconfigModel
+from kconfig_model import REQUIRE_TAG, STRUCTURAL, KconfigModel
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -240,21 +240,26 @@ def validate_selection(selection: dict[str, object]) -> dict[str, bool]:
     if not any(chosen.values()):
         raise ValueError("At least one component must remain enabled")
 
-    for first, second in MODEL.required_pairs():
-        if not chosen[component_key(first)] and not chosen[component_key(second)]:
-            raise ValueError(
-                f"At least one of {COMPONENTS[component_key(first)].label} or "
-                f"{COMPONENTS[component_key(second)].label} must remain enabled"
-            )
+    def require_pairs(is_on) -> None:
+        for first, second in MODEL.required_pairs():
+            if not is_on(first) and not is_on(second):
+                raise ValueError(
+                    f"At least one of {COMPONENTS[component_key(first)].label} or "
+                    f"{COMPONENTS[component_key(second)].label} must remain enabled"
+                )
 
+    # The choices as made, then as resolved: a member whose dependency is off is
+    # forced off, which can leave both members of a pair off.
+    require_pairs(lambda symbol: chosen[component_key(symbol)])
     values = MODEL.resolve({c.kconfig_symbol: chosen[c.key] for c in COMPONENTS.values()})
+    require_pairs(lambda symbol: values[symbol])
     return {key: values[component.kconfig_symbol] for key, component in COMPONENTS.items()}
 
 
 def should_skip_path(path: Path) -> bool:
     rel_path = path.relative_to(REPO_ROOT)
 
-    if rel_path.parts and rel_path.parts[0] in SKIP_DIR_NAMES:
+    if any(part in SKIP_DIR_NAMES for part in rel_path.parts[:-1]):
         return True
 
     if rel_path.parts[:3] == ("tools", "configurator", "output"):
@@ -337,6 +342,10 @@ def _make_promptless(lines: list[str], symbol: str, value: bool, reason: str) ->
         elif stripped.startswith("default "):
             rewritten.append(f"{indent}{default_line}")
             default_seen = True
+        elif stripped.startswith(REQUIRE_TAG):
+            # The symbol is no longer selectable, so the rule is settled and the
+            # bundle's configurator would reject an annotation on a promptless one.
+            continue
         else:
             rewritten.append(line)
     if prompt_at is None:
@@ -349,6 +358,26 @@ def _make_promptless(lines: list[str], symbol: str, value: bool, reason: str) ->
 
     rewritten.insert(1, reason)
     lines[start:end] = rewritten
+
+
+def _drop_satisfied_requires(lines: list[str], symbols: set[str]) -> list[str]:
+    """Remove *symbols* from the "# iegd-require-one-of:" lines of every block.
+
+    A symbol that was made promptless is pinned on, or pruned with its partner
+    pinned on, so a rule naming it is settled.  The bundle's configurator rejects
+    a rule that names a promptless symbol, so drop it; rules between symbols that
+    are still selectable are kept.
+    """
+    result = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(REQUIRE_TAG):
+            names = [name for name in stripped[len(REQUIRE_TAG):].split() if name not in symbols]
+            if not names:
+                continue
+            line = f"{line[: len(line) - len(line.lstrip())]}{REQUIRE_TAG} {' '.join(names)}"
+        result.append(line)
+    return result
 
 
 def constrain_kconfig(bundle_root: Path, enabled: dict[str, bool]) -> None:
@@ -375,10 +404,12 @@ def constrain_kconfig(bundle_root: Path, enabled: dict[str, bool]) -> None:
     kconfig_path = bundle_root / "Kconfig"
     lines = kconfig_path.read_text(encoding="utf-8").splitlines()
 
+    promptless: set[str] = set()
     for key, is_enabled in enabled.items():
         component = COMPONENTS[key]
         if is_enabled or not component.disabled_excludes:
             continue
+        promptless.add(component.kconfig_symbol)
         _make_promptless(
             lines,
             component.kconfig_symbol,
@@ -413,6 +444,7 @@ def constrain_kconfig(bundle_root: Path, enabled: dict[str, bool]) -> None:
                 forced_on.append(symbol)
 
     for symbol in forced_on:
+        promptless.add(symbol)
         _make_promptless(
             lines,
             symbol,
@@ -421,6 +453,7 @@ def constrain_kconfig(bundle_root: Path, enabled: dict[str, bool]) -> None:
             "\t# so this option is not selectable and is forced on.",
         )
 
+    lines = _drop_satisfied_requires(lines, promptless)
     kconfig_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

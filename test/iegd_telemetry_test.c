@@ -22,6 +22,7 @@
 #include <sys/mman.h>
 #include <iegd_ioctl.h>
 #include "build_render_bb.h" /* header-only render batch builder (render load) */
+#include "iegd_platform_helper.h"
 
 /* Test result markers */
 #define PASS "\033[32m✓\033[0m"
@@ -217,6 +218,9 @@ static const char *decode_throttle(uint32_t reasons)
 	if (reasons & (1u << 11)) {
 		pos += snprintf(buf + pos, sizeof(buf) - pos, "%sPL2", pos ? "," : "");
 	}
+	if (reasons & (1u << 13)) {
+		pos += snprintf(buf + pos, sizeof(buf) - pos, "%sINEFFICIENT", pos ? "," : "");
+	}
 
 	/* Only unhandled bits were set; report the raw mask. */
 	if (pos == 0) {
@@ -334,29 +338,34 @@ static void load_free_gpuvm(int fd, struct load_gpuvm *gpuvm)
 static int load_emit_blit(int fd, struct load_gpuvm *bb, struct load_gpuvm *src, struct load_gpuvm *dst)
 {
 	uint32_t *ptr = mmap(NULL, bb->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)bb->handle);
-	uint32_t *p = NULL;
 
 	if (ptr == MAP_FAILED) {
 		return -1;
 	}
 
-	p = ptr;
-	*p++ = XY_FAST_COPY_BLT;
-	*p++ = XY_FAST_COPY_SRC_TILING_Yf | XY_FAST_COPY_DST_TILING_Yf | XY_FAST_COPY_COLOR_DEPTH_32 | (0xcc << 16) |
-		   LOAD_STRIDE;
-	*p++ = 0;								 /* dst x1,y1 */
-	*p++ = (LOAD_HEIGHT << 16) | LOAD_WIDTH; /* dst x2,y2 */
-	*p++ = (uint32_t)(dst->gpu_addr & 0xffffffff);
-	*p++ = (uint32_t)(dst->gpu_addr >> 32);
-	*p++ = 0;				/* src x1,y1 */
-	*p++ = LOAD_STRIDE / 4; /* src pitch */
-	*p++ = (uint32_t)(src->gpu_addr & 0xffffffff);
-	*p++ = (uint32_t)(src->gpu_addr >> 32);
-	*p++ = MI_BATCH_BUFFER_END;
-	*p++ = 0;
+	uint32_t tiling = iegd_tiling_to_tilemode(iegd_caps_default_tiling(iegd_caps_from_fd(fd)));
+	struct render_surface src_surf = {.width = LOAD_WIDTH,
+									  .height = LOAD_HEIGHT,
+									  .stride = LOAD_STRIDE,
+									  .format = SURFACEFORMAT_B8G8R8A8_UNORM,
+									  .tiling = tiling,
+									  .mocs_index = 2,
+									  .gpu_addr = src->gpu_addr};
+	struct render_surface dst_surf = src_surf;
+	struct render_rect rect = {.x = 0, .y = 0, .w = LOAD_WIDTH, .h = LOAD_HEIGHT};
+	struct copy_ctx ctx;
+	int rc = -1;
+
+	dst_surf.gpu_addr = dst->gpu_addr;
+	if (build_copy_start(&ctx, ptr, bb->gpu_addr, bb->size) == 0 &&
+		build_copy(&ctx, &(struct copy_op){.src = &src_surf, .src_rect = &rect, .dst = &dst_surf, .dst_rect = &rect}) ==
+			0 &&
+		build_copy_end(&ctx) == 0) {
+		rc = 0;
+	}
 
 	munmap(ptr, bb->size);
-	return 0;
+	return rc;
 }
 
 /*
@@ -380,11 +389,22 @@ static int load_emit_render(int fd, struct load_gpuvm *bb, struct load_gpuvm *sr
 	}
 
 	dst_surf.gpu_addr = dst->gpu_addr;
-	memset(ptr, 0, bb->size);
-	render_build_batch(ptr, bb->gpu_addr, RENDER_MODE_COPY, &src_surf, &rect, &dst_surf, &rect);
+
+	/* RCS 1:1 copy via build_blit, which honors the Gen12/Xe2 ISA toggle
+	 * (bb_set_gen12); build_blit_start() zeroes the batch. */
+	struct blit_ctx bctx;
+	int rc = (build_blit_start(&bctx, ptr, bb->gpu_addr, bb->size, &dst_surf) < 0 ||
+			  build_blit(&bctx, &(struct blit_op){.src = &src_surf,
+												  .src_rect = &rect,
+												  .dst_rect = &rect,
+												  .mode = RENDER_MODE_COPY,
+												  .alpha = 1.0f}) < 0 ||
+			  build_blit_end(&bctx) < 0)
+				 ? -1
+				 : 0;
 
 	munmap(ptr, bb->size);
-	return 0;
+	return rc;
 }
 
 /*
@@ -492,6 +512,9 @@ static int gpu_load_start(int fd, enum load_engine engine)
 {
 	load_ctx.fd = fd;
 	load_ctx.engine = engine;
+	/* Gen12/TGL uses a different render-batch ISA than Xe2; select it so the
+	 * build_blit render load targets the right encoding. */
+	bb_set_gen12(iegd_platform_from_fd(fd) == IEGD_TEST_PLATFORM_TGL);
 	atomic_store(&load_running, 1);
 	if (pthread_create(&load_thread_id, NULL, gpu_load_thread, NULL) != 0) {
 		atomic_store(&load_running, 0);

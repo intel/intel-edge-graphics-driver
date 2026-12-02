@@ -16,6 +16,8 @@
 #include "guc_ads.h"
 #include "guc_ct.h"
 #include "guc_pc.h"
+#include "guc_platform.h"
+#include "lrc_platform.h"
 
 #include "wopcm.h"
 #include "buffer.h"
@@ -57,7 +59,6 @@
 #define GDRST_TIMEOUT_US 5000
 #define GUC_BOOT_TIMEOUT_MS 3000
 #define GUC_LOAD_TIME_WARN_MS 200
-#define GUC_MOCS_UC_INDEX 2
 #define GUC_WOPCM_LOAD_OFFSET 0x2000u
 
 /* SLPC shared data and H2G action constants */
@@ -89,9 +90,6 @@
 
 /* Offset of global_state in slpc_shared_data (header.global_state) */
 #define SLPC_GLOBAL_STATE_OFFSET 4
-
-#define IEGD_GUC_FW_PATH "iegd/ptl_guc_70.bin"
-MODULE_FIRMWARE(IEGD_GUC_FW_PATH);
 
 /**
  * struct uc_css_rsa_info - GuC CSS RSA metadata block
@@ -178,7 +176,7 @@ static_assert(sizeof(struct uc_css_header) == 128, "uc_css_header size must be 1
  *
  * Return: 0 on success, negative error code on failure.
  */
-static int parse_css_header(const void *fw_data, size_t fw_size, struct iegd_guc_fw *gfw)
+static int parse_css_header(const void *fw_data, size_t fw_size, struct iegd_guc_fw *gfw, const char *fw_path)
 {
 	const struct uc_css_header *css = NULL;
 
@@ -204,9 +202,8 @@ static int parse_css_header(const void *fw_data, size_t fw_size, struct iegd_guc
 
 	gfw->private_data_size = css->guc_info.private_data_size;
 
-	INFO("[drm] Using GuC firmware " IEGD_GUC_FW_PATH " version %u.%u.%u "
-		 "(private_data_size=%u)\n",
-		 gfw->major, gfw->minor, gfw->patch, gfw->private_data_size);
+	INFO("[drm] Using GuC firmware %s version %u.%u.%u (private_data_size=%u)\n", fw_path, gfw->major, gfw->minor,
+		 gfw->patch, gfw->private_data_size);
 
 	return 0;
 }
@@ -224,17 +221,23 @@ static int guc_fw_fetch(struct iegd_device *dev)
 {
 	struct iegd_guc_fw *gfw = &dev->guc.fw;
 	const oal_firmware_t *fw = NULL;
+	const struct iegd_guc_fw_info *fw_info = dev->platform_desc->guc_fw_info;
 	int ret = 0;
 
-	ret = oal_request_firmware(&fw, IEGD_GUC_FW_PATH, oal_pci_dev_to_device(dev->pdev));
+	if (!fw_info || !fw_info->path) {
+		ERR("GUC: no firmware mapped for platform %d\n", dev->platform);
+		return -ENODEV;
+	}
+
+	ret = oal_request_firmware(&fw, fw_info->path, oal_pci_dev_to_device(dev->pdev));
 	if (ret) {
-		ERR("GUC: failed to load firmware %s: %d\n", IEGD_GUC_FW_PATH, ret);
+		ERR("GUC: failed to load firmware %s: %d\n", fw_info->path, ret);
 		return ret;
 	}
 
 	gfw->total_size = oal_firmware_size(fw);
 
-	ret = parse_css_header(oal_firmware_data(fw), oal_firmware_size(fw), gfw);
+	ret = parse_css_header(oal_firmware_data(fw), oal_firmware_size(fw), gfw, fw_info->path);
 	if (ret) {
 		goto out_release;
 	}
@@ -337,8 +340,10 @@ static void guc_init_params(struct iegd_device *dev)
 static int guc_ads_init(struct iegd_device *dev)
 {
 	const struct iegd_guc_fw *gfw = &dev->guc.fw;
+	const struct iegd_lrc_ops *lrc_ops = dev->platform_desc->lrc_ops;
 	size_t priv_size = gfw->private_data_size ? gfw->private_data_size : SZ_4K;
-	size_t golden_lrc_size = PAGE_ALIGN(0x4000) + PAGE_ALIGN(0x2000); /* RCS0 + BCS0 */
+	size_t golden_lrc_size = PAGE_ALIGN(lrc_ops->context_size(IEGD_ENGINE_CLASS_RENDER)) +
+							 PAGE_ALIGN(lrc_ops->context_size(IEGD_ENGINE_CLASS_BLITTER));
 	size_t ads_size = 0;
 
 	ads_size = PAGE_ALIGN(sizeof(struct iegd_ads_blob)) + PAGE_ALIGN(priv_size) + golden_lrc_size;
@@ -384,7 +389,10 @@ err_free_buf:
 static void guc_ads_populate_minimal(struct iegd_device *dev)
 {
 	const struct iegd_guc_fw *gfw = &dev->guc.fw;
+	const struct iegd_lrc_ops *lrc_ops = dev->platform_desc->lrc_ops;
 	size_t priv_size = gfw->private_data_size ? gfw->private_data_size : SZ_4K;
+	size_t rcs_size = lrc_ops->context_size(IEGD_ENGINE_CLASS_RENDER);
+	size_t bcs_size = lrc_ops->context_size(IEGD_ENGINE_CLASS_BLITTER);
 	u8 *base = NULL;
 	u32 ggtt_base = dev->guc.ads_ggtt_addr;
 
@@ -432,7 +440,7 @@ static void guc_ads_populate_minimal(struct iegd_device *dev)
 	ads->private_data = ggtt_base + off_privdata;
 
 	/*
-	 * Golden LRC init - required for GuC scheduler on PTL/Xe2
+	 * Golden LRC init - required for GuC scheduler on supported platforms.
 	 *
 	 * The GuC microkernel requires valid non-zero eng_state_size values
 	 * when golden_context_lrca is set. Setting LRCA to non-zero with
@@ -440,7 +448,7 @@ static void guc_ads_populate_minimal(struct iegd_device *dev)
 	 * init, leading to ukernel=0x01 panic after MMIO commands.
 	 *
 	 * We configure only RCS0 (Render) and BCS0 (Blitter) engines with
-	 * proper PTL LRC sizes and allocate dedicated golden LRC area at
+	 * platform-specific LRC sizes and allocate dedicated golden LRC area at
 	 * off_golden_lrc in the ADS buffer.
 	 *
 	 * Engine classes without engines get LRCA=0 / size=0 (from memset).
@@ -448,22 +456,23 @@ static void guc_ads_populate_minimal(struct iegd_device *dev)
 	golden_ggtt = ggtt_base + off_golden_lrc;
 	lrc_offset = 0;
 
-	/* RCS0 (GUC_RENDER_CLASS=0) - lrc_size=0x4000, eng_state=0x2E80 */
+	/* RCS0 (GUC_RENDER_CLASS=0) */
 	sysinfo->engine_enabled_masks[GUC_RENDER_CLASS] = 0x1;
 	sysinfo->mapping_table[GUC_RENDER_CLASS][0] = 0;
 	ads->golden_context_lrca[GUC_RENDER_CLASS] = golden_ggtt + lrc_offset;
-	ads->eng_state_size[GUC_RENDER_CLASS] = 0x2E80;
-	lrc_offset += PAGE_ALIGN(0x4000); /* 16K */
+	ads->eng_state_size[GUC_RENDER_CLASS] = lrc_ops->engine_state_size(IEGD_ENGINE_CLASS_RENDER);
+	lrc_offset += PAGE_ALIGN(rcs_size);
 
-	/* BCS0 (GUC_BLITTER_CLASS=3) - lrc_size=0x2000, eng_state=0x0E80 */
+	/* BCS0 (GUC_BLITTER_CLASS=3) */
 	sysinfo->engine_enabled_masks[GUC_BLITTER_CLASS] = 0x1;
 	sysinfo->mapping_table[GUC_BLITTER_CLASS][0] = 0;
 	ads->golden_context_lrca[GUC_BLITTER_CLASS] = golden_ggtt + lrc_offset;
-	ads->eng_state_size[GUC_BLITTER_CLASS] = 0x0E80;
-	lrc_offset += PAGE_ALIGN(0x2000); /* 8K */
+	ads->eng_state_size[GUC_BLITTER_CLASS] = lrc_ops->engine_state_size(IEGD_ENGINE_CLASS_BLITTER);
+	lrc_offset += PAGE_ALIGN(bcs_size);
 
-	INFO("GUC: ADS golden_lrc: RCS0=0x%08x(0x2E80) BCS0=0x%08x(0x0E80)\n", ads->golden_context_lrca[GUC_RENDER_CLASS],
-		 ads->golden_context_lrca[GUC_BLITTER_CLASS]);
+	INFO("GUC: ADS golden_lrc: RCS0=0x%08x(0x%x) BCS0=0x%08x(0x%x)\n", ads->golden_context_lrca[GUC_RENDER_CLASS],
+		 ads->eng_state_size[GUC_RENDER_CLASS], ads->golden_context_lrca[GUC_BLITTER_CLASS],
+		 ads->eng_state_size[GUC_BLITTER_CLASS]);
 	INFO("GUC: ADS golden_lrc total: %u bytes (off=0x%x in ADS buffer)\n", lrc_offset, off_golden_lrc);
 
 	oal_wmb();
@@ -763,10 +772,12 @@ static void guc_write_params(struct iegd_device *dev)
  */
 static void guc_prepare_xfer(struct iegd_device *dev)
 {
+	const struct iegd_guc_ops *ops = dev->platform_desc->guc_fw_info->ops;
 	u32 shim = GUC_ENABLE_READ_CACHE_LOGIC | GUC_ENABLE_READ_CACHE_FOR_SRAM_DATA |
 			   GUC_ENABLE_READ_CACHE_FOR_WOPCM_DATA | GUC_ENABLE_MIA_CLOCK_GATING;
+	u32 mocs_index = ops->mocs_index();
 
-	shim |= REG_FIELD_PREP(GUC_MOCS_INDEX_MASK, GUC_MOCS_UC_INDEX);
+	shim |= REG_FIELD_PREP(GUC_MOCS_INDEX_MASK, mocs_index);
 
 	mmio_write32(dev->mmio_base, GUC_SHIM_CONTROL, shim);
 

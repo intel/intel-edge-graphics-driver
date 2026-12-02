@@ -13,7 +13,6 @@
  * struct iegd_display_output_ops - Display output operations for a platform
  * @configure_pipe_misc: Configure miscellaneous pipe settings
  * @configure_pipe_runtime_controls: Configure runtime controls for a pipe
- * @normalize_tiling: Normalize the display tiling format
  * @configure_cdclk: Configure the CD clock
  * @enable_trans_ddi_func: Enable the transcoder DDI function
  * @enable_ddi_buf: Enable the DDI buffer
@@ -28,7 +27,6 @@ struct iegd_display_output_ops
 	int (*configure_pipe_misc)(u8 pipe);
 	int (*configure_pipe_runtime_controls)(u8 pipe, u32 width, u32 height, u32 pxl_clk_khz, u32 refresh_rate,
 										   bool is_dp);
-	enum display_tiling (*normalize_tiling)(enum display_tiling tiling);
 	int (*configure_cdclk)(u32 pixel_clock_khz);
 	int (*enable_trans_ddi_func)(struct iegd_device *iegd_dev, u8 pipe, u8 port, u8 lane_count,
 								 const struct display_proto_ops *proto_ops, bool hsync_positive, bool vsync_positive);

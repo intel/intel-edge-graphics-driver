@@ -7,31 +7,25 @@
 #include "iegd.h"
 #include "hal.h"
 #include "mocs.h"
+#include "mocs_platform.h"
 #include "device_platform.h"
-#include "regs/cmn_gt_regs.h"
-
-/*
- * Xe2/Xe3 canonical MOCS table (Bspec 71582).
- *
- * Bit-for-bit copy of xe's `xe2_mocs_table[]` used on PTL/LNL/BMG.
- */
-static const u32 xe2_mocs_table[] = {
-	[0] = MOCS_XE2_L3_0_WB | MOCS_L4_3_UC,
-	[1] = MOCS_IG_PAT | MOCS_XE2_L3_0_WB | MOCS_L4_3_UC,
-	[2] = MOCS_IG_PAT | MOCS_XE2_L3_3_UC | MOCS_L4_0_WB,
-	[3] = MOCS_IG_PAT | MOCS_XE2_L3_3_UC | MOCS_L4_3_UC,
-	[4] = MOCS_IG_PAT | MOCS_XE2_L3_0_WB | MOCS_L4_0_WB,
-};
-
-/* Index used to fill undefined table slots (matches xe's convention). */
-#define XE2_MOCS_UNUSED_INDEX 4
 
 /**
- * @brief Program GLOBAL_MOCS[0..15] on the specified GT.
+ * @brief Program the MOCS table(s) on the specified GT.
+ *
+ * Dispatches to the platform's MOCS op (see hal/mocs_ptl.c and hal/mocs_tgl.c):
+ * Xe2 (PTL/WCL) programs only GLOBAL_MOCS, while Gen12 (TGL) also programs the
+ * separate LNCFCMOCS L3 bank.
+ *
+ * MOCS is per-GT - despite the `GLOBAL_MOCS` name, each GT owns its own
+ * register bank (media GT lives at `0x4000 + MEDIA_GT_GSI_OFFSET`). The
+ * hardware clears these registers on GDRST (GRDOM_FULL), so any GT-reset
+ * recovery path must re-invoke this function before releasing engines.
+ *
+ * Ordering: must run before iegd_hw_engines_init() and iegd_guc_init().
  *
  * @param iegd_dev iegd device.
- * @param gt_type  Target GT; ADJUSTED_REG() applies media GT offset when
- *                 @gt_type is XE_GT_TYPE_MEDIA.
+ * @param gt_type Target GT (MAIN or MEDIA). Caller must hold force-wake.
  */
 void mocs_init(struct iegd_device *iegd_dev, enum xe_gt_type gt_type)
 {
@@ -41,9 +35,5 @@ void mocs_init(struct iegd_device *iegd_dev, enum xe_gt_type gt_type)
 		return;
 	}
 
-	for (u32 i = 0; i < XE2_NUM_MOCS_ENTRIES; i++) {
-		u32 value = (i < ARRAY_SIZE(xe2_mocs_table)) ? xe2_mocs_table[i] : xe2_mocs_table[XE2_MOCS_UNUSED_INDEX];
-		struct xe_reg reg = XELP_GLOBAL_MOCS(i);
-		mmio_write32(iegd_dev->mmio_base, ADJUSTED_REG(gt_type, reg), value);
-	}
+	iegd_dev->platform_desc->mocs_ops->init(iegd_dev, gt_type);
 }

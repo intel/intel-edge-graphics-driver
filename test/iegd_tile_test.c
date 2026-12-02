@@ -9,7 +9,7 @@
  *   blocks using CPU writes (tile-aware), page flip, wait for keypress.
  *
  * Step 2 (GPU render_copy loop):
- *   For each tiling mode (linear, xtile, tile4):
+ *   For each platform-supported tiling mode (linear, xtile, tile4, tiley):
  *     - Allocate a same-size source buffer with that tiling
  *     - CPU-fill with a different color block pattern
  *     - GPU render_copy to backbuffer
@@ -30,8 +30,9 @@
 #include "build_render_bb.h"
 #include "iegd_test_err.h"
 #include "iegd_tiles_helper.h"
+#include "iegd_platform_helper.h"
 
-#define BB_SIZE (16 * 1024)
+#define BB_SIZE ((size_t)16 * 1024)
 
 /* ── Color palettes ──────────────────────────────────────────────────── */
 
@@ -73,6 +74,15 @@ static const uint32_t palette_tile4[] = {
 	0xFFFFA500, /* Orange */
 	0xFF00CED1, /* Dark turquoise */
 	0xFFDA70D6, /* Orchid */
+};
+
+static const uint32_t palette_tiley[] = {
+	0xFF8B0000, /* Dark red */
+	0xFF006400, /* Dark green */
+	0xFF00008B, /* Dark blue */
+	0xFFB8860B, /* Dark goldenrod */
+	0xFF008B8B, /* Dark cyan */
+	0xFF8B008B, /* Dark magenta */
 };
 
 #define NCOLORS(pal) (sizeof(pal) / sizeof((pal)[0]))
@@ -248,12 +258,29 @@ struct tiling_test
 	uint32_t seed;
 };
 
-static const struct tiling_test tiling_tests[] = {
+static const struct tiling_test all_tiling_tests[] = {
 	{IEGD_TILING_LINEAR, "linear", palette_linear, 6, 64, 7},
 	{IEGD_TILING_X, "xtile", palette_xtile, 6, 96, 11},
 	{IEGD_TILING_4, "tile4", palette_tile4, 6, 128, 13},
+	{IEGD_TILING_Y, "tiley", palette_tiley, 6, 128, 17},
 };
-#define NUM_TILING_TESTS (sizeof(tiling_tests) / sizeof(tiling_tests[0]))
+#define NUM_ALL_TILING_TESTS (sizeof(all_tiling_tests) / sizeof(all_tiling_tests[0]))
+
+/* Platform-supported subset of all_tiling_tests[], built in main() from the
+ * device's IEGD_CAP_TILE_* capabilities (see select_tiling_tests()). */
+static const struct tiling_test *g_tests[NUM_ALL_TILING_TESTS];
+static size_t g_num_tests;
+
+static void select_tiling_tests(uint32_t caps)
+{
+	g_num_tests = 0;
+	for (size_t i = 0; i < NUM_ALL_TILING_TESTS; i++) {
+		/* caps==0 (unknown platform): fall back to exercising every mode. */
+		if (caps == 0 || iegd_caps_validate_tiling(caps, all_tiling_tests[i].tiling)) {
+			g_tests[g_num_tests++] = &all_tiling_tests[i];
+		}
+	}
+}
 
 static int discover_all_displays(int fd, struct iegd_display_info *displays, int max_displays)
 {
@@ -324,7 +351,7 @@ static int run_tile_test_for_display(int fd, const char *disp_name, size_t stage
 	}
 
 	/* ════════════════════════════════════════════════════════════════
-	 * Step 2: GPU render_copy loop — linear, xtile, tile4
+	 * Step 2: GPU render_copy loop — platform-supported tiling modes
 	 * ════════════════════════════════════════════════════════════════ */
 
 	/* Create render exec queue */
@@ -341,7 +368,7 @@ static int run_tile_test_for_display(int fd, const char *disp_name, size_t stage
 	struct iegd_exec_queue_destroy destroy_eq = {.exec_queue_id = (uint32_t)eq_id};
 
 	for (size_t t = stage - 1; t < stage; t++) {
-		const struct tiling_test *tt = &tiling_tests[t];
+		const struct tiling_test *tt = g_tests[t];
 		/* Allocate a fresh scanout GPUVM for this presentation */
 		struct local_fb_info dst_fb;
 		memset(&dst_fb, 0, sizeof(dst_fb));
@@ -383,6 +410,7 @@ static int run_tile_test_for_display(int fd, const char *disp_name, size_t stage
 			.stride = src_stride,
 			.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 			.tiling = iegd_tiling_to_tilemode(tt->tiling),
+			.mocs_index = 2, /* IG_PAT: defer to PAT (matches xe/Mesa) */
 			.gpu_addr = src_alloc.gpu_addr,
 		};
 		struct render_surface dst_surf = {
@@ -391,6 +419,7 @@ static int run_tile_test_for_display(int fd, const char *disp_name, size_t stage
 			.stride = dst_fb.stride,
 			.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 			.tiling = iegd_tiling_to_tilemode(dst_fb.tiling),
+			.mocs_index = 2,
 			.gpu_addr = dst_fb.gpu_addr,
 		};
 		struct render_rect full_rect = {.x = 0, .y = 0, .w = dst_fb.width, .h = dst_fb.height};
@@ -399,13 +428,28 @@ static int run_tile_test_for_display(int fd, const char *disp_name, size_t stage
 		struct iegd_alloc_gpuvm bb_alloc;
 		void *bb_map = NULL;
 		if (alloc_and_map(fd, BB_SIZE, &bb_alloc, &bb_map) < 0) {
+			ret = -1;
 			free_gpuvm(fd, src_alloc.handle);
 			goto out_free_dst;
 		}
 
-		memset(bb_map, 0, BB_SIZE);
-		render_build_batch((uint32_t *)bb_map, bb_alloc.gpu_addr, RENDER_MODE_COPY, &src_surf, &full_rect, &dst_surf,
-						   &full_rect);
+		/* RCS 1:1 copy via build_blit, which honors the Gen12/Xe2 ISA toggle
+		 * (bb_set_gen12) for both the pipeline state and the dst tiling. */
+		struct blit_ctx bctx;
+		if (build_blit_start(&bctx, (uint32_t *)bb_map, bb_alloc.gpu_addr, BB_SIZE, &dst_surf) < 0 ||
+			build_blit(&bctx, &(struct blit_op){.src = &src_surf,
+												.src_rect = &full_rect,
+												.dst_rect = &full_rect,
+												.mode = RENDER_MODE_COPY,
+												.alpha = 1.0f}) < 0 ||
+			build_blit_end(&bctx) < 0) {
+			(void)dprintf(STDERR_FILENO, "build blit (%s) failed\n", tt->name);
+			ret = -EINVAL;
+			munmap(bb_map, BB_SIZE);
+			free_gpuvm(fd, bb_alloc.handle);
+			free_gpuvm(fd, src_alloc.handle);
+			goto out_free_dst;
+		}
 		munmap(bb_map, BB_SIZE);
 
 		/* Submit */
@@ -475,6 +519,18 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
+	/* Select the tiling modes this platform actually supports (Tile-4 on Xe2,
+	 * Tile-Y on Gen12/TGL); linear and X-tile are universal. */
+	uint32_t caps = iegd_caps_from_fd(fd);
+	select_tiling_tests(caps);
+
+	/* Gen12/TGL uses a different BCS blit encoding than Xe2; select it so the
+	 * render_copy batches this process builds target the right ISA. */
+	if (iegd_platform_from_fd(fd) == IEGD_TEST_PLATFORM_TGL) {
+		bb_set_gen12(1);
+	}
+	printf("Platform: %s — testing %zu tiling mode(s)\n", iegd_name_from_fd(fd), g_num_tests);
+
 	if (target_display[0] != '\0') {
 		snprintf(displays[0].display_name, sizeof(displays[0].display_name), "%s", target_display);
 		display_count = 1;
@@ -492,10 +548,9 @@ int main(int argc, char *argv[])
 		}
 	}
 
-	for (size_t stage = 0; stage <= NUM_TILING_TESTS && ret == 0; stage++) {
+	for (size_t stage = 0; stage <= g_num_tests && ret == 0; stage++) {
 		printf("\n============================================================\n");
-		printf("Running %s on all initialized displays\n",
-			   stage == 0 ? "CPU access test" : tiling_tests[stage - 1].name);
+		printf("Running %s on all initialized displays\n", stage == 0 ? "CPU access test" : g_tests[stage - 1]->name);
 		printf("============================================================\n");
 
 		for (int d = 0; d < display_count; d++) {

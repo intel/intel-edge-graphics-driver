@@ -5,11 +5,13 @@
 @file test_configurator.py
 @brief End-to-end test harness for the IEGD bundle configurator (tools/configurator/server.py).
 
-The configurator serves a local page that lets a customer pick which display
-protocols (DP, HDMI) ship in a generated source bundle.  A selection flows:
+The configurator serves a local page that lets a customer pick which platforms
+(PTL/WCL, TGL) and which display protocols (DP, HDMI) ship in a generated
+source bundle.  A selection flows:
 
     selection  ->  POST /api/generate  ->  a .tar.gz bundle in which
-                     * the disabled protocol's HAL files are physically pruned,
+                     * the disabled protocol's or platform's files are physically
+                       pruned,
                      * a .config/defconfig selects the IEGD_ENABLE_* symbols
                        the Makefile turns into -DIEGD_ENABLE_<P>=<0|1>, and
                      * the driver code guarded by those flags behaves correctly.
@@ -106,7 +108,7 @@ in-process handler) and fail if either case fails.
 | 38 | P1  | BuildTests.subtest_38_display_only_variant_builds         | display-only bundle builds a real .ko                 |
 | 39 | P1  | BundleTests.subtest_39_makefile_not_rewritten             | bundle Makefile unmodified; flags come from .config   |
 | 40 | P1  | BundleTests.subtest_40_pruned_options_not_selectable      | pruned components cannot be re-enabled in Kconfig     |
-| 41 | P1  | BundleTests.subtest_41_minimal_configs_buildable          | allnoconfig/all-off keep a protocol and a platform    |
+| 41 | P1  | BundleTests.subtest_41_minimal_configs_buildable          | allnoconfig/all-off keep a protocol; no platform: make fails |
 | 42 | P1  | KconfigDiscoveryTests.subtest_42_new_option_listed        | a new Kconfig option appears in the API, no .py edit  |
 | 43 | P1  | KconfigDiscoveryTests.subtest_43_dependencies_enforced    | unmet `depends on` forces an option off in .config    |
 | 44 | P1  | KconfigDiscoveryTests.subtest_44_prune_annotation_used    | `# iegd-prune:` files (and dependents') are pruned    |
@@ -117,8 +119,17 @@ in-process handler) and fail if either case fails.
 | 49 | P2  | KconfigDiscoveryTests.subtest_49_survivor_prerequisites_pinned | required-pair survivor keeps its prerequisites on |
 | 50 | P2  | KconfigDiscoveryTests.subtest_50_indented_config_in_menu  | indented config entries parse and bound rewrites      |
 | 51 | P2  | KconfigDiscoveryTests.subtest_51_gated_counterpart_not_pinned | build-gated counterpart does not pin the survivor |
+| 52 | P1  | BundleTests.subtest_52_ptl_files_pruned_when_disabled     | PTL/WCL files present iff PTL enabled                 |
+| 53 | P1  | BundleTests.subtest_53_tgl_files_pruned_when_disabled     | TGL files present iff TGL enabled                     |
+| 54 | P1  | BuildTests.subtest_54_tgl_only_variant_builds             | TGL-only bundle (PTL/WCL pruned) builds a real .ko    |
+| 55 | P1  | BuildTests.subtest_55_ptl_only_variant_builds             | PTL-only bundle (TGL pruned) builds a real .ko        |
+| 56 | P1  | HttpApiTests.subtest_56_exclude_all_platforms_rejected    | exclude-all-platforms selection -> HTTP 400 (both transports) |
+| 57 | P1  | KconfigDiscoveryTests.subtest_57_require_one_of_annotation | `# iegd-require-one-of:` keeps both options selectable, needs one |
+| 58 | P1  | BundleTests.subtest_58_bundled_configurator_loads         | every bundle's own configurator loads the bundle Kconfig |
+| 59 | P1  | KconfigDiscoveryTests.subtest_59_required_pair_checked_after_dependencies | a dependency-gated member cannot leave a pair all off |
+| 60 | P1  | KconfigDiscoveryTests.subtest_60_inbound_require_reference_dropped | a rule naming a pinned-on symbol is dropped from the bundle |
 
-Two entry points (both wired so nothing is manual after initial setup, 49 subtests total):
+Two entry points (both wired so nothing is manual after initial setup, 60 subtests total):
   Python:  python3 test_configurator.py [-v] [-k PATTERN]
   Make:    make (builds build/bin/configurator) && make check   # via run-tests.sh
            or:  make test-configurator                          # direct target
@@ -560,7 +571,7 @@ class HttpApiTests(unittest.TestCase):
             self.assertEqual(status, 200)
             keys = {c["key"] for c in components}
             self.assertEqual(
-                keys, {"tgl", "hdmi", "dp", "edid", "render", "opengl_features", "sysfs"}
+                keys, {"ptl", "tgl", "hdmi", "dp", "edid", "render", "opengl_features", "sysfs"}
             )
             # All components must ship enabled by default (customer's baseline bundle).
             defaults = {c["key"]: c["default"] for c in components}
@@ -688,15 +699,29 @@ class HttpApiTests(unittest.TestCase):
 
         self._for_each_transport(check)
 
+    def subtest_56_exclude_all_platforms_rejected(self) -> None:
+        """@brief Confirms disabling every platform is rejected with HTTP 400."""
+        def check(_transport) -> None:
+            status, data = self._request(
+                "POST", "/api/generate", {"components": {"ptl": False, "tgl": False}}
+            )
+            print(f"[{self.start_method}] status={status} body={data!r}", flush=True)
+            self.assertEqual(status, 400)
+            self.assertIn("platform", json.loads(data)["error"])
+
+        self._for_each_transport(check)
+
 class BundleMixin:
     """Generate the three variant bundles once per class and extract them."""
 
     variants = {
-        "both": {"dp": True, "hdmi": True, "edid": True, "render": True},
-        "dp_only": {"dp": True, "hdmi": False, "edid": True, "render": True},
-        "hdmi_only": {"dp": False, "hdmi": True, "edid": True, "render": True},
-        "edid_disabled": {"dp": True, "hdmi": True, "edid": False, "render": True},
-        "display_only": {"dp": True, "hdmi": True, "edid": True, "render": False},
+        "both": {"ptl": True, "tgl": True, "dp": True, "hdmi": True, "edid": True, "render": True},
+        "dp_only": {"ptl": True, "tgl": True, "dp": True, "hdmi": False, "edid": True, "render": True},
+        "hdmi_only": {"ptl": True, "tgl": True, "dp": False, "hdmi": True, "edid": True, "render": True},
+        "edid_disabled": {"ptl": True, "tgl": True, "dp": True, "hdmi": True, "edid": False, "render": True},
+        "display_only": {"ptl": True, "tgl": True, "dp": True, "hdmi": True, "edid": True, "render": False},
+        "tgl_only": {"ptl": False, "tgl": True, "dp": True, "hdmi": True, "edid": True, "render": True},
+        "ptl_only": {"ptl": True, "tgl": False, "dp": True, "hdmi": True, "edid": True, "render": True},
     }
 
     @classmethod
@@ -802,6 +827,8 @@ class BundleTests(BundleMixin, unittest.TestCase):
                 "IEGD_ENABLE_OPENGL_FEATURES": False,
                 "IEGD_ENABLE_SYSFS": False,
             },
+            "tgl_only": {**on_display, "IEGD_ENABLE_PTL": False},
+            "ptl_only": {**on_display, "IEGD_ENABLE_TGL": False},
         }
         for name, want in expected.items():
             bundle = self.bundles[name]
@@ -815,6 +842,10 @@ class BundleTests(BundleMixin, unittest.TestCase):
             self.assertTrue(
                 config["IEGD_ENABLE_HDMI"] or config["IEGD_ENABLE_DP"],
                 f"{name}: neither HDMI nor DP enabled",
+            )
+            self.assertTrue(
+                config["IEGD_ENABLE_PTL"] or config["IEGD_ENABLE_TGL"],
+                f"{name}: no platform enabled",
             )
             if config["IEGD_ENABLE_EDID"]:
                 self.assertTrue(
@@ -842,6 +873,8 @@ class BundleTests(BundleMixin, unittest.TestCase):
             "hdmi_only": ["IEGD_ENABLE_DP"],
             "edid_disabled": ["IEGD_ENABLE_EDID"],
             "display_only": ["IEGD_ENABLE_RENDER", "IEGD_ENABLE_OPENGL_FEATURES", "IEGD_ENABLE_SYSFS"],
+            "tgl_only": ["IEGD_ENABLE_PTL"],
+            "ptl_only": ["IEGD_ENABLE_TGL"],
         }
         for name, symbols in pruned.items():
             bundle = self.bundles[name]
@@ -867,16 +900,20 @@ class BundleTests(BundleMixin, unittest.TestCase):
                 enabled_after, [], f"{name}: allyesconfig re-enabled pruned component(s) {enabled_after}"
             )
 
-            # A component that IS shipped must stay selectable, or the constraint
-            # has been applied too broadly.
-            self.assertTrue(got.get("IEGD_ENABLE_PTL"), f"{name}: allyesconfig failed to enable a kept symbol")
+            # Every component that IS shipped must stay enabled, or the
+            # constraint has been applied too broadly.
+            kept = sorted(sym for sym, on in _bundle_config(bundle).items() if on)
+            dropped = [sym for sym in kept if not got.get(sym)]
+            self.assertEqual(dropped, [], f"{name}: allyesconfig failed to enable kept symbol(s) {dropped}")
 
     def subtest_41_minimal_configs_buildable(self) -> None:
-        """@brief Confirms allnoconfig and an all-off .config still yield a buildable selection."""
+        """@brief Confirms allnoconfig/all-off keep a protocol; no platform is pinned or rejected by make."""
         # The Makefile rejects a configuration without a display protocol or a
-        # platform.  Kconfig must make those states unreachable, in the repo and
-        # in every bundle (a single-protocol bundle has to pin its survivor), so
-        # neither allnoconfig nor menuconfig hands the build a dead config.
+        # platform.  Kconfig must make the protocol state unreachable, in the
+        # repo and in every bundle (a single-protocol bundle has to pin its
+        # survivor).  The two platforms are independent options, which Kconfig
+        # cannot tie together, so a tree that ships both can reach "no platform"
+        # and the Makefile must refuse it; a single-platform bundle pins its own.
         conf = _kconfig_conf_tool()
         if conf is None:
             self.skipTest("reason=NO_KCONFIG_TOOL kernel scripts/kconfig/conf not available")
@@ -909,10 +946,15 @@ class BundleTests(BundleMixin, unittest.TestCase):
                         got.get("IEGD_ENABLE_HDMI") or got.get("IEGD_ENABLE_DP"),
                         f"{name}: {mode} left no display protocol enabled",
                     )
-                    self.assertTrue(
-                        got.get("IEGD_ENABLE_PTL") or got.get("IEGD_ENABLE_TGL"),
-                        f"{name}: {mode} left no platform enabled",
-                    )
+                    if not (got.get("IEGD_ENABLE_PTL") or got.get("IEGD_ENABLE_TGL")):
+                        make = subprocess.run(
+                            ["make", "-n", f"IEGD_KCONFIG_CONFIG={out}", "all"],
+                            cwd=str(tree),
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertNotEqual(make.returncode, 0, f"{name}: {mode} no-platform config was accepted")
+                        self.assertIn("At least one platform", make.stdout + make.stderr, f"{name}: {mode}")
                     # The protocol a bundle ships must be the one left on.  A
                     # promptless symbol forced to n is omitted from the file.
                     protos = (bool(got.get("IEGD_ENABLE_HDMI")), bool(got.get("IEGD_ENABLE_DP")))
@@ -920,6 +962,28 @@ class BundleTests(BundleMixin, unittest.TestCase):
                         self.assertEqual(protos, (False, True), f"{name}: {mode} protocols (HDMI, DP)")
                     if name == "hdmi_only":
                         self.assertEqual(protos, (True, False), f"{name}: {mode} protocols (HDMI, DP)")
+                    # Likewise for the platform: a single-platform bundle must
+                    # keep the platform it ships and not the pruned one.
+                    platforms = (bool(got.get("IEGD_ENABLE_PTL")), bool(got.get("IEGD_ENABLE_TGL")))
+                    if name == "tgl_only":
+                        self.assertEqual(platforms, (False, True), f"{name}: {mode} platforms (PTL, TGL)")
+                    if name == "ptl_only":
+                        self.assertEqual(platforms, (True, False), f"{name}: {mode} platforms (PTL, TGL)")
+
+    def subtest_58_bundled_configurator_loads(self) -> None:
+        """@brief Confirms each bundle's own configurator can read the bundle's Kconfig."""
+        # `make configurator` in a bundle runs the bundled server.py, which reads
+        # the bundle Kconfig at import.  constrain_kconfig() rewrites that file
+        # (promptless, pinned symbols), so its output must still be loadable.
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import server; server.list_components()"
+        for name, bundle in self.bundles.items():
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", code, str(bundle / "tools" / "configurator")],
+                capture_output=True,
+                text=True,
+            )
+            print(f"variant={name:<13} bundled configurator rc={proc.returncode}", flush=True)
+            self.assertEqual(proc.returncode, 0, f"{name}: bundled configurator failed:\n{proc.stderr}")
 
     def subtest_39_makefile_not_rewritten(self) -> None:
         """@brief Confirms the bundle Makefile still sources every flag from .config."""
@@ -930,11 +994,11 @@ class BundleTests(BundleMixin, unittest.TestCase):
             makefile = (self.bundles[name] / "Makefile").read_text()
             print(f"variant={name:<13} Makefile unmodified={makefile == pristine}", flush=True)
             self.assertEqual(makefile, pristine, f"{name}: bundle Makefile was rewritten")
-            for proto in ("HDMI", "DP", "EDID", "RENDER"):
+            for feature in ("PTL", "TGL", "HDMI", "DP", "EDID", "RENDER"):
                 self.assertIn(
-                    f"-DIEGD_ENABLE_{proto}=$(IEGD_ENABLE_{proto})",
+                    f"-DIEGD_ENABLE_{feature}=$(IEGD_ENABLE_{feature})",
                     makefile,
-                    f"{name}: -DIEGD_ENABLE_{proto} no longer derives from .config",
+                    f"{name}: -DIEGD_ENABLE_{feature} no longer derives from .config",
                 )
 
     def subtest_19_skip_rules(self) -> None:
@@ -987,6 +1051,53 @@ class BundleTests(BundleMixin, unittest.TestCase):
         self.assertTrue((self.bundles["both"] / "hal/guc.c").exists())
         for relative_path in render_files:
             self.assertFalse(display_only.joinpath(relative_path).exists(), relative_path)
+
+    # Representative per-platform files, one from each directory the platform
+    # code lives in.  The Kconfig lists a platform's files explicitly, so also
+    # scan the bundle for anything following the platform naming convention: a
+    # file added without updating the "# iegd-prune:" annotation fails here.
+    PTL_FILES = (
+        "hal/device_ptl.c",
+        "hal/display/phy_ptl.h",
+        "hal/display/dp_ptl.c",
+        "hal/lrc_ptl.c",
+        "hal/display/gmbus_map_wcl.c",
+        "hal/platform/platform_ptl.c",
+        "hal/platform/platform_wcl.c",
+        "hal/regs/ptl_gt_regs.h",
+    )
+    TGL_FILES = (
+        "hal/device_tgl.c",
+        "hal/display/phy_tgl.c",
+        "hal/display/dp_tgl.c",
+        "hal/lrc_tgl.c",
+        "hal/platform/platform_tgl.c",
+        "hal/regs/tgl_display_regs.h",
+    )
+
+    def _assert_platform_pruned(self, shipped: str, pruned: str, files, leftover_globs) -> None:
+        self.assertTrue(files)
+        for relative_path in files:
+            self.assertTrue((self.bundles["both"] / relative_path).exists(), relative_path)
+            self.assertTrue((self.bundles[shipped] / relative_path).exists(), relative_path)
+            self.assertFalse((self.bundles[pruned] / relative_path).exists(), relative_path)
+        leftovers = [
+            str(path.relative_to(self.bundles[pruned]))
+            for pattern in leftover_globs
+            for path in self.bundles[pruned].glob(pattern)
+        ]
+        print(f"variant={pruned:<9} leftover platform files={leftovers or 'none'}", flush=True)
+        self.assertEqual(leftovers, [])
+
+    def subtest_52_ptl_files_pruned_when_disabled(self) -> None:
+        """@brief Confirms PTL/WCL platform files exist iff PTL is enabled in the selection."""
+        self._assert_platform_pruned(
+            "ptl_only", "tgl_only", self.PTL_FILES, ("hal/**/*_ptl.*", "hal/**/*_wcl.*", "hal/regs/ptl_*")
+        )
+
+    def subtest_53_tgl_files_pruned_when_disabled(self) -> None:
+        """@brief Confirms TGL platform files exist iff TGL is enabled in the selection."""
+        self._assert_platform_pruned("tgl_only", "ptl_only", self.TGL_FILES, ("hal/**/*_tgl.*", "hal/regs/tgl_*.h"))
 
 # ---------------------------------------------------------------------------
 # The option list comes from the Kconfig, so a new option needs no .py change.
@@ -1056,7 +1167,8 @@ endmenu
 
     def subtest_44_prune_annotation_used(self) -> None:
         """@brief Confirms `# iegd-prune:` files, and those of dependents, are the pruned set."""
-        self._use_kconfig(self.EXTRA)
+        # BAR has no annotation, so it must stay build-gated.
+        self._use_kconfig(self.EXTRA + '\nconfig IEGD_ENABLE_BAR\n\tbool "Bar"\n\tdefault y\n')
         components = configurator.COMPONENTS
         self.assertEqual(components["foo"].disabled_excludes, ("hal/display/gmbus_map_tgl.c",))
         # Foo depends on DP and RENDER, so disabling either also removes Foo's file.
@@ -1065,7 +1177,8 @@ endmenu
         # Rendering also takes its dependents (OpenGL, sysfs) with it.
         for path in ("hal/guc.c", "hal/buffer_bind.c", "ial/iegd_sysfs.c"):
             self.assertIn(path, components["render"].disabled_excludes)
-        self.assertEqual(components["tgl"].removal_mode, "build-gated")
+        self.assertEqual(components["bar"].removal_mode, "build-gated")
+        self.assertEqual(components["bar"].disabled_excludes, ())
 
     def subtest_45_unsupported_rejected(self) -> None:
         """@brief Confirms Kconfig syntax the configurator cannot honour is an error."""
@@ -1151,6 +1264,76 @@ endmenu
         block = text.split("config IEGD_ENABLE_TGL\n")[1].split("\nconfig ")[0]
         self.assertIn('bool "', block)
 
+    def subtest_57_require_one_of_annotation(self) -> None:
+        """@brief Confirms `# iegd-require-one-of:` keeps both options selectable but needs one."""
+        # The platforms are independent checkboxes: neither prompt may be
+        # conditional on the other, or menuconfig hides one when the other is off.
+        listing = {c["key"]: c for c in configurator.list_components()["components"]}
+        self.assertIsNone(listing["ptl"]["promptIf"])
+        self.assertIsNone(listing["tgl"]["promptIf"])
+        self.assertIn(["tgl", "ptl"], configurator.list_components()["requiredOneOf"])
+
+        self._use_kconfig(
+            '\nconfig IEGD_ENABLE_AAA\n\tbool "Aaa"\n\tdefault y\n'
+            '\nconfig IEGD_ENABLE_BBB\n\tbool "Bbb"\n\t# iegd-require-one-of: IEGD_ENABLE_AAA\n\tdefault y\n'
+        )
+        self.assertIn(("IEGD_ENABLE_BBB", "IEGD_ENABLE_AAA"), configurator.MODEL.required_pairs())
+        for sel in ({"aaa": False}, {"bbb": False}, {}):
+            enabled = configurator.validate_selection(sel)
+            self.assertEqual((enabled["aaa"], enabled["bbb"]), (sel.get("aaa", True), sel.get("bbb", True)))
+        with self.assertRaises(ValueError):
+            configurator.validate_selection({"aaa": False, "bbb": False})
+
+        # The annotation names a selectable symbol, not a promptless one.
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "Kconfig"
+            path.write_text(
+                'config A\n\tbool "A"\n\t# iegd-require-one-of: B\nconfig B\n\tbool\n\tdefault y\n'
+            )
+            with self.assertRaises(ValueError):
+                configurator.KconfigModel.load(path)
+
+    def subtest_59_required_pair_checked_after_dependencies(self) -> None:
+        """@brief Confirms a pair is also checked after dependencies resolve."""
+        # AAA depends on CCC and BBB requires AAA.  AAA=on, BBB=off, CCC=off
+        # passes a check of the raw choices but resolves AAA off as well.
+        self._use_kconfig(
+            '\nconfig IEGD_ENABLE_CCC\n\tbool "Ccc"\n\tdefault y\n'
+            '\nconfig IEGD_ENABLE_AAA\n\tbool "Aaa"\n\tdepends on IEGD_ENABLE_CCC\n\tdefault y\n'
+            '\nconfig IEGD_ENABLE_BBB\n\tbool "Bbb"\n\t# iegd-require-one-of: IEGD_ENABLE_AAA\n\tdefault y\n'
+        )
+        with self.assertRaises(ValueError):
+            configurator.validate_selection({"aaa": True, "bbb": False, "ccc": False})
+        # Turning BBB on keeps the pair satisfied whatever AAA resolves to.
+        enabled = configurator.validate_selection({"aaa": True, "bbb": True, "ccc": False})
+        self.assertEqual((enabled["aaa"], enabled["bbb"]), (False, True))
+        # The raw-choice check for `if` pairs still applies: HDMI cannot be left off with DP off.
+        with self.assertRaises(ValueError):
+            configurator.validate_selection({"dp": False, "hdmi": False})
+
+    def subtest_60_inbound_require_reference_dropped(self) -> None:
+        """@brief Confirms a rule naming a symbol pinned on in a bundle is dropped, others kept."""
+        # FOO stays selectable but requires PTL, which a PTL-only bundle makes
+        # promptless.  FOO's rule must go or the bundle's configurator cannot load
+        # its Kconfig; the AAA/BBB rule is between selectable symbols and must stay.
+        self._use_kconfig(
+            '\nconfig IEGD_ENABLE_FOO\n\tbool "Foo"\n\t# iegd-require-one-of: IEGD_ENABLE_PTL\n\tdefault y\n'
+            '\nconfig IEGD_ENABLE_AAA\n\tbool "Aaa"\n\tdefault y\n'
+            '\nconfig IEGD_ENABLE_BBB\n\tbool "Bbb"\n\t# iegd-require-one-of: IEGD_ENABLE_AAA\n\tdefault y\n'
+        )
+        enabled = configurator.validate_selection({"tgl": False})
+        self.assertTrue(enabled["foo"])
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td)
+            shutil.copy(configurator.KCONFIG_PATH, bundle / "Kconfig")
+            configurator.constrain_kconfig(bundle, enabled)
+            text = (bundle / "Kconfig").read_text()
+            model = configurator.KconfigModel.load(bundle / "Kconfig")  # must not raise
+        foo = text.split("config IEGD_ENABLE_FOO\n")[1].split("\nconfig ")[0]
+        self.assertIn('bool "Foo"', foo)
+        self.assertNotIn("iegd-require-one-of", foo)
+        self.assertIn(("IEGD_ENABLE_BBB", "IEGD_ENABLE_AAA"), model.required_pairs())
+
     def subtest_48_help_dedent_ends_block(self) -> None:
         """@brief Confirms help ends at a line indented less than its first text line."""
         with tempfile.TemporaryDirectory() as td:
@@ -1219,6 +1402,14 @@ class BuildTests(KernelBundleMixin, unittest.TestCase):
     def subtest_38_display_only_variant_builds(self) -> None:
         """@brief Confirms the physically-pruned display-only bundle builds."""
         self._build("display_only")
+
+    def subtest_54_tgl_only_variant_builds(self) -> None:
+        """@brief Confirms the TGL-only bundle (PTL/WCL pruned) builds a real iegd.ko."""
+        self._build("tgl_only")
+
+    def subtest_55_ptl_only_variant_builds(self) -> None:
+        """@brief Confirms the PTL-only bundle (TGL pruned) builds a real iegd.ko."""
+        self._build("ptl_only")
 
 
 # ---------------------------------------------------------------------------

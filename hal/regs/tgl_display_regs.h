@@ -166,6 +166,7 @@
 #define GEN12_AUX_IO_POWER_STATE(port)          REG_BIT((port) * 2)
 
 /* Display planes */
+#define PLANE_TILING_Y                         (4 << 10) /* Tile-Y legacy: 128B x 32 rows */
 
 /* Combo PHY */
 #define _GEN12_COMBO_PHY_BASE_A                 0x162000

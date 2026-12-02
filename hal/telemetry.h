@@ -78,7 +78,7 @@ void iegd_telemetry_fini(struct iegd_device *dev);
 /* Read individual metrics (reliable hardware sources only) */
 int iegd_telemetry_read_frequency(struct iegd_device *dev, u32 *actual_mhz);
 int iegd_telemetry_read_freq_caps(struct iegd_device *dev, u32 *max_mhz, u32 *min_mhz, u32 *rpe_mhz);
-int iegd_telemetry_read_rc6(struct iegd_device *dev, u64 *residency_ms, u32 *cstate);
+int iegd_telemetry_read_rc6(struct iegd_device *dev, u64 *residency_ms, u32 *cstate, u32 actual_freq_mhz);
 int iegd_telemetry_read_topology(struct iegd_device *dev, u32 *num_dss, u32 *eus_per_dss, u32 *total_eus);
 int iegd_telemetry_read_throttle_reasons(struct iegd_device *dev, u32 *reasons);
 

@@ -285,8 +285,8 @@ static int configure_and_enable_plane(struct iegd_device *iegd_dev, u8 pipe, u32
 	 * ceil(stride_bytes / 512); wm0 = stride_blocks+2; sagv = 2×wm0-1.
 	 * This produces values matching the GOP empirically for 1920×1080.
 	 *
-	 * For tiled modes (DPT active), WM levels 1-5 must be enabled with
-	 * higher latency tolerance to cover DPT page-walk latency and prevent
+	 * For tiled modes, WM levels 1-5 must be enabled with
+	 * higher latency tolerance to cover memory latency and prevent
 	 * FIFO underruns.  The GOP for PTL/WCL programs only WM0 (from the
 	 * L0 hardware latency register) and SAGV_WM; WM1-5 are left disabled
 	 * so the hardware cannot enter LP1-LP5 memory power states during
@@ -424,9 +424,16 @@ static int configure_and_enable_plane(struct iegd_device *iegd_dev, u8 pipe, u32
 	case DISPLAY_TILING_X:
 		tiling_bits = PLANE_TILING_X;
 		break;
+#if IEGD_ENABLE_PTL
 	case DISPLAY_TILING_4:
 		tiling_bits = PLANE_TILING_4;
 		break;
+#endif
+#if IEGD_ENABLE_TGL
+	case DISPLAY_TILING_Y:
+		tiling_bits = PLANE_TILING_Y;
+		break;
+#endif
 	default:
 		break;
 	}
@@ -464,16 +471,20 @@ static int configure_and_enable_plane(struct iegd_device *iegd_dev, u8 pipe, u32
 static int init_display_fbinfo(struct iegd_device *iegd_dev, u8 port, u32 width, u32 height)
 {
 	const struct display_tile_info *tile_info = NULL;
-	enum display_tiling tiling =
-		(iegd_fb_tiling < DISPLAY_TILING_MAX) ? (enum display_tiling)iegd_fb_tiling : DISPLAY_TILING_4;
+	u32 caps = iegd_dev->platform_desc->caps;
+	enum display_tiling tiling = DISPLAY_TILING_LINEAR;
 	struct display_scanout_conf *fbinfo = &iegd_dev->port_configs[port].fbinfo;
 	u32 stride = width * BYTES_PER_PIXEL;
 	u32 aligned_height = height;
 
-	enum display_tiling normalized_tiling = normalize_tiling(iegd_dev, tiling);
-	if (normalized_tiling != tiling) {
-		INFO("iegd: scanout tiling %u is unsupported on this platform; using linear scanout\n", tiling);
-		tiling = normalized_tiling;
+	if (iegd_fb_tiling == IEGD_FB_TILING_AUTO) {
+		tiling = (enum display_tiling)iegd_caps_default_tiling(caps);
+	} else if (iegd_caps_validate_tiling(caps, iegd_fb_tiling)) {
+		tiling = (enum display_tiling)iegd_fb_tiling;
+	} else {
+		tiling = (enum display_tiling)iegd_caps_default_tiling(caps);
+		INFO("iegd: fb_tiling=%u unsupported on this platform; using default scanout tiling %u\n", iegd_fb_tiling,
+			 tiling);
 	}
 
 	if (!width || !height || width > MAX_WIDTH || height > MAX_HEIGHT || tiling >= DISPLAY_TILING_MAX) {
@@ -484,10 +495,16 @@ static int init_display_fbinfo(struct iegd_device *iegd_dev, u8 port, u32 width,
 	tile_info = &display_tile_infos[tiling];
 	stride = ALIGN(stride, DISPLAY_STRIDE_ALIGN_LINEAR);
 	if (tiling != DISPLAY_TILING_LINEAR) {
-		u32 num_tiles = DIV_ROUND_UP(stride, tile_info->tile_width_bytes);
+		if (!(caps & IEGD_CAP_FLAT_CCS)) {
+			/* Parts without flat-CCS (TGL) have no DPT: tiled scanout is
+			 * tile-width aligned with no POT remap (POT is a DPT requirement). */
+			stride = ALIGN(stride, tile_info->tile_width_bytes);
+		} else {
+			u32 num_tiles = DIV_ROUND_UP(stride, tile_info->tile_width_bytes);
 
-		num_tiles = roundup_pow_of_two(max(num_tiles, tile_info->min_tiles));
-		stride = num_tiles * tile_info->tile_width_bytes;
+			num_tiles = roundup_pow_of_two(max(num_tiles, tile_info->min_tiles));
+			stride = num_tiles * tile_info->tile_width_bytes;
+		}
 	}
 	aligned_height = ALIGN(aligned_height, tile_info->tile_height);
 	if (stride < width * BYTES_PER_PIXEL || !aligned_height) {
@@ -1401,6 +1418,7 @@ void display_gop_teardown_all(struct iegd_device *iegd_dev)
 	for (pipe = 0; pipe <= IEGD_MAX_PIPE; pipe++) {
 		disable_pipe_and_transcoder(pipe);
 	}
+	DBG("iegd: GOP teardown: Phase B done (all transcoders disabled)\n");
 
 	/*
 	 * Phase C: Disable all DDI buffers, then clocks, every DDI and pipe power
@@ -1412,11 +1430,14 @@ void display_gop_teardown_all(struct iegd_device *iegd_dev)
 	 * ports and pipes at once rather than per port/pipe pair.
 	 */
 	for (port = 0; port <= IEGD_MAX_PORT; port++) {
+		DBG("iegd: GOP teardown: disabling DDI buffer on port %u\n", port);
 		disable_ddi_buf(iegd_dev, port);
 	}
 	for (pipe = 0; pipe <= IEGD_MAX_PIPE; pipe++) {
+		DBG("iegd: GOP teardown: disabling transcoder clock for pipe %u\n", pipe);
 		disable_transcoder_clock(pipe);
 	}
+	DBG("iegd: GOP teardown: DDI buffers and transcoder clocks off; powering down PHYs and wells\n");
 	if (!power_ddi_io_after_phy(iegd_dev)) {
 		disable_all_phys(iegd_dev);
 	}
@@ -1430,6 +1451,7 @@ void display_gop_teardown_all(struct iegd_device *iegd_dev)
 	 * for the configured outputs; tearing it down here ensures we start from
 	 * a known power state rather than inheriting GOP's DBUF slice allocation.
 	 */
+	DBG("iegd: GOP teardown: disabling DBUF\n");
 	power_disable_dbuf(iegd_dev);
 
 	INFO("iegd: GOP teardown complete\n");

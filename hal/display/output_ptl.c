@@ -193,14 +193,6 @@ static int configure_pipe_runtime_controls_ptl(u8 pipe, u32 width, u32 height, u
 }
 
 /**
- * normalize_tiling_ptl - Preserve the requested PTL scanout tiling
- * @tiling: Requested display tiling mode
- *
- * Return: The unchanged tiling mode.
- */
-static enum display_tiling normalize_tiling_ptl(enum display_tiling tiling) { return tiling; }
-
-/**
  * configure_cdclk_ptl - Program the Core Display Clock for the requested pixel rate
  * @pixel_clock_khz: Pixel clock of the target display mode in kHz
  *
@@ -610,7 +602,6 @@ static u32 ddi_buf_ctl_reg_ptl(u8 port) { return DDI_BUF_CTL(port); }
 const struct iegd_display_output_ops iegd_display_output_ptl_ops = {
 	.configure_pipe_misc = configure_pipe_misc_ptl,
 	.configure_pipe_runtime_controls = configure_pipe_runtime_controls_ptl,
-	.normalize_tiling = normalize_tiling_ptl,
 	.configure_cdclk = configure_cdclk_ptl,
 	.enable_trans_ddi_func = enable_trans_ddi_func_ptl,
 	.enable_ddi_buf = enable_ddi_buf_ptl,

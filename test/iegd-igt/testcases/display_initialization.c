@@ -18,12 +18,12 @@
  * | 02 | P1  | subtest_02_loadtime_proto_bringup                 | load params bring displays up         |
  * | 03 | P2  | subtest_03_loadtime_pipe_sweep                    | all platform-supported pipes validate |
  * | 04 | P1  | subtest_04_loadtime_resolution_sweep              | every supported mode validates        |
- * | 05 | P1  | subtest_05_loadtime_fb_tiling_sweep               | fb_tiling {0,1,2} reflected           |
+ * | 05 | P1  | subtest_05_loadtime_fb_tiling_sweep               | fb_tiling reflected per platform caps |
  * | 06 | P1  | subtest_06_loadtime_refresh_fallback              | unsupported refresh falls back safely |
  * | 07 | P2  | subtest_07_loadtime_invalid_width_param_clamp     | bad width values clamp                |
  * | 08 | P2  | subtest_08_loadtime_invalid_height_param_clamp    | bad height values clamp               |
  * | 09 | P2  | subtest_09_loadtime_invalid_port_param_clamp      | bad port values clamp                 |
- * | 10 | P2  | subtest_10_loadtime_invalid_fb_tiling_param_clamp | bad fb_tiling clamps to tile4         |
+ * | 10 | P2  | subtest_10_loadtime_invalid_fb_tiling_param_clamp | bad fb_tiling clamps to platform deflt|
  * | 11 | P2  | subtest_11_loadtime_bad_pipe_param                | pipe>MAX clamped; driver up           |
  * | 12 | P2  | subtest_12_loadtime_bad_proto_param               | proto>MAX clamped; driver up          |
  * | 13 | P2  | subtest_13_loadtime_unsupported_resolution        | unsupported res not exposed           |
@@ -57,10 +57,11 @@
 #include "iegd_ioctl.h"
 
 /* build_render_bb.h / iegd_tiles_helper.h are header-only, reached via the
- * Makefile's -I.. ; they provide render_surface/render_rect, render_build_batch(),
+ * Makefile's -I.. ; they provide render_surface/render_rect, build_blit(),
  * and iegd_tiling_to_tilemode() for the render-and-present workload below. */
 #include "build_render_bb.h"
 #include "iegd_tiles_helper.h"
+#include "iegd_platform_helper.h"
 
 #define IEGD_WCL_PIPE_COUNT 3U
 
@@ -251,6 +252,13 @@ static int loadtime_validate(const struct iegd_igt_display *d, u32 w, u32 h, u32
 		}
 		IEGD_IGT_SKIP("%s port %u load-time config did not bring up a display (errno=%d)", d->name, d->port,
 					  probe_errno);
+	}
+	/* The KMD applies the requested fb_tiling only when the platform supports
+	 * it; otherwise it substitutes the platform default (Tile-Y on Gen12/TGL,
+	 * Tile-4 on Xe2). Expect whatever the hardware can actually scan out. */
+	if (check_tiling) {
+		u32 caps = iegd_caps_from_fd(fd);
+		exp.tiling = iegd_caps_validate_tiling(caps, fb_tiling) ? fb_tiling : iegd_caps_default_tiling(caps);
 	}
 	ret = iegd_igt_display_validate(fd, &exp);
 	if (ret == IEGD_IGT_RESULT_SUCCESS) {
@@ -513,6 +521,9 @@ enum display_expect
 	DISPLAY_REQUIRED,
 	DISPLAY_FORBIDDEN,
 };
+/* Expect the platform's default scanout tiling (Tile-4 on Xe2, Tile-Y on TGL),
+ * resolved from the device caps once the module is up. */
+#define TILING_PLATFORM_DEFAULT 0xFFFFFFFEU
 static int loadtime_bad_param(const struct iegd_igt_display_cfg *cfg, const char *what, enum display_expect expect,
 							  u32 expected_tiling)
 {
@@ -531,6 +542,10 @@ static int loadtime_bad_param(const struct iegd_igt_display_cfg *cfg, const char
 		iegd_igt_warn("driver not responsive after loading %s (errno=%d: %s)", what, errno, IEGD_STRERR(errno));
 		res = IEGD_IGT_RESULT_FAIL;
 		goto out;
+	}
+	/* Resolve the platform-default clamp target now that the device id is known. */
+	if (expected_tiling == TILING_PLATFORM_DEFAULT) {
+		expected_tiling = iegd_caps_default_tiling(iegd_caps_from_device_id(info.device_id));
 	}
 	display_ret = iegd_igt_get_first_display(fd, &dinfo);
 	if (display_ret == 0 && !iegd_igt_is_supported_mode(&dinfo)) {
@@ -787,9 +802,21 @@ static int render_and_present(int fd)
 										  .gpu_addr = dst_gpuvm.gpu_addr};
 		struct render_rect full = {.x = 0, .y = 0, .w = info.width, .h = info.height};
 
-		/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
-		memset(bb_map, 0, bb_gpuvm.size);
-		render_build_batch((uint32_t *)bb_map, bb_gpuvm.gpu_addr, RENDER_MODE_COPY, &src_surf, &full, &dst_surf, &full);
+		/* Gen12/TGL uses a different render-batch ISA than Xe2; select it so
+		 * build_blit targets the right encoding and dst tiling. */
+		bb_set_gen12(iegd_platform_from_fd(fd) == IEGD_TEST_PLATFORM_TGL);
+		struct blit_ctx bctx;
+		if (build_blit_start(&bctx, (uint32_t *)bb_map, bb_gpuvm.gpu_addr, (uint32_t)bb_gpuvm.size, &dst_surf) < 0 ||
+			build_blit(&bctx, &(struct blit_op){.src = &src_surf,
+												.src_rect = &full,
+												.dst_rect = &full,
+												.mode = RENDER_MODE_COPY,
+												.alpha = 1.0f}) < 0 ||
+			build_blit_end(&bctx) < 0) {
+			munmap(bb_map, bb_gpuvm.size);
+			res = IEGD_IGT_RESULT_FAIL;
+			goto free_bb;
+		}
 	}
 	munmap(bb_map, bb_gpuvm.size);
 
@@ -1019,14 +1046,15 @@ static int subtest_04_loadtime_resolution_sweep(void)
 }
 
 /**
- * @brief Confirms fb_tiling {linear, xtile, tile4} is correctly reflected by
- *        GET_DISPLAY_INFO for every declared display.
+ * @brief Confirms fb_tiling {linear, xtile, tile4, tiley} is reflected by
+ *        GET_DISPLAY_INFO for every declared display: supported modes are
+ *        applied verbatim, unsupported ones fall back to the platform default.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
 static int subtest_05_loadtime_fb_tiling_sweep(void)
 {
-	static const u32 tilings[] = {0, 1, 2}; /* linear, xtile, tile4 */
+	static const u32 tilings[] = {IEGD_TILING_LINEAR, IEGD_TILING_X, IEGD_TILING_4, IEGD_TILING_Y};
 	struct iegd_igt_display displays[IEGD_IGT_MAX_DISPLAYS];
 	int proto = iegd_igt_connected_displays(displays, IEGD_IGT_MAX_DISPLAYS);
 	int status = IEGD_IGT_RESULT_SKIP;
@@ -1183,8 +1211,9 @@ static int subtest_09_loadtime_invalid_port_param_clamp(void)
 }
 
 /**
- * @brief Confirms an out-of-range fb_tiling clamps to tile4 and a real
- *        display comes up.
+ * @brief Confirms an out-of-range fb_tiling clamps to the platform default
+ *        scanout tiling (Tile-4 on Xe2, Tile-Y on TGL) and a real display
+ *        comes up.
  *
  * @return IEGD_IGT_RESULT_SUCCESS, _SKIP, or _FAIL
  */
@@ -1192,8 +1221,8 @@ static int subtest_10_loadtime_invalid_fb_tiling_param_clamp(void)
 {
 	struct iegd_igt_display displays[IEGD_IGT_MAX_DISPLAYS];
 	int proto = iegd_igt_connected_displays(displays, IEGD_IGT_MAX_DISPLAYS);
-	/* IEGD_TILING_4+1 (=DISPLAY_TILING_MAX): the immediate boundary; wildly out of range. */
-	static const u32 tilings[] = {IEGD_TILING_4 + 1, 99};
+	/* IEGD_TILING_Y+1 (=DISPLAY_TILING_MAX): the immediate boundary; wildly out of range. */
+	static const u32 tilings[] = {IEGD_TILING_Y + 1, 99};
 	int status = IEGD_IGT_RESULT_SKIP;
 
 	if (proto < 1) {
@@ -1212,7 +1241,7 @@ static int subtest_10_loadtime_invalid_fb_tiling_param_clamp(void)
 
 		/* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
 		(void)snprintf(what, sizeof(what), "invalid fb_tiling=%u", tilings[i]);
-		status = fold(status, loadtime_bad_param(&cfg, what, DISPLAY_REQUIRED, IEGD_TILING_4));
+		status = fold(status, loadtime_bad_param(&cfg, what, DISPLAY_REQUIRED, TILING_PLATFORM_DEFAULT));
 	}
 	return emit_bad_param(status);
 }
@@ -1718,8 +1747,13 @@ static int subtest_22_loadtime_load_unload_soak(void)
 							  IEGD_STRERR(errno));
 				cycle_result = IEGD_IGT_RESULT_FAIL;
 			} else {
+				/* tile4 (config 2) is unsupported on Gen12/TGL, where the KMD
+				 * substitutes the platform default; expect what the HW applies. */
+				u32 caps = iegd_caps_from_device_id(driver_info.device_id);
+				u32 want_tiling =
+					iegd_caps_validate_tiling(caps, config->tiling) ? config->tiling : iegd_caps_default_tiling(caps);
 				struct iegd_igt_display_expect expect = {
-					.width = config->width, .height = config->height, .check_tiling = 1, .tiling = config->tiling};
+					.width = config->width, .height = config->height, .check_tiling = 1, .tiling = want_tiling};
 
 				cycle_result = iegd_igt_display_validate(fd, &expect);
 				if (cycle_result == IEGD_IGT_RESULT_SUCCESS) {
@@ -1794,7 +1828,11 @@ static int subtest_23_loadtime_reload_supersedes_geometry(void)
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		return emit_precedence(reload_result);
 	}
-	expected_geometry = (struct iegd_igt_display_expect){.width = 1280, .height = 720, .check_tiling = 1, .tiling = 2};
+	/* tile4 (fb_tiling=2) is unsupported on Gen12/TGL; expect the applied mode. */
+	u32 caps = iegd_caps_from_fd(fd);
+	u32 want_tiling = iegd_caps_validate_tiling(caps, cfg.fb_tiling) ? cfg.fb_tiling : iegd_caps_default_tiling(caps);
+	expected_geometry =
+		(struct iegd_igt_display_expect){.width = 1280, .height = 720, .check_tiling = 1, .tiling = want_tiling};
 	test_result = iegd_igt_display_validate(fd, &expected_geometry);
 	if (test_result != IEGD_IGT_RESULT_SUCCESS) {
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
@@ -1812,7 +1850,8 @@ static int subtest_23_loadtime_reload_supersedes_geometry(void)
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		return emit_precedence(reload_result);
 	}
-	expected_geometry = (struct iegd_igt_display_expect){.width = 1920, .height = 1080, .check_tiling = 1, .tiling = 2};
+	expected_geometry =
+		(struct iegd_igt_display_expect){.width = 1920, .height = 1080, .check_tiling = 1, .tiling = want_tiling};
 	test_result = iegd_igt_display_validate(fd, &expected_geometry);
 	if (test_result != IEGD_IGT_RESULT_SUCCESS) {
 		goto out;
@@ -1877,16 +1916,18 @@ static int subtest_24_loadtime_reload_supersedes_fb_tiling(void)
 	}
 	iegd_igt_info("loaded linear: %s fb_tiling=0 (reported tiling=%u)", target_display->name, info.tiling);
 
-	/* Reload with tile4 (fb_tiling=2) directly over the linear load. */
+	/* Reload with the platform's default tiled mode (tile4 on Xe2, Tile-Y on
+	 * TGL) directly over the linear load, and confirm it is re-applied. */
+	u32 tiled_tiling = iegd_caps_default_tiling(iegd_caps_from_fd(fd));
 	iegd_igt_close_device(fd);
 	fd = -1;
-	cfg.fb_tiling = 2;
+	cfg.fb_tiling = tiled_tiling;
 	reload_result = reload_and_read(&cfg, &fd, &info);
 	if (reload_result != IEGD_IGT_RESULT_SUCCESS) {
 		iegd_igt_teardown(IEGD_IGT_INIT_LOAD_TIME, fd);
 		return emit_precedence(reload_result);
 	}
-	expected_geometry.tiling = 2;
+	expected_geometry.tiling = tiled_tiling;
 	test_result = iegd_igt_display_validate(fd, &expected_geometry);
 	if (test_result != IEGD_IGT_RESULT_SUCCESS) {
 		goto out;
@@ -1895,7 +1936,7 @@ static int subtest_24_loadtime_reload_supersedes_fb_tiling(void)
 	if (test_result != IEGD_IGT_RESULT_SUCCESS) {
 		goto out;
 	}
-	iegd_igt_info("reload re-applied fb_tiling: linear(0) -> tile4 (reported tiling=%u); flips completed", info.tiling);
+	iegd_igt_info("reload re-applied fb_tiling: linear(0) -> tiling=%u; flips completed", info.tiling);
 	test_result = IEGD_IGT_RESULT_SUCCESS;
 
 out:
@@ -2179,7 +2220,7 @@ int main(int argc, char **argv)
 		 .description = "every supported mode programs and validates (load-time)",
 		 .run = subtest_04_loadtime_resolution_sweep},
 		{.name = "subtest_05_loadtime_fb_tiling_sweep",
-		 .description = "fb_tiling {0,1,2}: reported tiling matches the load param",
+		 .description = "fb_tiling {linear,xtile,tile4,tiley}: supported modes reflected, others use platform default",
 		 .run = subtest_05_loadtime_fb_tiling_sweep},
 		{.name = "subtest_06_loadtime_refresh_fallback",
 		 .description = "unsupported refresh (30Hz) falls back safely for every non-4K resolution",
@@ -2194,7 +2235,7 @@ int main(int argc, char **argv)
 		 .description = "bad ports (boundary and wildly out-of-range) clamp; driver still loads",
 		 .run = subtest_09_loadtime_invalid_port_param_clamp},
 		{.name = "subtest_10_loadtime_invalid_fb_tiling_param_clamp",
-		 .description = "bad fb_tiling (boundary and wildly out-of-range) clamps to tile4; display comes up",
+		 .description = "bad fb_tiling (boundary and wildly out-of-range) clamps to platform default; display comes up",
 		 .run = subtest_10_loadtime_invalid_fb_tiling_param_clamp},
 		{.name = "subtest_11_loadtime_bad_pipe_param",
 		 .description = "out-of-range pipe (boundary and wildly out-of-range) clamped",

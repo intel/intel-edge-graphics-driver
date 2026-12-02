@@ -21,6 +21,9 @@
  * 8/16/64-bit variants are defined once, canonically, in cmn_reg_defs.h. */
 #include "cmn_reg_defs.h"
 
+/* PLANE_CTL Tile-4 encoding (PTL/WCL). */
+#define PLANE_TILING_4 (5 << 10)
+
 /*
  * Power Well Registers
  */

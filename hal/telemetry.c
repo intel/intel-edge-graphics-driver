@@ -30,19 +30,9 @@
 #include "regs/cmn_gt_regs.h"
 #include "regs/cmn_display_regs.h"
 #include "hal.h"
+#include "device_platform.h"
 #include "guc_pc.h"
-
-/* Frequency ratio step: MHz = DIV_ROUND_CLOSEST(ratio * 50, 3) (16.67 MHz/step). */
-#define IEGD_FREQ_RATIO_NUM 50
-#define IEGD_FREQ_RATIO_DEN 3
-
-/*
- * iegd_ratio_to_mhz - Convert a raw hardware frequency ratio to MHz.
- *
- * Uses the same round-to-nearest conversion as decode_freq() in guc_pc.c so
- * every frequency the driver reports (actual, requested, caps) is consistent.
- */
-static u32 iegd_ratio_to_mhz(u32 ratio) { return DIV_ROUND_CLOSEST(ratio * IEGD_FREQ_RATIO_NUM, IEGD_FREQ_RATIO_DEN); }
+#include "guc_pc_platform.h"
 
 /**
  * telemetry_cache_statics - Read fuse-static caps and topology once.
@@ -51,8 +41,8 @@ static u32 iegd_ratio_to_mhz(u32 ratio) { return DIV_ROUND_CLOSEST(ratio * IEGD_
  * RP0/RPn/RPe/RPa frequency caps and the DSS/EU geometry fuses are fixed at
  * boot and never change.  They are read a single time under one force-wake and
  * cached on the device, so the per-snapshot path does not re-issue force-wake
- * MMIO on every GET_TELEMETRY call.  The RP0 ratio also seeds the CAGF
- * over-cap clamp used by iegd_telemetry_read_frequency().
+ * MMIO on every GET_TELEMETRY call.  The RP0 cap also seeds the CAGF over-cap
+ * clamp used by iegd_telemetry_read_frequency().
  *
  * Reference values on PTL (0xb0b0): DSS_ENABLE=0x2d (4 DSS),
  * EU_ENABLE=0xff (8 EU/DSS) => 32 EUs.  Single-slice iGPU: the unsteered MCR
@@ -65,31 +55,33 @@ static u32 iegd_ratio_to_mhz(u32 ratio) { return DIV_ROUND_CLOSEST(ratio * IEGD_
 static int telemetry_cache_statics(struct iegd_device *dev)
 {
 	unsigned long flags = 0;
-	u32 cap = 0, rpe = 0, rpa = 0, dss_mask = 0, eu_mask = 0, rp0_ratio = 0;
+	struct iegd_gt_freq_caps caps = {0};
+	u32 dss_mask = 0, eu_reg = 0;
 	u32 num_dss = 0, eus_per_dss = 0;
 	int ret = 0;
+
+	/* RP0/RPn/RPe/RPa are read through the platform-aware caps helper so TGL
+	 * (Gen12) uses GEN6_RP_STATE_CAP instead of the MTL registers (which read
+	 * 0 on Gen12).  The topology fuses still need a force-wake read. */
+	iegd_guc_pc_get_freq_caps(dev, &caps);
 
 	ret = force_wake_get(dev, XE_GT_TYPE_MAIN);
 	if (ret) {
 		return ret;
 	}
-	cap = mmio_read32(dev->mmio_base, MTL_RP_STATE_CAP);
-	rpe = mmio_read32(dev->mmio_base, MTL_GT_RPE_FREQUENCY);
-	rpa = mmio_read32(dev->mmio_base, MTL_GT_RPA_FREQUENCY);
 	dss_mask = mmio_read32(dev->mmio_base, XELP_GT_GEOMETRY_DSS_ENABLE);
-	eu_mask = mmio_read32(dev->mmio_base, XELP_EU_ENABLE) & XELP_EU_ENA_MASK;
+	eu_reg = mmio_read32(dev->mmio_base, XELP_EU_ENABLE);
 	force_wake_put(dev, XE_GT_TYPE_MAIN);
-
-	rp0_ratio = REG_FIELD_GET(MTL_RP0_CAP_MASK, cap);
 
 	/*
 	 * XELP_GT_GEOMETRY_DSS_ENABLE is a per-DSS enable bitmask spanning the
 	 * whole register, so its popcount is the DSS count and no field mask
-	 * applies.  XELP_EU_ENABLE carries the EU enable in XELP_EU_ENA_MASK only;
-	 * that field is masked before its popcount.
+	 * applies.  The EU fuse differs by platform: on Gen12/TGL the field is
+	 * EU_DISABLE (inverted) and SIMD8 (one bit = 2 EUs); on Xe2+ it is
+	 * EU_ENABLE and SIMD16 (one bit = 1 EU).
 	 */
 	num_dss = hweight32(dss_mask);
-	eus_per_dss = hweight32(eu_mask);
+	eus_per_dss = dev->platform_desc->gt_pm_ops->eus_per_dss(eu_reg);
 
 	/*
 	 * Publish every cached field under freq_lock before setting
@@ -97,22 +89,19 @@ static int telemetry_cache_statics(struct iegd_device *dev)
 	 * the valid flag never sees a partially-populated cache.
 	 */
 	oal_spin_lock_irqsave(&dev->freq_lock, flags);
-	dev->tel_freq_max_mhz = iegd_ratio_to_mhz(rp0_ratio);
-	dev->tel_freq_min_mhz = iegd_ratio_to_mhz(REG_FIELD_GET(MTL_RPN_CAP_MASK, cap));
-	dev->tel_freq_rpe_mhz = iegd_ratio_to_mhz(REG_FIELD_GET(MTL_RPE_MASK, rpe));
-	dev->tel_freq_rpa_mhz = iegd_ratio_to_mhz(REG_FIELD_GET(MTL_RPA_MASK, rpa));
+	dev->tel_freq_max_mhz = caps.rp0;
+	dev->tel_freq_min_mhz = caps.rpn;
+	dev->tel_freq_rpe_mhz = caps.rpe;
+	dev->tel_freq_rpa_mhz = caps.rpa;
 	dev->tel_num_dss = num_dss;
 	dev->tel_eus_per_dss = eus_per_dss;
 	dev->tel_total_eus = num_dss * eus_per_dss;
-	if (!dev->freq_rp0_ratio) {
-		dev->freq_rp0_ratio = rp0_ratio;
-	}
 	/*
-	 * A zero RP0 ratio is an invalid fuse read; the valid flag stays clear so
-	 * the next reader re-caches.  Publish it last, marked so the lock-free
-	 * readers below see one clean store.
+	 * A zero RP0 is an invalid cap read; the valid flag stays clear so the
+	 * next reader re-caches.  Publish it last so the lock-free readers below
+	 * see one clean store.
 	 */
-	if (rp0_ratio) {
+	if (caps.rp0) {
 		oal_write_once(dev->tel_statics_valid, true);
 	}
 	oal_spin_unlock_irqrestore(&dev->freq_lock, flags);
@@ -156,38 +145,39 @@ void iegd_telemetry_fini(struct iegd_device *dev)
  *
  * Returns: 0 on success, negative error code on failure
  *
- * Reads the live frequency (CAGF) from MTL_MIRROR_TARGET_WP1; MHz = ratio*50/3.
- * The register is read WITHOUT force-wake: force-wake spins the GT up to its
- * last active frequency and would report a busy frequency while the GT is
- * idle.  CAGF reads 0 in RC6, reported as 0 MHz.
+ * Reads the live frequency (CAGF) via iegd_guc_pc_get_act_freq(), which is
+ * platform-aware (Gen12/TGL: GEN12_RPSTAT1; MTL/Xe2: MTL_MIRROR_TARGET_WP1).
+ * The read is cold (no force-wake): force-wake spins the GT up to its last
+ * active frequency and would report a busy frequency while the GT is idle.
+ * CAGF reads 0 in RC6, reported as 0 MHz.
  *
- * The RP0 clamp ratio is cached at init (telemetry_cache_statics).  A CAGF
- * value above RP0 is a transient all-ones read during an RC6 transition and is
- * rejected in favour of the last valid sample.
+ * The RP0 cap is cached at init (telemetry_cache_statics).  A reading above
+ * RP0 is a transient all-ones read during an RC6 transition and is rejected in
+ * favour of the last valid sample.
  *
  */
 int iegd_telemetry_read_frequency(struct iegd_device *dev, u32 *actual_mhz)
 {
 	unsigned long flags = 0;
-	u32 act_ratio = 0, rp0_ratio = 0;
+	u32 act_mhz = 0, max_mhz = 0;
 
 	if (!dev || !actual_mhz) {
 		return -EINVAL;
 	}
 
-	act_ratio = REG_FIELD_GET(MTL_CAGF_MASK, mmio_read32(dev->mmio_base, MTL_MIRROR_TARGET_WP1));
+	act_mhz = iegd_guc_pc_get_act_freq(dev);
 
 	oal_spin_lock_irqsave(&dev->freq_lock, flags);
-	rp0_ratio = dev->freq_rp0_ratio;
+	max_mhz = dev->tel_freq_max_mhz;
 	/* Reject a transient over-cap (all-ones) read; keep the last valid one. */
-	if (rp0_ratio && act_ratio > rp0_ratio) {
-		act_ratio = dev->freq_last_act_ratio;
+	if (max_mhz && act_mhz > max_mhz) {
+		act_mhz = dev->freq_last_act_mhz;
 	} else {
-		dev->freq_last_act_ratio = act_ratio;
+		dev->freq_last_act_mhz = act_mhz;
 	}
 	oal_spin_unlock_irqrestore(&dev->freq_lock, flags);
 
-	*actual_mhz = iegd_ratio_to_mhz(act_ratio);
+	*actual_mhz = act_mhz;
 
 	return 0;
 }
@@ -200,6 +190,7 @@ int iegd_telemetry_read_frequency(struct iegd_device *dev, u32 *actual_mhz)
  * @dev: IEGD device structure
  * @residency_ms: Output total RC6 residency since driver load, in ms
  * @cstate: Output current GT C-state (0 = C0/active, 3 = C6/idle)
+ * @actual_freq_mhz: Filtered cold CAGF sample for platform C-state detection
  *
  * Returns: 0 on success, negative error code on failure
  *
@@ -214,10 +205,10 @@ int iegd_telemetry_read_frequency(struct iegd_device *dev, u32 *actual_mhz)
  * C-state comes from MTL_MIRROR_TARGET_WP1 (also read cold for CAGF).
  *
  */
-int iegd_telemetry_read_rc6(struct iegd_device *dev, u64 *residency_ms, u32 *cstate)
+int iegd_telemetry_read_rc6(struct iegd_device *dev, u64 *residency_ms, u32 *cstate, u32 actual_freq_mhz)
 {
 	unsigned long flags = 0;
-	u32 raw = 0, wp1 = 0;
+	u32 raw = 0;
 	u64 ticks = 0;
 
 	if (!dev || !residency_ms || !cstate) {
@@ -225,7 +216,6 @@ int iegd_telemetry_read_rc6(struct iegd_device *dev, u64 *residency_ms, u32 *cst
 	}
 
 	raw = mmio_read32(dev->mmio_base, GT_GFX_RC6);
-	wp1 = mmio_read32(dev->mmio_base, MTL_MIRROR_TARGET_WP1);
 
 	oal_spin_lock_irqsave(&dev->rc6_lock, flags);
 	if (!dev->rc6_seeded) {
@@ -238,7 +228,8 @@ int iegd_telemetry_read_rc6(struct iegd_device *dev, u64 *residency_ms, u32 *cst
 	oal_spin_unlock_irqrestore(&dev->rc6_lock, flags);
 
 	*residency_ms = ticks * IEGD_RC6_TICK_NS / 1000000ull;
-	*cstate = (wp1 & MTL_CC_MASK) >> 9;
+
+	*cstate = dev->platform_desc->gt_pm_ops->read_cstate(dev, actual_freq_mhz);
 
 	return 0;
 }
@@ -335,6 +326,7 @@ int iegd_telemetry_read_topology(struct iegd_device *dev, u32 *num_dss, u32 *eus
 int iegd_telemetry_read_throttle_reasons(struct iegd_device *dev, u32 *reasons)
 {
 	u32 v = 0;
+	u32 reason_mask = GT0_PERF_LIMIT_REASONS_MASK;
 	int ret = 0;
 
 	if (!dev || !reasons) {
@@ -345,10 +337,13 @@ int iegd_telemetry_read_throttle_reasons(struct iegd_device *dev, u32 *reasons)
 	if (ret) {
 		return ret;
 	}
+#if IEGD_ENABLE_TGL
+	reason_mask |= dev->platform_desc->gt_pm_ops->extra_throttle_mask();
+#endif
 	v = mmio_read32(dev->mmio_base, GT0_PERF_LIMIT_REASONS);
 	force_wake_put(dev, XE_GT_TYPE_MAIN);
 
-	*reasons = v & GT0_PERF_LIMIT_REASONS_MASK;
+	*reasons = v & reason_mask;
 
 	return 0;
 }
@@ -384,10 +379,10 @@ int iegd_telemetry_get_snapshot(struct iegd_device *dev, struct iegd_telemetry_s
 
 	memset(snapshot, 0, sizeof(*snapshot));
 
-	/* Platform identity (established at PCI probe; single render + media GT) */
+	/* Platform identity and GT count (from the platform's cache domains). */
 	strscpy(snapshot->platform_name, dev->platform_desc->name, sizeof(snapshot->platform_name));
 	snapshot->device_id = dev->pdev->device;
-	snapshot->num_gts = 2;
+	snapshot->num_gts = dev->platform_desc->device_ops->cache_gt_count;
 
 	/* Actual GT frequency (CAGF, cold read). */
 	ret = iegd_telemetry_read_frequency(dev, &snapshot->freq_actual_mhz);
@@ -406,7 +401,7 @@ int iegd_telemetry_get_snapshot(struct iegd_device *dev, struct iegd_telemetry_s
 	snapshot->freq_requested_mhz = iegd_guc_pc_get_cur_freq_cold(dev);
 
 	/* RC6 deep-idle residency + current GT C-state (cold reads). */
-	ret = iegd_telemetry_read_rc6(dev, &snapshot->rc6_residency_ms, &snapshot->gt_cstate);
+	ret = iegd_telemetry_read_rc6(dev, &snapshot->rc6_residency_ms, &snapshot->gt_cstate, snapshot->freq_actual_mhz);
 	if (ret < 0) {
 		DBG("Failed to read RC6 residency: %d\n", ret);
 		snapshot->rc6_residency_ms = 0;

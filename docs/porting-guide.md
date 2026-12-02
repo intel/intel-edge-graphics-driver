@@ -3,7 +3,7 @@
 
 # IEGD Driver — RTOS Porting & Certification Guide
 
-**Document revision:** `de6258cc605b42e14b93cebf0223227f74465ed4` (2026-11-06)
+**Document revision:** `bf2cb4bbf58887d199c829cd9120a50783d8c69a` (2026-11-23)
 
 > This document is stamped against a specific git commit hash. When the
 > driver source is updated, this document must be revised and re-stamped
@@ -49,14 +49,16 @@ matching platform descriptor (`struct iegd_platform_desc`:
 `iegd_platform_desc_ptl`, `iegd_platform_desc_wcl`, or `iegd_platform_desc_tgl`,
 defined in `hal/platform/platform_ptl.c`, `platform_wcl.c`, and
 `platform_tgl.c`), which carries the platform identifier, a human-readable name,
-the number of DDI ports, the DBUF size, and the platform's HAL ops tables. The `hal/pciids.h` header contains the broader
+the number of DDI ports, the DBUF size, an architectural capability mask (`caps`: the
+`IEGD_CAPS_<X>` set from `cmn/iegd_caps.h`, which decides the default and permitted scanout
+tilings and whether flat-CCS compression is accepted), and the platform's HAL ops tables. The `cmn/pciids.h` header contains the broader
 platform macro catalog, but only IDs referenced by `IEGD_PLATFORM_PCI_IDS` are
 matched by this driver build. The driver currently targets Intel
 **Tiger Lake (TGL)**, **Panther Lake (PTL)**, and **Wildcat Lake (WCL)** SoCs:
 
 | Platform | PCI Vendor | Notes |
 |---|---|---|
-| Tiger Lake (TGL) | 0x8086 | Gen12 combo PHY, ports A–C (0–2); display-only (Section 3.1) |
+| Tiger Lake (TGL) | 0x8086 | Gen12 combo PHY, ports A–C (0–2); rendering when enabled in the build |
 | Panther Lake (PTL) | 0x8086 | Port A = C10 PHY; ports B, TC1, TC2 = C20 PHY |
 | Wildcat Lake (WCL) | 0x8086 | Ports A, B = C10 PHY; ports TC1, TC2 = C20 PHY |
 
@@ -84,7 +86,8 @@ render-capable platforms.
 1. Add `IEGD_PLATFORM_<X>` to `enum iegd_platform` and define
    `iegd_platform_desc_<x>` in `hal/platform/platform_<x>.c`, setting
    `num_ddi_ports`, `dbuf_size_blocks` (divided evenly across active pipes),
-   and every ops table below. Members not marked optional are called
+   `caps` (an `IEGD_CAPS_<X>` set, defined in `cmn/iegd_caps.h`), and every ops
+   table below. Members not marked optional are called
    unconditionally and must be non-NULL.
    - `gmbus_map_ops` (`display/gmbus_map.h`): `pin_map()`.
    - `device_ops` (`device_platform.h`): `force_wake_get` (returns 0 or a
@@ -92,7 +95,7 @@ render-capable platforms.
      `cache_gt_types`/`cache_gt_count` (GTs woken for PAT/MOCS), `has_mocs`,
      `display_only`.
    - `display_output_ops` (`display/output_platform.h`): `configure_pipe_misc`,
-     `configure_pipe_runtime_controls`, `normalize_tiling`, `configure_cdclk`,
+     `configure_pipe_runtime_controls`, `configure_cdclk`,
      `enable_trans_ddi_func`, `enable_ddi_buf`, `disable_ddi_buf`,
      `ddi_buf_ctl_reg`, optional `reset_shared_display_state`,
      `plane_wm_num_levels`, `has_sagv_wm`.
@@ -118,21 +121,48 @@ render-capable platforms.
    - `ggtt_ops` (`ggtt_platform.h`): `encode`, `invalidate_tlb`.
    - `display_phy_info` (optional): per-port PHY assignment, used only by the
      PTL/WCL backend.
-2. Add the platform's PCI ID macro (`hal/pciids.h`) to `IEGD_PLATFORM_PCI_IDS`,
+   - Render-only tables, set only when the driver is built with
+     `IEGD_ENABLE_RENDER` (NULL otherwise):
+     - `guc_fw_info` (`guc_platform.h`): the GuC firmware `path`
+       (`iegd/<x>_guc_70.bin`) and `struct iegd_guc_ops` (`init`, `fini`, `reload`,
+       `wopcm_reinit`, and `mocs_index`, the uncached MOCS index programmed into the
+       GuC shim). A platform without a firmware mapping fails GuC init with `-ENODEV`.
+     - `gt_pm_ops` (`guc_pc_platform.h`): GT frequency caps and actual frequency,
+       C-state and EU topology reads (Section 7.1).
+     - `ppgtt_ops` (`ppgtt_platform.h`): PTE and PAT encoding, bind-time PAT
+       validation and the context root descriptor (Section 5.4).
+     - `mocs_ops` (`mocs_platform.h`): MOCS table programming (Section 7.2).
+     - `lrc_ops` (`lrc_platform.h`): the context register-state layout and sizes
+       (Section 6.2).
+2. Add the platform's PCI ID macro (`cmn/pciids.h`) to `IEGD_PLATFORM_PCI_IDS`,
    guarded by `IEGD_ENABLE_<X>`, and add the IDs to `known_device_ids[]` in
-   `test/iegd-igt/testcases/get_info_api.c` and the `check-pci-ids-sync` target
-   in `test/iegd-igt/Makefile`.
+   `test/iegd-igt/testcases/get_info_api.c`, the `check-pci-ids-sync` target
+   in `test/iegd-igt/Makefile`, and the table in `test/iegd_platform_helper.h`
+   (which gives the test programs the platform's `IEGD_CAPS_<X>`).
 3. Put the platform-specific register definitions in `hal/regs/<x>_*.h`, include
    them from the `cmn_*` register headers under `IEGD_ENABLE_<X>` (shared
    definitions live in the `cmn_*` headers themselves), and declare the `extern`
    ops under the same guard.
 4. Name backend sources `*_<x>.c`, and add an `IEGD_ENABLE_<X>` Kconfig symbol
-   and a matching Makefile source filter (Section 13.4).
+   with a prompt and a matching Makefile source filter (Section 13.4). List
+   every file that exists only for the platform (its `*_<x>.*` sources and
+   `hal/regs/<x>_*.h` headers) in an `# iegd-prune:` comment in the symbol's
+   `config` block, so a customer bundle that excludes the platform drops them
+   (Section 13.6). The list is explicit, so a file added later must be added to
+   it; the pruned-file tests in `test/iegd-igt/tools/test_configurator.py` scan
+   for files named like the platform and fail if one is missing (extend them for
+   the new platform). At least one platform must stay enabled, which the
+   configurator enforces with an `# iegd-require-one-of:` comment in the Kconfig.
+   That comment relates two options, so revisit it when adding a third platform.
 5. `IEGD_MAX_PORT`/`IEGD_MAX_PIPE` are global caps; ports or pipes the platform
    lacks must be rejected by its own power/output/PHY backends, as TGL does for
    port 3.
-6. The render stack (GuC, LRC, MOCS, engine registers) is Xe2-specific; set
-   `display_only = true` unless it has been ported.
+6. The render stack is per-platform behind `guc_fw_info`, `gt_pm_ops`, `ppgtt_ops`,
+   `mocs_ops` and `lrc_ops`, and the GuC, PPGTT and LRC layouts differ between Xe2
+   and Gen12 (Sections 5.4, 6.2 and 7); set `display_only = true` unless the
+   platform provides all of them. Tiger Lake renders with `display_only = false`.
+   `render_enabled` (`IEGD_ENABLE_RENDER` and not `display_only`) gates both GuC
+   init and GuC G2H interrupt dispatch.
 
 ### 1.2 Scope of This Document
 
@@ -202,10 +232,10 @@ Render, submission, PPGTT, GuC, and GT-interrupt code is optional
 (`IEGD_ENABLE_RENDER`, Section 13.4): a display-only build keeps the same
 IAL/HAL/OAL layering but has no GPU execution path. Render availability is also
 decided per device at probe time: `iegd_device.render_enabled` is set only when
-render is compiled in and the platform is render-capable, and TGL is always
-display-only (Section 3.1). In this guide, a *render-enabled device* means
-`render_enabled` is set, and *display-only* covers both display-only builds and
-TGL devices unless stated otherwise.
+render is compiled in and the platform is render-capable. TGL is render-capable;
+its render stack is enabled when `IEGD_ENABLE_RENDER=1` (Section 3.1). In this
+guide, a *render-enabled device* means `render_enabled` is set, and
+*display-only* means render is disabled for that device or build.
 
 **Dependency clarification:** While the diagram shows the primary vertical data flow,
 both IAL and HAL call OAL primitives directly. IAL uses OAL for PCI probe/removal,
@@ -222,14 +252,19 @@ access. This ensures all OS dependencies are centralised in OAL for RTOS porting
 - **`iegd_ioctl.c`** — IOCTL dispatch: validates arguments, calls into HAL
 - **`iegd_ioctl_render.c`** — EXEC_QUEUE_*/EXEC_BATCHBUFFER/WAIT_SEQNO/GET_TELEMETRY/DEBUG_WEDGE handlers (render builds only; rejected with `-EOPNOTSUPP` on devices without render, see Section 3.1)
 - **`iegd_page_flip_async.c`** — `IEGD_PAGE_FLIP_ASYNC` worker and the per-file completion-event queue behind `read()`/`poll()` (built only with `IEGD_ENABLE_OPENGL_FEATURES=1`)
-- **`iegd_sysfs.c`** — runtime frequency/power tuning nodes (built only with `IEGD_ENABLE_SYSFS=1` and `IEGD_ENABLE_RENDER=1`; not created on display-only platforms such as TGL)
+- **`iegd_sysfs.c`** — runtime frequency/power tuning nodes under `/sys/class/iegd/iegd/gt_freq/`. Built only with `IEGD_ENABLE_SYSFS=1` and `IEGD_ENABLE_RENDER=1`; not created in display-only builds.
+  - Read-only: `act_freq`, `cur_freq`, `rp0_freq`, `rpn_freq`, `rpe_freq`, `rpa_freq`, `throttle_reasons`.
+  - Read-write through SLPC: `min_freq`, `max_freq`, `power_profile`.
+  - Frequencies are in MHz.
+  - `throttle_reasons` reads `GT0_PERF_LIMIT_REASONS` under main-GT forcewake and prints `none`, or a hex mask and reason names (`pl1`, `pl2`, `pl4`, `thermal`, `prochot`, `ratl`, `vr_thermal`, `vr_tdc`, `inefficient`).
+  - Its software `IEGD_THROTTLE_*` bits are not the raw mask that `GET_TELEMETRY.throttle_reasons` reports.
 
 On open, the IAL calls `file_priv_init()` (`hal/file_priv.c`) to allocate
 per-open state: the GPUVM handle table (`gpuvm_idr`) and the completion-event
 queue. On a render-enabled device it also allocates `iegd_priv->render`
 (`struct iegd_file_private_render`, `hal/exec_internal.h`), which holds the
-per-file PPGTT and the exec queue table; in display-only builds and on TGL
-`render` is NULL and the close/fini hooks skip render teardown.
+per-file PPGTT and the exec queue table; in display-only builds `render` is NULL
+and the close/fini hooks skip render teardown.
 
 ### 2.2 HAL — Hardware Abstraction Layer
 
@@ -240,13 +275,15 @@ Key subsystems:
 |---|---|
 | `device.c` | Top-level device init/deinit; dispatches forcewake and PAT through `device_ops` |
 | `device_platform.h`, `device_ptl.c`, `device_tgl.c` | Per-platform device ops: forcewake, PAT (Xe2 table on the PTL/WCL main and media GTs; Gen12 table on the TGL main GT), flat-CCS probe, MOCS capability, display-only flag |
-| `mocs.c`, `mocs.h` | MOCS (Memory Object Control State) table programming |
+| `mocs.c`, `mocs.h`, `mocs_platform.h`, `mocs_ptl.c`, `mocs_tgl.c` | MOCS (Memory Object Control State) programming and the per-platform tables (`struct iegd_mocs_ops`): Xe2 writes its table into `GLOBAL_MOCS` per GT; Gen12 writes 64 entries into `GLOBAL_MOCS` and the `LNCFCMOCS` L3 bank on the main GT |
 | `registers.c` | MMIO read/write/poll primitives |
 | `interrupt.c` | Common interrupt code: MSI install/uninstall, display (vblank/underrun) dispatch `display_irq_handler()`, display IRQ reset/postinstall, pipe vblank enable/disable, GT/GuC IRQ reset |
 | `interrupt_platform.h`, `interrupt_ptl.c`, `interrupt_tgl.c` | Platform top-level ISR, reset, and postinstall (`struct iegd_interrupt_ops`) |
 | `gt_irq.c` | GT engine and GuC interrupt dispatch |
 | `guc.c`, `guc_ct.c`, `guc_submit.c` | GuC firmware load, CT ring, submission |
 | `ggtt.c`, `ppgtt.c`, `vam.c` | GPU memory management |
+| `ppgtt_platform.h`, `ppgtt_ptl.c`, `ppgtt_tgl.c` | Per-platform PPGTT ops (`struct iegd_ppgtt_ops`): PTE and PAT encoding, bind-time PAT validation, and the context root descriptor (Xe2 PML5 root page, Gen12 raw PML4 address) |
+| `lrc_platform.h`, `lrc_ptl.c`, `lrc_tgl.c` | Per-platform LRC register-state layouts and sizes (`struct iegd_lrc_ops`) |
 | `ggtt_platform.h`, `ggtt_ptl.c`, `ggtt_tgl.c` | Per-platform GGTT PTE encoding and TLB invalidation (`struct iegd_ggtt_ops`) |
 | `exec_queue.c`, `lrc.c`, `ring_ops.c` | Command submission pipeline |
 | `hangcheck.c` | Per-exec-queue hang detection and recovery |
@@ -255,24 +292,25 @@ Key subsystems:
 | `exec_queue_seqno.c`, `guc_fence_wait.c` | Per-queue seqno page; EXEC in-fence CPU waits |
 | `hw_engine.c`, `hw_fence.c` | Hardware engine setup; hardware fences and completion signalling |
 | `render.c` | Render bring-up/teardown (MOCS, flat-CCS probe, engines, GuC, reset/wedge workers, telemetry, PMU) |
-| `telemetry.c`, `pmu/*.c`, `guc_pc.c` | Telemetry snapshot, engine utilisation, GuC SLPC frequency control |
+| `telemetry.c`, `pmu/*.c`, `guc_pc.c`, `guc_pc_platform.h`, `guc_pc_ptl.c`, `guc_pc_tgl.c` | Telemetry snapshot, engine utilisation, GuC SLPC frequency control, and the per-platform frequency, C-state and EU-topology reads (`struct iegd_gt_pm_ops`) |
 | `file_priv.c` | Per-open state (handle table, event queue, render hooks) |
 | `display/init.c`, `display/pipe.c`, `display/dp.c`, `display/hdmi.c`, `display/fb.c`, `display/edid.c`, `display/info.c`, `display/gmbus_map_<platform>.c` | Display subsystem (including per-platform DDC/GMBUS pin maps) |
-| `display/output.c`, `display/output_platform.h`, `display/output_ptl.c`, `display/output_tgl.c` | Per-platform output ops: CDCLK, TRANS_DDI_FUNC_CTL, DDI buffer enable/disable, pipe misc/runtime controls, scanout tiling, watermark levels |
+| `display/output.c`, `display/output_platform.h`, `display/output_ptl.c`, `display/output_tgl.c` | Per-platform output ops: CDCLK, TRANS_DDI_FUNC_CTL, DDI buffer enable/disable, pipe misc/runtime controls, watermark levels |
 | `display/dp_platform.h`, `display/dp_ptl.c`, `display/dp_tgl.c` | Per-platform DP AUX backend: register layout, transaction control and timeout, AUX power sequencing (TGL requests AUX power before DDI IO) |
 | `display/phy.c`, `display/phy_platform.h`, `display/phy_ptl.c`, `display/phy_tgl.c` | PHY dispatcher; PTL/WCL C10/C20 over the CX0 message bus, TGL Gen12 combo PHY with DPLL0/1 allocation and Combo PHY compensation (`phy_pre_init`) |
-| `display/power.c`, `display/power_platform.h`, `display/power_ptl.c`, `display/power_tgl.c` | Power-well dispatcher; PTL/WCL PW_2/PW_A–D and DBUF S0–S3, TGL PCH reset handshake, PW1–PW5, DDI IO A–C, DC-state disable, DBUF S0 |
+| `display/power.c`, `display/power_platform.h`, `display/power_ptl.c`, `display/power_tgl.c` | Power-well dispatcher; PTL/WCL PW_1 request, PW_2/PW_A–D and DBUF S0–S3, TGL PCH reset handshake, PW1–PW5, DDI IO A–C, DC-state disable, DBUF S0 |
 | `regs/cmn_*.h`, `regs/ptl_*.h`, `regs/tgl_*.h` | Register definitions; the `cmn_*` headers hold the shared definitions and include the platform-specific `ptl_*`/`tgl_*` headers by `IEGD_ENABLE_PTL`/`IEGD_ENABLE_TGL` |
 | `wopcm.c` | WOPCM layout computation |
 | `idr.c` | Custom handle allocator used for GPUVM/global handles |
 | `platform/platform.h`, `platform/platform_ptl.c`, `platform/platform_wcl.c`, `platform/platform_tgl.c` | Platform descriptors (`struct iegd_platform_desc`) and the `IEGD_PLATFORM_PCI_IDS` match list consumed by the IAL PCI table |
-| `pciids.h` | Intel PCI device ID catalog macros (`INTEL_PTL_IDS`, `INTEL_WCL_IDS`, ...) |
 
 Files compiled only with `IEGD_ENABLE_RENDER=1`: `exec_queue.c`,
 `exec_queue_seqno.c`, `guc.c`, `guc_ct.c`, `guc_pc.c`, `guc_submit.c`,
 `guc_fence_wait.c`, `buffer_bind.c`, `gt_irq.c`, `hangcheck.c`, `hw_engine.c`,
 `hw_fence.c`, `lrc.c`, `mocs.c`, `ppgtt.c`, `render.c`, `render_buffer.c`,
-`ring_ops.c`, `telemetry.c`, `wopcm.c`, and `pmu/*.c`. `exec_queue_seqno.c`,
+`ring_ops.c`, `telemetry.c`, `wopcm.c`, `pmu/*.c`, and the per-platform render
+backends `guc_pc_{ptl,tgl}.c`, `lrc_{ptl,tgl}.c`, `mocs_{ptl,tgl}.c` and
+`ppgtt_{ptl,tgl}.c`. `exec_queue_seqno.c`,
 `guc_fence_wait.c`, and `buffer_bind.c` additionally require
 `IEGD_ENABLE_OPENGL_FEATURES=1`.
 
@@ -297,6 +335,8 @@ full API list.
 - **`iegd_ioctl.h`** — IOCTL numbers, structs, and enums shared between kernel and userspace
 - **`iegd_display_caps.h`** — build-dependent display protocol availability (`IEGD_ENABLE_HDMI`/`IEGD_ENABLE_DP`)
 - **`iegd_opengl_caps.h`** — build-dependent accepted-flag masks and limits (e.g. `iegd_alloc_gpuvm_valid_flags_mask()`, `iegd_exec_batchbuffer_max_fences()`) derived from `IEGD_ENABLE_OPENGL_FEATURES`
+- **`iegd_caps.h`** — platform capability bits shared by the driver and userspace: `IEGD_CAP_TILE_{LINEAR,X,4,Y}` (laid out as `1 << IEGD_TILING_*`) and `IEGD_CAP_FLAT_CCS`, the per-platform sets `IEGD_CAPS_TGL`, `IEGD_CAPS_PTL` and `IEGD_CAPS_WCL`, and the helpers `iegd_caps_default_tiling()` and `iegd_caps_validate_tiling()`. The driver reads them from `platform_desc->caps`; no ioctl exposes them, so a userspace driver rebuilds them from the PCI ID
+- **`cmn/pciids.h`** — Intel PCI device ID catalog macros (`INTEL_PTL_IDS`, `INTEL_WCL_IDS`, `INTEL_TGL_IDS`, ...), shared with the userspace tests
 - **`iegd_render.h`** — `IEGD_RENDER_*` hooks that compile to render implementations or display-only stubs depending on `IEGD_ENABLE_RENDER`
 - **`iegd_types.h`** — Primitive type aliases (`u8`, `u32`, `s32`, etc.)
 - **`debug.h`** — `DBG()`, `ERR()`, `WARN()` macros
@@ -343,18 +383,17 @@ contract. Command numbers 2 (formerly `SET_MODE`) and 12 (formerly
 > ioctls (`GET_DISPLAY_LIST`, `ALLOC_GPUVM` + `IEGD_ALLOC_SCANOUT`, `PAGE_FLIP`,
 > `WAIT_PAGE_FLIP`, `CLOSE_GPUVM`) and `mmap` are unchanged.
 >
-> Tiger Lake (TGL) is always display-only, including in builds with
-> `IEGD_ENABLE_RENDER=1`: probe clears `iegd_device.render_enabled` from the
-> platform's `display_only` flag. Render initialization (MOCS, flat-CCS,
-> engines, GuC firmware load, recovery workers, telemetry/PMU), GT/GuC
-> interrupt dispatch, and the GT frequency sysfs nodes are skipped. In such
-> builds the render-only IOCTLs stay registered but return `-EOPNOTSUPP` (not
-> `-ENOTTY`); a rejected call is logged only at debug level. PPGTT-dependent requests behave
-> as in a display-only build (`IEGD_ALLOC_BIND`, `IEGD_ALLOC_COMPRESSED`, and
-> `IEGD_IOCTL_BIND_GPUVM` return `-EOPNOTSUPP`; `gpu_addr` is 0). Features gated
-> only at compile time by `IEGD_ENABLE_OPENGL_FEATURES` (`IEGD_PAGE_FLIP_ASYNC`
-> with `read()`/`poll()`, `IEGD_ALLOC_NO_VA`, `IEGD_BIND_NO_VA`) remain
-> available.
+> **Tiger Lake (TGL):** Rendering is available when `IEGD_ENABLE_RENDER=1`.
+> This enables PPGTT, command submission, GuC firmware loading, recovery,
+> telemetry/PMU, GT/GuC interrupt dispatch, and render-dependent sysfs nodes.
+> Render-enabled TGL requires `iegd/tgl_guc_70.bin` in the firmware search path
+> (Section 7.3). TGL does not support flat-CCS compression, so
+> `IEGD_ALLOC_COMPRESSED` returns `-EOPNOTSUPP`. With rendering disabled, TGL
+> follows the display-only behavior described above. In
+> `IEGD_IOCTL_GET_TELEMETRY` snapshots, TGL reports `num_gts` = 1,
+> `freq_rpa_mhz` = 0 (no verified pcode-approved RPa source, so 0 means
+> "unknown"), and an inferred `gt_cstate` (0 when the actual frequency is
+> non-zero, otherwise 3); its EU count comes from the inverted EU_DISABLE fuse.
 
 > **`IEGD_ENABLE_OPENGL_FEATURES=0` builds:** `IEGD_ALLOC_NO_VA`,
 > `IEGD_BIND_NO_VA`, `IEGD_PAGE_FLIP_ASYNC`, `num_fences > 0`, and any
@@ -382,7 +421,7 @@ open("/dev/iegd")
 IEGD_IOCTL_GET_INFO          — verify driver/device identity
 IEGD_IOCTL_GET_DISPLAY_LIST  — query initialized display geometry/layout and select an entry locally
 IEGD_IOCTL_ALLOC_GPUVM          — allocate command/data buffers
-  └─ returns: handle, gpu_addr (PPGTT VA)
+  └─ returns: handle, gpu_addr (canonical 48-bit PPGTT VA)
 mmap(..., fd, handle)        — map buffer into CPU address space (handle is passed as mmap offset)
 IEGD_IOCTL_EXEC_QUEUE_CREATE — create a render or blitter queue
   └─ returns: exec_queue_id, seqno_bo_handle, seqno_global_handle
@@ -403,7 +442,7 @@ render queue in either mode: "sync" means the flip is armed before the ioctl
 returns, not that rendering has finished. Clients must order the flip after
 render completion themselves, and must not flip if the wait fails.
 
-Display-only builds (`IEGD_ENABLE_RENDER=0`) and TGL devices use a CPU-rendered flow:
+Display-only builds (`IEGD_ENABLE_RENDER=0`) use a CPU-rendered flow:
 `GET_INFO` → `GET_DISPLAY_LIST` → `ALLOC_GPUVM(IEGD_ALLOC_SCANOUT)` → `mmap` →
 CPU writes → `PAGE_FLIP` → `WAIT_PAGE_FLIP` → `CLOSE_GPUVM`.
 `test/display-test/cpu_scanout_demo.c` is the reference for this flow.
@@ -431,7 +470,7 @@ struct iegd_alloc_gpuvm {
     u32 vma_alignment;  // [in]  GPU VA alignment hint (0 defaults to 1; otherwise power-of-two; allocations remain page-granular, so sub-page values do not yield finer GPU VA placement)
     u32 handle;         // [out] per-context handle
     u32 flags;          // [in]  IEGD_ALLOC_WB | IEGD_ALLOC_GLOBAL | IEGD_ALLOC_BIND | IEGD_ALLOC_SCANOUT | IEGD_ALLOC_COMPRESSED | IEGD_ALLOC_NO_VA
-    u64 gpu_addr;       // [out] PPGTT virtual address (0 with IEGD_ALLOC_NO_VA; always 0 without render)
+    u64 gpu_addr;       // [out] canonical 48-bit PPGTT virtual address (0 with IEGD_ALLOC_NO_VA; always 0 without render)
     u32 global_handle;  // [out] cross-process handle (if IEGD_ALLOC_GLOBAL)
     char display_name[IEGD_DISPLAY_NAME_LEN]; // [in] scanout display selector (e.g. "HDMI-0"); empty = first initialized display
     u32 pad;            // reserved, must be zero
@@ -449,14 +488,18 @@ ownership (first opener) and may only be combined with `IEGD_ALLOC_GLOBAL` and
 `IEGD_IOCTL_IMPORT_GPUVM` (for example a compositor client rendering into a
 display buffer); page flips remain restricted to the scanout owner. On
 render-enabled devices the GPUVM is also pinned in the context PPGTT, so
-`gpu_addr` is a valid GPU address; display-only builds and TGL devices have no
-PPGTT, so
-`gpu_addr` is always 0 and must not be treated as a usable GPU address. They
-also reject `IEGD_ALLOC_COMPRESSED` with `-EOPNOTSUPP`.
+`gpu_addr` is a valid GPU address, returned in canonical form (a 48-bit VA
+sign-extended from bit 47; see `iegd_gpu_va_canonical()` in `hal/ppgtt.h`);
+display-only builds have no PPGTT, so
+`gpu_addr` is always 0 and must not be treated as a usable GPU address. TGL
+supports PPGTT when rendering is enabled but rejects `IEGD_ALLOC_COMPRESSED`
+with `-EOPNOTSUPP` because it has no flat-CCS support.
 `IEGD_ALLOC_COMPRESSED` (bit 4) maps the GPUVM through a PAT entry with
-`COMP_EN=1`, enabling Xe2 flat-CCS render compression. Requires the BIOS to
-have enabled the flat-CCS metadata carveout; the driver checks this at probe
-time (`has_flat_ccs`) and returns `-EOPNOTSUPP` if the carveout is absent.
+`COMP_EN=1`, enabling Xe2 flat-CCS render compression. The driver first checks
+the platform's `IEGD_CAP_FLAT_CCS` capability bit (absent on TGL) and returns
+`-EOPNOTSUPP` without it. It then requires the BIOS to have enabled the
+flat-CCS metadata carveout, checked at probe time (`has_flat_ccs`), and returns
+`-EOPNOTSUPP` if the carveout is absent.
 Userspace must also program `RENDER_SURFACE_STATE` with a matching Compression
 Format for surfaces to actually be compressed. On render-enabled devices, it
 may be combined with `IEGD_ALLOC_SCANOUT` to allocate a compressed scanout
@@ -490,13 +533,13 @@ struct iegd_import_gpuvm {
     u32 handle;         // [out] per-context handle
     u32 flags;          // [in]  IEGD_BIND_NO_VA: import pages without a PPGTT VA; 0 = bind automatically
     u32 reserved;       // must be zero
-    u64 gpu_addr;       // [out] importer PPGTT VA (0 with IEGD_BIND_NO_VA or without render)
+    u64 gpu_addr;       // [out] importer canonical 48-bit PPGTT VA (0 with IEGD_BIND_NO_VA or without render)
 };
 
 struct iegd_bind_gpuvm {
     u32 handle;         // [in]  GPUVM handle
     u32 flags;          // [in]  IEGD_BIND_UNBIND to drop the explicit binding (pages kept); 0 = bind
-    u64 gpu_addr;       // [in]  exact page-aligned PPGTT VA (ignored for UNBIND)
+    u64 gpu_addr;       // [in]  exact page-aligned PPGTT VA, low-48 or canonical form (ignored for UNBIND)
     u32 pat_index;      // [in]  PAT index, 0..IEGD_PAT_INDEX_MAX (15) (ignored for UNBIND)
     u32 reserved;       // must be zero
 };
@@ -505,16 +548,25 @@ struct iegd_bind_gpuvm {
 For both structures, non-zero `reserved` or unsupported `flags` return
 `-EINVAL`. `IEGD_IOCTL_BIND_GPUVM` rules:
 
-- `pat_index` must suit the GPUVM's cache mode (WC: 0/3/6; WB: 1/2/4/5;
-  compressed: 9/11/12). Any other index, a misaligned or out-of-range VA, or an
-  UNBIND without an explicit binding returns `-EINVAL`.
+- `gpu_addr` may be given in low-48 form or in the canonical (sign-extended)
+  form that `ALLOC_GPUVM`/`IMPORT_GPUVM` return; any other value in bits
+  [63:48] returns `-EINVAL`. This check precedes the per-platform PAT check.
+- `pat_index` must suit the GPUVM's cache mode. On PTL/WCL (Xe2): WC 0/3/6,
+  WB 1/2/4/5, compressed 9/11/12. On TGL (Gen12): WC is index 1 only; WB is
+  index 0 or 4-7 (per `gen12_pat_table`); indices 8 and above and compressed
+  mappings are rejected. The ioctl layer additionally caps `pat_index` at
+  `IEGD_PAT_INDEX_MAX` (15). Any other index, a misaligned or out-of-range VA,
+  or an UNBIND without an explicit binding returns `-EINVAL`.
+- Each PPGTT reserves a guard page at VA 2^47 (the start of the high half), so
+  the sign-bit boundary is never mapped; binding over it returns `-ENOMEM`
+  like any other VA overlap.
 - Repeating an identical bind is idempotent. Changing VA or PAT while bound, or
   binding while in-flight jobs hold the GPUVM, returns `-EBUSY`; a VA overlap
   returns `-ENOMEM`.
 - UNBIND keeps any `IEGD_ALLOC_BIND` pin. The override applies per handle, so
   imports of the same pages in other contexts are unaffected.
-- Display-only builds, TGL devices, and builds with
-  `IEGD_ENABLE_OPENGL_FEATURES=0` return `-EOPNOTSUPP`.
+- Display-only builds and builds with `IEGD_ENABLE_OPENGL_FEATURES=0` return
+  `-EOPNOTSUPP`.
 
 #### `iegd_exec_queue_create` and `iegd_exec_fence`
 ```c
@@ -741,6 +793,14 @@ often physical addresses, but these calls are still not just casts:
 non-coherent systems may require cache maintenance and sync operations in
 map/unmap paths. If an IOMMU is present, these functions must also program
 address translation.
+
+The PPGTT page-table hierarchy (PML4, page directories, page tables, and the
+scratch page) is mapped bidirectionally (`DMA_BIDIRECTIONAL`): the Gen12 page
+walker writes access/dirty bits back into the tables, so the device needs write
+access to them. A port that enforces per-direction IOMMU permissions must grant
+device write on these mappings, otherwise the walk faults. The one exception is
+the PTL/WCL PML5 root page (`hal/ppgtt_ptl.c`), which is mapped
+`DMA_TO_DEVICE`; the device only reads it.
 
 ### 4.4 Synchronisation Primitives
 
@@ -1256,12 +1316,31 @@ TGL.
 
 On render-enabled devices, each open file has its own file-private PPGTT
 (`iegd_priv->render->ppgtt`). This provides address-space isolation between
-applications. Display-only builds and TGL devices create no PPGTT: GPUVMs have no GPU virtual
+applications. Display-only builds create no PPGTT: GPUVMs have no GPU virtual
 address (`gpu_addr` = 0), and scanout buffers reach the display engine only
-through the GGTT (or a DPT for tiled surfaces).
+through the GGTT (or a DPT for tiled surfaces). TGL has a PPGTT when rendering
+is enabled.
 
-The PPGTT is a 4-level page table (matching x86-64 conventions for Xe
-hardware). Allocations are tracked through a per-context VAM instance.
+The PPGTT covers a 48-bit address space on every platform and is built on a
+4-level PML4 page table (matching x86-64 conventions for Xe hardware). What the
+hardware is handed as the root differs per platform through
+`struct iegd_ppgtt_ops` (`hal/ppgtt_platform.h`):
+
+- PTL/WCL (`ppgtt_ptl.c`): the walk has five levels. A one-page PML5 root sits
+  above the PML4 and its first entry holds the PML4 DMA address; the context
+  image carries a PTE-encoded descriptor for the root page (present, writable,
+  PAT index) in the PDP0 slots.
+- TGL (`ppgtt_tgl.c`): the walk has four levels and there is no root page. The
+  context image PDP0 slots carry the raw, page-aligned PML4 DMA address with no
+  flag bits.
+
+Handing the hardware the wrong form for the platform produces a GuC CAT
+(catastrophic) error and the queue is banned. Allocations are tracked through
+a per-context VAM instance that allocates top-down; a guard page is reserved
+at 2^47 so no allocation straddles the sign-bit boundary. Display scanout
+reaches the display engine differently on each platform: on PTL/WCL, tiled
+scanout buffers are remapped through a DPT, while on TGL (no flat-CCS, no DPT)
+X-tiled and Tile-Y scanout buffers are bound 1:1 into the GGTT.
 
 When `IEGD_IOCTL_ALLOC_GPUVM` is called on a render-enabled device, the driver:
 1. Allocates physical pages
@@ -1330,9 +1409,9 @@ GPUVM reference counting.
 
 ## 6. Command Submission (Batch Buffers)
 
-> **Display-only builds:** Sections 6 and 7 apply only to render-enabled
-> devices (`IEGD_ENABLE_RENDER=1` on a render-capable platform, i.e. not TGL).
-> With render compiled out, or on TGL, there are no exec queues,
+> **Render-enabled builds:** Sections 6 and 7 apply when
+> `IEGD_ENABLE_RENDER=1` on a render-capable platform, including TGL.
+> With render compiled out, there are no exec queues,
 > LRCs, hangcheck, GT reset, or recovery paths; MOCS is not programmed; and GuC
 > firmware is never requested, WOPCM is not partitioned, and the GuC is not
 > booted. PAT is still programmed in all builds (on PTL/WCL, GGTT/DPT scanout
@@ -1384,8 +1463,27 @@ remain.
 ### 6.2 LRC — Logical Ring Context
 
 The LRC is a GPU buffer holding the ring buffer and the hardware context save
-area. Its layout is defined in `hal/regs/cmn_lrc_layout.h`. The driver initialises the ring buffer
-head/tail and programs the context register state before first submission.
+area. The driver initialises the ring buffer head/tail and programs the context
+register state before first submission.
+
+The register-state layout is per platform, behind `struct iegd_lrc_ops`
+(`hal/lrc_platform.h`; `hal/lrc_ptl.c`, `hal/lrc_tgl.c`):
+`reg_offsets` (the register-state offset table per engine class),
+`context_size`, `engine_state_size`, and `mi_mode_value_slot`.
+`hal/regs/cmn_lrc_layout.h` holds only the slot indices shared by every
+platform. Context sizes (including the 4 KiB per-process HWSP page) are:
+
+| Platform | Render | Blitter |
+|---|---|---|
+| PTL/WCL | 16 KiB | 8 KiB |
+| TGL | 56 KiB | 8 KiB |
+
+The GuC ADS golden-context area and `eng_state_size` fields are derived from
+these ops. When the initial context image is built, `reset_stop_ring()`
+(`hal/lrc.c`) clears the STOP_RING bit in the MI_MODE value slot (and sets only
+its upper-half write-mask bit), so the engine starts running rather than
+stopped. That slot is 0x71 on PTL/WCL (both engine classes) and 0x61 on TGL
+render; the TGL blitter context has no MI_MODE slot, so nothing is cleared there.
 
 ### 6.3 Batch Buffer Submission
 
@@ -1458,7 +1556,9 @@ the reset; only repeated reset failures escalate to a permanently wedged device.
 > **RTOS note:** `GDRST` (`GRDOM_FULL`) clears the PAT and MOCS register banks
 > on the main GT. Any custom reset path must re-invoke `pat_init()` and
 > `mocs_init()` (both in `hal/`) before re-enabling engines or GuC/CT traffic;
-> skipping this leaves the hardware in an undefined caching state.
+> skipping this leaves the hardware in an undefined caching state. On TGL,
+> `mocs_init()` also restores the LNCFCMOCS L3 bank, which the reset clears as
+> well.
 
 ---
 
@@ -1473,7 +1573,18 @@ GPU die. IEGD uses it for:
 - **Context save/restore:** GuC manages preemption and context switching.
 
 SLPC (System-Level Power Controller) is enabled for GuC-managed dynamic
-frequency/power behavior.
+frequency/power behavior. The frequency caps used to bound it are read per
+platform through `gt_pm_ops` (`get_freq_caps()` in `hal/guc_pc_ptl.c` and
+`hal/guc_pc_tgl.c`; see `hal/guc_pc_platform.h`):
+
+- PTL/WCL: RP0 and RPn from `MTL_RP_STATE_CAP`, RPe from
+  `MTL_GT_RPE_FREQUENCY`, RPa from `MTL_GT_RPA_FREQUENCY`. The actual frequency
+  comes from `MTL_MIRROR_TARGET_WP1`.
+- TGL: RP0 and RPn from `GEN6_RP_STATE_CAP`, RPe from `GEN10_FREQ_INFO_REC`. RPa
+  is reported as 0 (no verified pcode-approved source). `GEN12_RPSTAT1` is the
+  actual-frequency source, not a cap.
+
+After SLPC starts, the policy min/max are clamped down to the fused RP0.
 
 ### 7.2 Firmware Loading Sequence
 
@@ -1489,11 +1600,15 @@ frequency/power behavior.
    — Copies firmware image into GGTT buffer
 
 3. Initialise ADS (`guc.c`, structures in `guc_ads.h`)
-   — Allocates ADS buffer in GGTT
-   — Fills in engine instance data, register save/restore lists
+   — Allocates ADS buffer in GGTT, sizing the golden-context area from
+     `lrc_ops->context_size()` for the render and blitter classes
+   — Fills in engine instance data, register save/restore lists, and
+     per-class `eng_state_size` from `lrc_ops->engine_state_size()`
 
 4. Boot GuC (guc.c)
    — Writes SOFT_SCRATCH CTL parameters
+   — Programs the GuC shim's uncached MOCS index from
+     `guc_fw_info->ops->mocs_index()` (3 on TGL, 2 on PTL/WCL)
    — Triggers DMA transfer to WOPCM
    — Polls GUC_STATUS for GUC_LOAD_STATUS_READY (0xF0)
 
@@ -1504,9 +1619,13 @@ frequency/power behavior.
 
 ### 7.3 Firmware Version and Binary
 
-The firmware binary is loaded from the filesystem path specified in `guc.c`.
-The filename encodes the device family and version. The CSS header within the
-binary provides the version triple (`major.minor.patch`).
+Render-enabled builds load GuC firmware from the filesystem path selected by
+the platform descriptor: TGL uses `iegd/tgl_guc_70.bin`, while PTL/WCL use
+`iegd/ptl_guc_70.bin`. Install the matching binary under the kernel firmware
+search path. The CSS header within the binary provides the version triple
+(`major.minor.patch`). A platform whose descriptor has no `guc_fw_info`
+firmware mapping fails GuC init with `-ENODEV`. A build with
+`IEGD_ENABLE_RENDER=0` does not request GuC firmware.
 
 ### 7.4 Avionics Qualification Considerations
 
@@ -1517,9 +1636,10 @@ accordance with AMC 20-152A and project-specific compliance plans.
 Refer to Intel *Microcode for Avionics Position Paper* (**#766212**), where
 available through Intel documentation channels.
 
-A display-only build (`IEGD_ENABLE_RENDER=0`), or a TGL device in any build, has no GuC firmware dependency,
+A display-only build (`IEGD_ENABLE_RENDER=0`) has no GuC firmware dependency,
 which removes this third-party binary from that configuration's certification
-scope.
+scope. Render-enabled TGL builds require the TGL GuC binary and include it in
+the firmware qualification scope.
 
 ---
 
@@ -1531,7 +1651,7 @@ The display stack handles bringing up a display output from power-on to
 active scanout:
 
 ```
-display/power.c   — power-well dispatcher → power_ptl.c (PW_2/PW_A–D, DBUF S0–S3) / power_tgl.c (PW1–PW5, DDI IO, DBUF S0)
+display/power.c   — power-well dispatcher → power_ptl.c (PW_1, PW_2/PW_A–D, DBUF S0–S3) / power_tgl.c (PW1–PW5, DDI IO, DBUF S0)
 display/phy.c     — PHY dispatcher → phy_ptl.c (C10/C20 via CX0) / phy_tgl.c (Gen12 combo PHY, DPLL0/1)
 display/output.c  — output dispatcher → output_ptl.c / output_tgl.c (CDCLK, TRANS_DDI_FUNC_CTL, DDI buffer, pipe misc/runtime, tiling)
 display/dp.c      — DisplayPort link training (AUX channel, DPCD negotiation, retry/fallback)
@@ -1552,7 +1672,11 @@ active by firmware, `device_init()` calls `display_power_init()`
 (`display_power_ops->init`): on TGL this disables display DC states and DPMG
 clock gating, enables the PCH reset handshake, programs the PCH RAWCLK, runs
 Combo PHY compensation (`phy_pre_init`), verifies PG0, and enables PW1 and DBUF
-slice 0 (a failure fails probe); on PTL/WCL it does nothing. `display_hw_init()`
+slice 0 (a failure fails probe). On PTL/WCL (`power_init_xe3`) it requests PW_1
+in `PWR_WELL_CTL2` and waits for its state bit (`-ETIMEDOUT` fails probe), then
+waits for PG1 fuse distribution (`PTL_FUSE_STATUS` bit 26; a timeout only logs a
+warning); this matters on boards where firmware never initialised display and
+DBUF registers ignore writes until PW_1 is up. `display_hw_init()`
 then runs once per configured output: once for the legacy single-display
 parameters, or once per `displayN` entry (see Section 8.3). Display
 configuration is not reconfigurable by userspace at runtime. For each output:
@@ -1560,7 +1684,10 @@ configuration is not reconfigurable by userspace at runtime. For each output:
 ```
 1. Validate the output's port, pipe, and protocol (bounds check against IEGD_MAX_PORT/PIPE)
 2. Power on DBUF and the wells for the output's port/pipe (display_power → platform backend)
-   — PTL/WCL: shared PW_2/PW_A/PW_B wells plus the pipe's own well
+   — PTL/WCL: shared PW_2/PW_A/PW_B wells plus the pipe's own well; all four DBUF
+     slices S0–S3 must latch their power request (`-ENODEV` otherwise) and report
+     powered (`-ETIMEDOUT` otherwise), because the plane buffer allocator
+     partitions the full `dbuf_size_blocks`
    — TGL (`prepare_ddi`): PW1 and PW2, DC states disabled, nested PW3–PW5 up to the
      pipe's well; the port's DDI IO well (ports 0–2 only) is enabled later, after
      the PHY is initialised (step 7)
@@ -1595,7 +1722,8 @@ configuration is not reconfigurable by userspace at runtime. For each output:
 11. Program pipe runtime controls and pipe misc, disable the legacy VGA output, rewrite
     TRANS_DDI_FUNC_CTL, enable the transcoder, and wait for the pipe to run (`-ETIMEDOUT`
     if it does not); DP/DP_USBC then waits for the sink to report stream sync
-12. Initialise scanout geometry and layout (display_fb); TGL always uses linear scanout
+12. Initialise scanout geometry and layout (display_fb); defaults are Tile-Y on TGL
+  and Tile-4 on PTL/WCL unless `fb_tiling` selects another supported mode
 13. Keep the plane disabled until the first userspace page flip enables scanout
 14. Program display pipe interrupts (interrupt_display_postinstall); vblank stays masked
     until a page flip is queued (irq_enable_pipe_vblank). On PTL/WCL GEN11_DISPLAY_INT_CTL
@@ -1612,8 +1740,8 @@ the platform's DBUF (`dbuf_size_blocks`: 2048 blocks on PTL/WCL, 1024 on TGL)
 is divided evenly across active pipes. Shared power wells and DBUF stay powered
 while any other output remains initialized, so a later output's bring-up failure
 does not disturb outputs already running; `display_hw_cleanup()` releases them after all ports are down,
-and `device_deinit()` then calls `display_power_fini()` to release the TGL
-PW1/DBUF requests.
+and `device_deinit()` then calls `display_power_fini()` to release the
+platform's init-time requests (PW1/DBUF on TGL, PW_1 on PTL/WCL).
 
 If bring-up fails, the output's AUX power request is released. Teardown mirrors
 the enable order: where DDI IO power follows PHY init (TGL) it is released before
@@ -1634,7 +1762,7 @@ before calling `device_init()`:
 | `port` | 1 | DDI port (0–3 on PTL/WCL, 0–2 on TGL) |
 | `pipe` | 0 | Display pipe (0–3; 0–2 on WCL) |
 | `proto` | Build default | Protocol (0=HDMI, 1=DP, 2=DP USB-C); default is HDMI when enabled, otherwise DP |
-| `fb_tiling` | 2 | Framebuffer tiling mode (0=linear, 1=xtile, 2=tile4); TGL always uses linear scanout |
+| `fb_tiling` | Auto (per-platform) | Framebuffer tiling mode: 0=linear, 1=xtile, 2=tile4 (PTL/WCL), 3=tile-y (TGL). Auto selects Tile-4 on PTL/WCL and Tile-Y on TGL |
 | `refresh` | 60 | Preferred refresh for mode selection (30/60 where available) |
 | `display0`..`display3` | unset | Per-output configuration `NAME,PIPE,WIDTH,HEIGHT,REFRESH`. `NAME` is `HDMI-<port>`, `DP-<port>`, or `DP_USBC-<port>` (port 0–3; 0–2 on TGL) and selects port and protocol; `WIDTH`/`HEIGHT` of `0` select the EDID mode; `REFRESH` must be 30 or 60. Example: `display0=HDMI-0,0,1920,1200,60 display1=DP_USBC-1,1,3840,2160,60` |
 
@@ -1652,8 +1780,9 @@ are configured as `DP_USBC-<port>` but reported by `GET_DISPLAY_LIST` as
 In legacy single-display mode, out-of-range values do not prevent the module
 from loading: a `proto` above `IEGD_PROTO_MAX` or disabled in the build is
 replaced by the build default, a `refresh` other than 30 or 60 is reset to 60,
-and an `fb_tiling` of 3 or more falls back to tile4. An out-of-range `port` or
-`pipe`, or a `width`/`height` with no supported mode, makes display
+and an `fb_tiling` unsupported by the selected platform (including values
+above 3) falls back to that platform's default tiling. An out-of-range `port`
+or `pipe`, or a `width`/`height` with no supported mode, makes display
 initialisation fail; the driver logs the error and continues loading without an
 active display.
 
@@ -1818,8 +1947,8 @@ Platform ISR (platform_desc->interrupt_ops->handler)
   not executing inline in the ISR.
 - The shadow IMR registers (`de_pipe_imr[]`) must be kept consistent with the
   hardware IMR when interrupts are enabled/disabled.
-- In display-only builds and on TGL the ISR services only display interrupts,
-  but `irq_reset()` still masks and clears GT/GuC sources. Keep this in an RTOS
+- In display-only builds the ISR services only display interrupts, but
+  `irq_reset()` still masks and clears GT/GuC sources. Keep this in an RTOS
   port: the top-level MSI gate is armed, and a stale unmasked GT/GuC source
   would never be acknowledged.
 - `display_irq_reset()` consults `display_power_ops->pipe_powered` to skip
@@ -1988,7 +2117,7 @@ value seen by userspace.
 |---|---|---|
 | Resource exhaustion | PPGTT full, per-context GPUVM/exec-queue limits reached | Return `-ENOMEM`/`-ENOSPC`/`-EMFILE`, caller must free resources |
 | Invalid argument | Bad handle, out-of-range port, unknown `display_name` | Return `-EINVAL`, no state change |
-| Unsupported on this build or device | Render-only IOCTLs on TGL; `IEGD_ALLOC_BIND`/`IEGD_ALLOC_COMPRESSED`/`BIND_GPUVM` without a PPGTT or flat-CCS | Return `-EOPNOTSUPP`, no state change |
+| Unsupported on this build or device | Render-only IOCTLs with `IEGD_ENABLE_RENDER=0`; `IEGD_ALLOC_BIND`/`BIND_GPUVM` without a PPGTT; `IEGD_ALLOC_COMPRESSED` without flat-CCS | Return `-EOPNOTSUPP`, no state change |
 | Permission | Non-owner scanout allocation or page flip, writable `mmap` of a seqno page | Return `-EACCES`, no state change |
 | Busy / shutting down | Flip already pending on the pipe, async slot busy, BIND of a GPUVM used by an in-flight job, event queue full, device removal in progress | Return `-EBUSY` / `-ENOSPC` / `-ENODEV`; retry later or stop |
 | Hardware timeout | GuC boot timeout, MMIO poll timeout, GT forcewake ACK timeout (50 ms), Xe2 GGTT TLB invalidation timeout | Return `-ETIMEDOUT`, device state may be inconsistent. A forcewake or GGTT-flush failure leaves the operation unperformed and the flush pending, so the caller may retry; during GT-reset recovery it declares the device wedged |
@@ -2129,11 +2258,13 @@ files are compiled:
   descriptors, the PCI IDs in `IEGD_PLATFORM_PCI_IDS`, and the PTL register
   definitions behind the `hal/regs/cmn_*` headers, and all PTL/WCL backend sources
   (`*_ptl.c`, `*_wcl.c`; Section 2.2). Must be enabled for PTL/WCL targets. In the
-  Linux Kconfig this symbol has no prompt and is always enabled.
+  Linux Kconfig it is an ordinary option, enabled by default; at least one of it
+  and `IEGD_ENABLE_TGL` must be enabled.
 - `IEGD_ENABLE_TGL` — Build Tiger Lake platform support: the descriptor, the TGL
-  PCI IDs in `IEGD_PLATFORM_PCI_IDS`, and all TGL backend sources (`*_tgl.c`:
-  device, GGTT, interrupt, display output/PHY/power, GMBUS map). TGL is always
-  display-only (see Section 3.1).
+  PCI IDs in `IEGD_PLATFORM_PCI_IDS`, and TGL backend sources (`*_tgl.c`). With
+  `IEGD_ENABLE_RENDER=1`, this includes the TGL GuC, PPGTT, LRC, MOCS, and GT
+  frequency backends as well as device, GGTT, interrupt, display, and GMBUS
+  support. With rendering disabled, TGL is display-only (see Section 3.1).
 - `IEGD_ENABLE_HDMI` — Enable HDMI display protocol
 - `IEGD_ENABLE_DP` — Enable DisplayPort protocol
 - `IEGD_ENABLE_EDID` — Enable EDID parsing and the static `monitor.conf` pathway
@@ -2143,9 +2274,9 @@ files are compiled:
 - `IEGD_ENABLE_RENDER` — Enable GPU rendering, submission, and GT management.
   When disabled, `IEGD_IOCTL_EXEC_QUEUE_CREATE`, `IEGD_IOCTL_EXEC_QUEUE_DESTROY`,
   `IEGD_IOCTL_EXEC_BATCHBUFFER`, `IEGD_IOCTL_WAIT_SEQNO`, `IEGD_IOCTL_GET_TELEMETRY`,
-  and `IEGD_IOCTL_DEBUG_WEDGE` are not registered and return `-ENOTTY`. On a
-  display-only platform (TGL) in a render-enabled build they stay registered
-  and return `-EOPNOTSUPP`.
+  and `IEGD_IOCTL_DEBUG_WEDGE` are not registered and return `-ENOTTY`. On TGL
+  with rendering enabled, they are registered and serviced by the TGL render
+  backends.
 - `IEGD_ENABLE_OPENGL_FEATURES` — Enable the userspace GL integration uAPI:
   per-queue seqno pages, EXEC in-fences, `IEGD_PAGE_FLIP_ASYNC` with
   `read()`/`poll()` events, `IEGD_ALLOC_NO_VA`/`IEGD_BIND_NO_VA`, and
@@ -2201,23 +2332,27 @@ This starts a local server and opens `http://127.0.0.1:8000` when possible.
 The configurator generates `.tar.gz` bundles from a selection of options, and a
 generated bundle manifest. The options are discovered from the top-level
 `Kconfig`: every `config` symbol with a prompt becomes an option (currently
-Tiger Lake, DP, HDMI, EDID parsing, rendering, the OpenGL features, and the sysfs
-controls), and promptless symbols such as PTL keep their default. `depends on` is
+PTL/WCL, Tiger Lake, DP, HDMI, EDID parsing, rendering, the OpenGL features, and
+the sysfs controls), and promptless symbols keep their default. `depends on` is
 honoured: an option whose dependencies are not met is unavailable and recorded as
-not set, and at least one of HDMI/DP must stay enabled.
+not set. At least one platform and at least one of HDMI/DP must stay enabled; the
+two platforms are independent options, so a `# iegd-require-one-of:` comment on
+the Tiger Lake option makes the configurator enforce that (the `Makefile` also
+rejects a configuration with neither).
 
 An option whose `config` block carries an `# iegd-prune:` comment has those source
 files physically removed from the bundle when it is deselected, together with the
 files of every option that depends on it. Deselecting Rendering therefore produces
 a display-only bundle without the render-only sources (the set in Section 2.2, plus
-`hal/render_buffer.h`, `ial/iegd_ioctl_render.c`, and `ial/iegd_sysfs.c`). Options
-without that comment, such as Tiger Lake, are build-gated only: the selection is
-recorded in the bundle's `.config` and `defconfig` and no files are removed, so all
-platform sources ship in every bundle.
+`hal/render_buffer.h`, `ial/iegd_ioctl_render.c`, and `ial/iegd_sysfs.c`). Both platform
+options carry the comment, so deselecting PTL/WCL or Tiger Lake removes that
+platform's backend sources and register headers from the bundle. Options without
+the comment are build-gated only: the selection is recorded in the bundle's
+`.config` and `defconfig` and no files are removed.
 
 The bundle `Makefile` is not modified. Instead the bundle `Kconfig` is rewritten so
 that each option whose files were removed has no prompt and is forced off (and, when
-only one display protocol ships, that protocol is forced on), so `make menuconfig`
+only one display protocol or only one platform ships, that one is forced on), so `make menuconfig`
 cannot re-enable pruned code. Because the bundle ships a `.config`, building it does
 not require the Kconfig `conf` tool.
 
@@ -2254,6 +2389,7 @@ test/
 ├── iegd_hangcheck_test.c    — hang detection, GT reset recovery, wedged state
 ├── iegd_telemetry_test.c    — GET_TELEMETRY validation
 ├── iegd_prism.c             — multi-monitor compositor/display integration test
+├── iegd_platform_helper.h   — GET_INFO device-id → platform/`IEGD_CAP_*` lookup shared by the test programs
 ├── run-ci-tests.sh          — unified CI entry point (dispatches runner-list.txt)
 ├── runner-list.txt          — registered CI runner scripts
 ├── ADDING_TESTS.md          — CI runner contract and how to add a test category
@@ -2272,6 +2408,7 @@ test/
     │   ├── alloc_gpuvm_api.c         — ALLOC_GPUVM API contract
     │   ├── free_gpuvm_api.c          — CLOSE_GPUVM API contract
     │   ├── import_gpuvm_api.c        — IMPORT_GPUVM API contract
+    │   ├── gpuvm_address_api.c       — canonical GPU virtual addresses across ALLOC/IMPORT/BIND_GPUVM
     │   ├── exec_queue_create_api.c   — EXEC_QUEUE_CREATE API contract
     │   ├── exec_queue_destroy_api.c  — EXEC_QUEUE_DESTROY API contract
     │   ├── exec_batchbuffer_api.c    — EXEC_BATCHBUFFER API contract
@@ -2336,6 +2473,17 @@ present on every display returned by `GET_DISPLAY_LIST` (and
 exception: it renders only to the first initialized display, or to the display
 named by an optional positional argument (`cpu_scanout_demo HDMI-0`).
 
+The standalone render/display programs (`iegd_render_test`, `iegd_3d_primitive`,
+`iegd_3dcube`, `iegd_prism`, `iegd_tile_test`, `iegd_telemetry_test`,
+`multi-thread-bouncing-ball-cpu`) and the iegd-igt testcases that depend on the
+platform (`display_initialization`, `gpuvm_address_api`) identify the device
+through `IEGD_IOCTL_GET_INFO` using `test/iegd_platform_helper.h`, rather than
+assuming Xe2. The helper supplies the platform and its `IEGD_CAP_*` mask: tests
+pick the default tiling from `caps` (Tile-Y on TGL, Tile-4 on PTL/WCL), try
+compression only when `IEGD_CAP_FLAT_CCS` is set, and select Gen12 or Xe2
+batch-buffer encodings from the platform identity. A new platform's PCI IDs must
+therefore be added to the helper's table (Section 1.1).
+
 For CI validation, the repository also provides a unified runner entry point:
 
 ```sh
@@ -2369,6 +2517,7 @@ safety-critical evaluation:
 | `exec_queue_create_api` / `exec_queue_destroy_api` / `exec_batchbuffer_api` | Exec queue and submission IOCTL contract checks, including in-fence timeout handling (`-ETIME` by default, `IEGD_EXEC_NOERROR_ON_FENCE_TIMEOUT`) and unknown-flag rejection |
 | `core_exec_queue` | Exec queue lifecycle per engine class and cleanup on fd teardown |
 | `page_flip_api` / `wait_page_flip_api` | PAGE_FLIP / WAIT_PAGE_FLIP argument validation, bounded wait, scanout functional check, and per-pipe concurrent async flips with same-pipe `-EBUSY` |
+| `gpuvm_address_api` | Canonical GPU virtual addresses returned by ALLOC_GPUVM/IMPORT_GPUVM round-trip through BIND_GPUVM, and malformed high address bits are rejected with `EINVAL` (3 subtests) |
 | `display_initialization` | Load-time display initialisation: modes, tiling, refresh fallback, scanout ownership, cleanup across reloads |
 | `sched_preempt_clean` | GuC priority preemption completes at an arbitration point without engine-reset fallback |
 | `debug_wedge_api` | DEBUG_WEDGE privilege gate; submission fails while wedged and the device recovers |
@@ -2415,8 +2564,7 @@ job completion. Submissions with in-fences also allocate the fence array
 at creation. Each `IEGD_PAGE_FLIP_ASYNC` request allocates one completion
 event (`oal_zalloc` in `ial/iegd_page_flip_async.c`), freed when read and
 bounded by the per-file event-accounting budget (about 85 pending events, see
-Section 8.4); this is the only steady-state
-allocation in display-only builds and on TGL. Interrupt handling remains allocation-free.
+Section 8.4). Interrupt handling remains allocation-free.
 
 For DAL A/B, a static slab or pool allocator should back `oal_zalloc` and
 `oal_malloc_array` so that per-submission allocation has bounded latency and

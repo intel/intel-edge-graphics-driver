@@ -57,6 +57,7 @@
 #define PRISM_CLIENT_IMPLEMENTATION
 #include "iegd_prism_client.h"
 #include "build_render_bb.h"
+#include "iegd_platform_helper.h"
 
 /* ── Constants ────────────────────────────────────────────────────── */
 
@@ -755,8 +756,18 @@ int main(int argc, char *argv[])
 	signal(SIGINT, quit_handler);
 	signal(SIGTERM, quit_handler);
 
+	/* Gen12/TGL uses different 3D command encodings and a different solid-color
+	 * EU kernel than Xe2; select the Gen12 path for this process's batches and
+	 * use the platform default compositor tiling (Tile-Y on TGL, Tile-4 on Xe2). */
+	enum iegd_test_platform plat = iegd_platform_from_fd(fd);
+	uint32_t prism_req_tiling = iegd_caps_default_tiling(iegd_caps_from_fd(fd));
+	if (plat == IEGD_TEST_PLATFORM_TGL) {
+		bb_set_gen12(1);
+	}
+	printf("Platform: %s\n", iegd_name_from_fd(fd));
+
 	/* ── Try Prism compositor — if available, use window mode ─── */
-	if (prism_connect(fd, &pc, "prim", win_x, win_y, win_w, win_h, IEGD_TILING_4, 0, target_display) == 0) {
+	if (prism_connect(fd, &pc, "prim", win_x, win_y, win_w, win_h, prism_req_tiling, 0, target_display) == 0) {
 		use_prism = 1;
 		window = 1;
 		printf("Prism compositor detected, connected (id=%u)\n", pc.id);

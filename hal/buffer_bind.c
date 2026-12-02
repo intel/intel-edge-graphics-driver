@@ -14,6 +14,7 @@
 #include "idr.h"
 #include "vam.h"
 #include "ppgtt.h"
+#include "ppgtt_platform.h"
 #include "file_priv.h"
 #include "exec_internal.h"
 #include "buffer.h"
@@ -41,9 +42,9 @@ int iegd_gpuvm_rebind(struct iegd_file_private *iegd_priv, u32 handle, u64 gpu_a
 	struct iegd_render_gpuvm *render = NULL;
 	struct vam_node *old_node = NULL;
 	struct vam_node *new_node = NULL;
-	bool pat_index_valid = false;
 	bool allocated_node = false;
 	int current_pat_index = 0;
+	u32 default_pat_index = 0;
 	int ret = 0;
 
 	if (!iegd_priv->dev->render_enabled) {
@@ -80,15 +81,14 @@ int iegd_gpuvm_rebind(struct iegd_file_private *iegd_priv, u32 handle, u64 gpu_a
 		}
 		goto out_unlock;
 	}
-
-	if (gpuvm->bo->is_compressed) {
-		pat_index_valid = pat_index == 9 || pat_index == 11 || pat_index == 12;
-	} else if (gpuvm->bo->is_wc) {
-		pat_index_valid = pat_index == 0 || pat_index == 3 || pat_index == 6;
-	} else {
-		pat_index_valid = pat_index == 1 || pat_index == 2 || pat_index == 4 || pat_index == 5;
+	if (!iegd_gpu_va_normalize(gpu_addr, &gpu_addr)) {
+		ERR("iegd bind_gpuvm: handle %u invalid non-canonical GPU VA 0x%llx\n", handle, (unsigned long long)gpu_addr);
+		ret = -EINVAL;
+		goto out_unlock;
 	}
-	if (!pat_index_valid) {
+
+	if (!ppgtt->dev->platform_desc->ppgtt_ops->bind_pat_index_valid(pat_index, gpuvm->bo->is_wc,
+																	gpuvm->bo->is_compressed)) {
 		ERR("iegd bind_gpuvm: handle %u invalid PAT index %u (compressed=%d, is_wc=%d)\n", handle, pat_index,
 			(int)gpuvm->bo->is_compressed, (int)gpuvm->bo->is_wc);
 		ret = -EINVAL;
@@ -106,6 +106,14 @@ int iegd_gpuvm_rebind(struct iegd_file_private *iegd_priv, u32 handle, u64 gpu_a
 	old_node = render->ppgtt_vam_node;
 	if (render->bind_refcount > 0) {
 		current_pat_index = gpuvm->gpu_pat_index;
+		if (current_pat_index < 0) {
+			if (!ppgtt->dev->platform_desc->ppgtt_ops->leaf_pat_index(gpuvm->bo->is_wc, gpuvm->bo->is_compressed,
+																	  &default_pat_index)) {
+				ret = -EINVAL;
+				goto out_unlock;
+			}
+			current_pat_index = (int)default_pat_index;
+		}
 		if (!old_node || old_node->addr != gpu_addr || current_pat_index != (int)pat_index) {
 			ERR("iegd bind_gpuvm: handle %u is already bound elsewhere; UNBIND before changing VA/PAT\n", handle);
 			ret = -EBUSY;

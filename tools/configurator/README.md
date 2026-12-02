@@ -27,7 +27,12 @@ Options come from the top-level `Kconfig`:
     out on the page and written as "not set" in the bundle's `.config`.
   - A prompt of the form `bool "X" if Y` means at least one of X and Y must stay
     enabled (HDMI if DP), and the page and server enforce that.
-  - Promptless symbols (e.g. PTL) are not shown; they keep their default.
+  - `# iegd-require-one-of: Y` inside the block of X means the same, but leaves
+    both options independently selectable (TGL and PTL). Kconfig cannot tie two
+    such options together, so in `make menuconfig` both can be switched off; the
+    `Makefile` then rejects the configuration, while the page and server refuse
+    to generate a bundle without one of them.
+  - Promptless symbols are not shown; they keep their default.
   - The Kconfig is re-read on every request, so no restart is needed.
 
 Adding an option needs no change to `server.py`: add a `config` block to
@@ -62,10 +67,11 @@ Build configuration:
     removed files has no prompt and is forced off (and, when only one of an
     "at least one" pair remains, that option is forced on). `make menuconfig`
     cannot re-enable pruned code. Options that remove no files stay selectable.
-  - Platforms: PTL is promptless and always on. Tiger Lake is an ordinary
-    option, but it has no `# iegd-prune:` line, so it is build-gated only: all
-    platform sources are included in every bundle, and the selection only sets
-    `CONFIG_IEGD_ENABLE_TGL` in `.config`.
+  - Platforms: PTL/WCL and Tiger Lake are independent options, and both have an
+    `# iegd-prune:` line, so deselecting one removes that platform's backend
+    sources and register headers. At least one must stay enabled (see
+    `# iegd-require-one-of:` above); a bundle that ships one platform has it
+    forced on.
 
 Generated output:
   - `tools/configurator/output/*.tar.gz`

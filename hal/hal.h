@@ -142,7 +142,6 @@ s32 device_deinit(struct iegd_device *iegd_dev);
 int configure_pipe_misc(struct iegd_device *iegd_dev, u8 pipe);
 int configure_pipe_runtime_controls(struct iegd_device *iegd_dev, u8 pipe, u32 width, u32 height, u32 pxl_clk_khz,
 									u32 refresh_rate, bool is_dp);
-enum display_tiling normalize_tiling(struct iegd_device *iegd_dev, enum display_tiling tiling);
 int configure_cdclk(struct iegd_device *iegd_dev, u32 pixel_clock_khz);
 int enable_trans_ddi_func(struct iegd_device *iegd_dev, u8 pipe, u8 port, u8 lane_count,
 						  const struct display_proto_ops *proto_ops, bool hsync_positive, bool vsync_positive);

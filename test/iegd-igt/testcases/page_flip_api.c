@@ -718,12 +718,12 @@ static int render_verify_one_mode(const struct iegd_igt_display *d, u32 width, u
 	 * GET_DISPLAY_INFO returns the *allocation* geometry, not the raw mode: width
 	 * is exact, but height is padded up to the scanout tile boundary (see
 	 * display_get_display_info / ALIGN(height, tile_height) in the driver). Tile
-	 * heights are LINEAR=1, X=8, TILING_4=128 — so e.g. 480 legitimately reports
-	 * back as 512 under Tile-4. Accept any height in [requested, requested+tile),
+	 * heights are LINEAR=1, X=8, TILING_4=128, Y=32 — so e.g. 480 legitimately
+	 * reports back as 512 under Tile-4. Accept any height in [requested, requested+tile),
 	 * but fail loudly on a wrong width or an out-of-range height (a real mode
 	 * substitution) rather than rendering "INTEL" at a resolution nobody asked for. */
 	{
-		static const u32 tile_h[] = {1, 8, 128}; /* LINEAR, X, TILING_4 */
+		static const u32 tile_h[] = {1, 8, 128, 32}; /* LINEAR, X, TILE_4, TILE_Y */
 		u32 th = (info.tiling < (sizeof(tile_h) / sizeof(tile_h[0]))) ? tile_h[info.tiling] : 1;
 		u32 aligned = ((height + th - 1U) / th) * th;
 

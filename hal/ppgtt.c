@@ -8,17 +8,10 @@
 #include "idr.h"
 #include "vam.h"
 #include "ppgtt.h"
+#include "ppgtt_platform.h"
 #include "ggtt.h"
 #include "file_priv.h"
 #include "buffer.h"
-
-#define IEGD_PPGTT_PTE_PRESENT 1ULL
-#define IEGD_PPGTT_PTE_RW 2ULL
-#define IEGD_PPGTT_PTE_PAT0 (1ULL << 3)
-#define IEGD_PPGTT_PTE_PAT1 (1ULL << 4)
-#define IEGD_PPGTT_PTE_PAT2 (1ULL << 7)
-#define IEGD_PPGTT_PTE_PAT3 (1ULL << 62)
-#define IEGD_PPGTT_PTE_PAT4 (1ULL << 61)
 
 static void unbind_in_range(struct iegd_ppgtt *ppgtt, u64 address, u64 size);
 
@@ -58,6 +51,9 @@ struct iegd_pt_node
 {
 	IEGD_PD_COMMON_FIELDS
 };
+
+u64 ppgtt_pml4_dma_addr(const struct iegd_ppgtt *ppgtt) { return ppgtt->pt_root.pd->dma_addr; }
+
 /**
  * @brief Allocate a page directory node for PPGTT page tables
  * @param ppgtt Pointer to the PPGTT structure
@@ -99,7 +95,10 @@ static void *alloc_pd_node(struct iegd_ppgtt *ppgtt, enum pd_layer layer)
 	}
 	memset(pd->pde_base, 0, PAGE_SIZE);
 
-	pd->dma_addr = oal_dma_map_page(PPGTT_TO_DEV(ppgtt), pd->pde_page, 0, PAGE_SIZE, DMA_TO_DEVICE);
+	/* BIDIRECTIONAL: the Gen12 PPGTT walker writes an access/dirty bit back into
+	 * the PT on a data-write access, so the device needs write access here;
+	 * DMA_TO_DEVICE faults the write-walk. Matches xe (all BOs bidirectional). */
+	pd->dma_addr = oal_dma_map_page(PPGTT_TO_DEV(ppgtt), pd->pde_page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
 	if (oal_dma_mapping_error(PPGTT_TO_DEV(ppgtt), pd->dma_addr)) {
 		DBG("iegd ppgtt: Failed to map page directory page for DMA\n");
 		goto err_unmap_page;
@@ -129,86 +128,27 @@ static void free_pd_node(struct iegd_ppgtt *ppgtt, void *pd)
 {
 	struct iegd_pt_node *pt_common = (struct iegd_pt_node *)pd;
 	oal_vunmap(pt_common->pde_base);
-	oal_dma_unmap_page(PPGTT_TO_DEV(ppgtt), (oal_dma_addr_t)pt_common->dma_addr, PAGE_SIZE, DMA_TO_DEVICE);
+	oal_dma_unmap_page(PPGTT_TO_DEV(ppgtt), (oal_dma_addr_t)pt_common->dma_addr, PAGE_SIZE, DMA_BIDIRECTIONAL);
 	oal_set_pages_array_wb(&pt_common->pde_page, 1);
 	oal___free_page(pt_common->pde_page);
 	oal_free(pt_common);
 }
 
 /**
- * @brief Map a PAT index (0..31) into the scattered PPGTT PTE PAT bits.
- *
- * The 5-bit PAT index is spread across five non-contiguous bits in the PTE:
- *   idx bit 0 -> PTE bit 3  (PAT0)
- *   idx bit 1 -> PTE bit 4  (PAT1)
- *   idx bit 2 -> PTE bit 7  (PAT2)
- *   idx bit 3 -> PTE bit 62 (PAT3)
- *   idx bit 4 -> PTE bit 61 (PAT4)
- */
-static inline u64 pat_index_to_pte_bits(u32 idx)
-{
-	u64 bits = 0;
-	if (idx & (1U << 0)) {
-		bits |= IEGD_PPGTT_PTE_PAT0;
-	}
-	if (idx & (1U << 1)) {
-		bits |= IEGD_PPGTT_PTE_PAT1;
-	}
-	if (idx & (1U << 2)) {
-		bits |= IEGD_PPGTT_PTE_PAT2;
-	}
-	if (idx & (1U << 3)) {
-		bits |= IEGD_PPGTT_PTE_PAT3;
-	}
-	if (idx & (1U << 4)) {
-		bits |= IEGD_PPGTT_PTE_PAT4;
-	}
-	return bits;
-}
-
-/**
- * @brief Encode a PPGTT entry with a caller-selected PAT index.
- *
- * Used for leaf PTEs when the caller needs a specific PAT entry — e.g.
- * a COMP_EN entry for Xe2 flat-CCS render compression.  See xe2_pat_table[]
- * in hal/device.c for the PAT layout.
- */
-static inline u64 encode_leaf_pte(u64 addr, u32 pat_index)
-{
-	return (addr & PAGE_MASK) | IEGD_PPGTT_PTE_PRESENT | IEGD_PPGTT_PTE_RW | pat_index_to_pte_bits(pat_index);
-}
-
-/**
- * @brief Encode a DMA address into a PPGTT page table entry
+ * @brief Encode a DMA address into a PPGTT directory/PML4 entry
+ * @param ppgtt Owning PPGTT; selects the platform's encode_pte op
  * @param addr DMA address to encode
  * @param is_wc true for write-combined, false for write-back
- * @param platform Owning device's platform; selects the PAT index table
  * @return Encoded entry value with PAT bits, present, and read/write flags
  *
- * Used for entries at all levels of the 4-level page table hierarchy:
- * leaf PTEs (page table → 4K pages), PDEs (page directory → page tables),
- * PDPEs (PDP → page directories), and PML4Es (PML4 → PDPs).
- *
- * The PTE format (present, R/W, and PAT-index bit positions) is shared
- * across all levels and platforms, but the PAT index numbers are not:
- * Xe2 (see xe2_pat_table[] in hal/device_xe2.c) orders WB at index 2 and
- * UC at index 3, while TGL (see gen12_pat_table[] in hal/device_tgl.c)
- * orders WB at index 0 and WC at index 1. Selecting the Xe2 indices on
- * TGL would silently swap in UC/WT entries for WC/WB allocations.
- *
- * For directory entries (PDE/PDPE/PML4E) that point to page table
- * structures, callers pass is_wc=true since page tables are WC-mapped.
- * For leaf PTEs that map buffer pages, callers pass the buffer's is_wc flag.
+ * Used for directory entries at all levels of the page-table hierarchy
+ * (PDEs, PDPEs, PML4Es). The PTE format is shared across platforms, but the
+ * PAT index numbers are not, so this dispatches to the platform's encode_pte
+ * op (see hal/ppgtt_ptl.c and hal/ppgtt_tgl.c).
  */
-static inline u64 encode_pte(u64 addr, bool is_wc, enum iegd_platform platform)
+static inline u64 encode_pte(struct iegd_ppgtt *ppgtt, u64 addr, bool is_wc)
 {
-	u32 pat_index = is_wc ? 3 : 2;
-
-	if (platform == IEGD_PLATFORM_TGL) {
-		pat_index = is_wc ? 1 : 0;
-	}
-
-	return encode_leaf_pte(addr, pat_index);
+	return ppgtt->dev->platform_desc->ppgtt_ops->encode_pte(addr, is_wc);
 }
 
 typedef struct iegd_pd_node *(pt_node_func)(struct page_table_root *, u64 *);
@@ -355,7 +295,7 @@ static bool scratch_page_init(struct iegd_ppgtt *ppgtt)
 		parent->ref_count = 1;
 		parent->pd_node[parent_offset] = pd_nodes[i];
 
-		root->scratch_pde[i + 1] = encode_pte((u64)pd_nodes[i]->dma_addr, true, ppgtt->dev->platform);
+		root->scratch_pde[i + 1] = encode_pte(ppgtt, (u64)pd_nodes[i]->dma_addr, true);
 		for (int j = 0; j < ENTRIES_PER_PDE; j++) {
 			parent->pde_base[j] = root->scratch_pde[i + 1];
 		}
@@ -382,7 +322,7 @@ static bool scratch_page_init(struct iegd_ppgtt *ppgtt)
 		goto err_free_page;
 	}
 
-	root->scratch_pde[LAYER_PT] = encode_pte((u64)root->scratch_dma_addr, false, ppgtt->dev->platform);
+	root->scratch_pde[LAYER_PT] = encode_pte(ppgtt, (u64)root->scratch_dma_addr, false);
 	for (i = 0; i < ENTRIES_PER_PDE; i++) {
 		pd_nodes[LAYER_PT]->pde_base[i] = root->scratch_pde[LAYER_PT];
 	}
@@ -438,78 +378,6 @@ static void scratch_page_fini(struct iegd_ppgtt *ppgtt)
 }
 
 /**
- * @brief Allocate and initialize the PPGTT root page
- * @param ppgtt Pointer to the PPGTT structure (pt_root.pd must already be set)
- * @return true on success, false on failure
- *
- * Allocates a single page for the PPGTT root pointer table, marks it
- * write-combining (WC), DMA-maps it, and vmaps it with WC semantics.
- * The first entry (root[0]) is programmed with the PML4 DMA address
- * encoded via encode_pte(). The resulting root_dma_addr is what gets
- * written into the context image PTBP registers.
- */
-static bool root_page_init(struct iegd_ppgtt *ppgtt)
-{
-	u64 *root = NULL;
-	struct page_table_root *pt_root = &ppgtt->pt_root;
-
-	pt_root->root_page = oal_alloc_page(GFP_KERNEL);
-	if (!pt_root->root_page) {
-		ERR("iegd ppgtt: Failed to allocate page for PPGTT root\n");
-		return false;
-	}
-
-	if (oal_set_pages_array_wc(&pt_root->root_page, 1)) {
-		ERR("iegd ppgtt: Failed to set PPGTT root page cache attribute to WC\n");
-		goto err_set_wc;
-	}
-
-	pt_root->root_dma_addr = oal_dma_map_page(PPGTT_TO_DEV(ppgtt), pt_root->root_page, 0, PAGE_SIZE, DMA_TO_DEVICE);
-	if (oal_dma_mapping_error(PPGTT_TO_DEV(ppgtt), pt_root->root_dma_addr)) {
-		ERR("iegd ppgtt: Failed to map PPGTT root page for DMA\n");
-		goto err_dma_map;
-	}
-
-	root = oal_vmap(&pt_root->root_page, 1, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
-	if (!root) {
-		ERR("iegd ppgtt: Failed to vmap PPGTT root page\n");
-		goto err_vmap;
-	}
-	memset(root, 0, PAGE_SIZE);
-	root[0] = encode_pte(pt_root->pd->dma_addr, true, ppgtt->dev->platform);
-	oal_vunmap(root);
-
-	oal_wmb();
-
-	return true;
-err_vmap:
-	oal_dma_unmap_page(PPGTT_TO_DEV(ppgtt), pt_root->root_dma_addr, PAGE_SIZE, DMA_TO_DEVICE);
-err_dma_map:
-	oal_set_pages_array_wb(&pt_root->root_page, 1);
-err_set_wc:
-	oal___free_page(pt_root->root_page);
-	return false;
-}
-
-/**
- * @brief Tear down the PPGTT root page
- * @param ppgtt Pointer to the PPGTT structure
- *
- * Unmaps the root page DMA mapping, restores the page cache attributes
- * from WC back to WB via set_pages_array_wb(), and frees the page.
- * Must be called before the PML4 page directory is freed.
- */
-static void root_page_fini(struct iegd_ppgtt *ppgtt)
-{
-	struct page_table_root *pt_root = &ppgtt->pt_root;
-
-	oal_dma_unmap_page(PPGTT_TO_DEV(ppgtt), pt_root->root_dma_addr, PAGE_SIZE, DMA_TO_DEVICE);
-	oal_set_pages_array_wb(&pt_root->root_page, 1);
-	oal___free_page(pt_root->root_page);
-	oal_wmb();
-}
-
-/**
  * @brief Initialize the PPGTT page table root structure
  * @param ppgtt Pointer to the PPGTT structure
  * @return true on success, false on failure
@@ -533,7 +401,9 @@ static bool pt_root_init(struct iegd_ppgtt *ppgtt)
 		goto err_scratch_init;
 	}
 
-	if (!root_page_init(ppgtt)) {
+	/* TGL (4-level) uses the PML4 (pd) directly as the context root, so its op
+	 * is a no-op; PTL/WCL (5-level) allocate the extra PML5 root page here. */
+	if (!ppgtt->dev->platform_desc->ppgtt_ops->root_page_init(ppgtt)) {
 		ERR("iegd ppgtt: Failed to initialize page table root\n");
 		goto err_root_page_init;
 	}
@@ -559,7 +429,7 @@ static bool pt_root_fini(struct iegd_ppgtt *ppgtt)
 {
 	struct page_table_root *pt_root = &ppgtt->pt_root;
 
-	root_page_fini(ppgtt);
+	ppgtt->dev->platform_desc->ppgtt_ops->root_page_fini(ppgtt);
 	scratch_page_fini(ppgtt);
 	free_pd_node(ppgtt, pt_root->pd);
 	pt_root->pd = NULL;
@@ -606,7 +476,7 @@ static bool bind_alloc(struct iegd_ppgtt *ppgtt, u64 address, u64 size)
 				}
 
 				pd->pd_node[offset] = child;
-				pd->pde_base[offset] = encode_pte((u64)child->dma_addr, true, ppgtt->dev->platform);
+				pd->pde_base[offset] = encode_pte(ppgtt, (u64)child->dma_addr, true);
 				pd->ref_count++;
 			}
 			aligned_addr = next_address(layer, aligned_addr);
@@ -678,7 +548,7 @@ static int ppgtt_bind_segment(oal_dma_addr_t dma_addr, size_t len, void *data)
  * reference counts as PTEs are filled.
  */
 static bool bind_commit(struct page_table_root *root, struct iegd_buffer_object *bo, u64 address, u64 size,
-						int pat_index_override, enum iegd_platform platform)
+						int pat_index_override, const struct iegd_ppgtt_ops *ops)
 {
 	/*
 	 * Select the PAT index for this buffer's leaf PTEs.  Compressed
@@ -693,12 +563,10 @@ static bool bind_commit(struct page_table_root *root, struct iegd_buffer_object 
 
 	if (pat_index_override >= 0) {
 		pat_index = (u32)pat_index_override;
-	} else if (platform == IEGD_PLATFORM_TGL) {
-		pat_index = bo->is_wc ? 1 : 0;
-	} else if (bo->is_compressed) {
-		pat_index = bo->is_wc ? 12 : 9; /* comp_en variants */
 	} else {
-		pat_index = bo->is_wc ? 3 : 2;
+		if (!ops->leaf_pat_index(bo->is_wc, bo->is_compressed, &pat_index)) {
+			return false;
+		}
 	}
 
 	if (bo->is_compressed) {
@@ -788,8 +656,9 @@ static void unbind_in_range(struct iegd_ppgtt *ppgtt, u64 address, u64 size)
 			offset = get_pd_offset(layer, aligned_addr);
 			if (layer == LAYER_PT) {
 				struct iegd_pt_node *pt = (struct iegd_pt_node *)pd;
-				if (SCRATCH_PDE(ppgtt, layer) != pt->pde_base[offset]) {
-					pt->pde_base[offset] = SCRATCH_PDE(ppgtt, layer);
+				u64 scratch_pte = SCRATCH_PDE(ppgtt, layer);
+				if ((scratch_pte & PAGE_MASK) != (pt->pde_base[offset] & PAGE_MASK)) {
+					pt->pde_base[offset] = scratch_pte;
 					pt->ref_count--;
 				}
 			}
@@ -831,7 +700,7 @@ bool ppgtt_bind(struct iegd_ppgtt *ppgtt, struct iegd_buffer_object *bo, struct 
 		unbind_in_range(ppgtt, addr, bo->size);
 		goto error_unlock;
 	}
-	if (!bind_commit(&ppgtt->pt_root, bo, addr, bo->size, pat_index_override, ppgtt->dev->platform)) {
+	if (!bind_commit(&ppgtt->pt_root, bo, addr, bo->size, pat_index_override, ppgtt->dev->platform_desc->ppgtt_ops)) {
 		unbind_in_range(ppgtt, addr, bo->size);
 		goto error_unlock;
 	}
@@ -877,14 +746,32 @@ bool ppgtt_init(struct iegd_device *dev, struct iegd_ppgtt *ppgtt)
 {
 	DBG("iegd ppgtt_init: Initializing PPGTT\n");
 	OAL_BUG_ON(!dev || !ppgtt);
-	ppgtt->size = 1ULL << 48; /* 256TB PPGTT size */
+	ppgtt->size = IEGD_PPGTT_VA_SIZE; /* 256TB (48-bit) PPGTT size */
 
-	vam_init(&ppgtt->vam, 0, ppgtt->size);
+	if (!vam_init(&ppgtt->vam, 0, ppgtt->size)) {
+		DBG("iegd ppgtt_init: failed to initialize VAM\n");
+		return false;
+	}
 	ppgtt->dev = dev;
 	ppgtt->dma_dev = oal_pci_dev_to_device(dev->pdev);
 
+	/*
+	 * Reserve a guard page at the low end of the high half (the page adjacent
+	 * to the low half) so the two canonical halves never share a free block.
+	 * Without it a single allocation could straddle the VA sign bit, and
+	 * sign-extending its base address would make the buffer non-contiguous in
+	 * canonical form.
+	 */
+	ppgtt->guard_vam = vam_alloc_at(&ppgtt->vam, IEGD_PPGTT_VA_SIZE >> 1, PAGE_SIZE);
+	if (ppgtt->guard_vam == NULL) {
+		DBG("iegd ppgtt_init: failed to reserve VA sign-bit guard page\n");
+		vam_fini(&ppgtt->vam);
+		return false;
+	}
+
 	if (!pt_root_init(ppgtt)) {
 		DBG("iegd ppgtt_init: page table root initialization failed\n");
+		vam_free(&ppgtt->vam, ppgtt->guard_vam);
 		vam_fini(&ppgtt->vam);
 		return false;
 	}
@@ -906,25 +793,23 @@ void ppgtt_fini(struct iegd_ppgtt *ppgtt)
 	OAL_BUG_ON(!ppgtt);
 
 	pt_root_fini(ppgtt);
+	vam_free(&ppgtt->vam, ppgtt->guard_vam);
 	vam_fini(&ppgtt->vam);
 }
 
 /**
  * @brief Get the PPGTT root descriptor for context image programming
  * @param ppgtt Pointer to the PPGTT structure
- * @return Encoded descriptor (root DMA address | PRESENT | RW | PAT_UC)
+ * @return Platform-encoded root descriptor for the context image PTBP registers
  *
- * Returns the root page DMA address encoded via encode_pte() for writing
- * into the Xe2 context image PTBP (Page Table Base Pointer) registers
- * (CTX_PDP0_UDW:CTX_PDP0_LDW). The encoding uses pat_index=3
- * (XE_CACHE_NONE / UC on Xe2) so the hardware page-table walker reads
- * the root page directly from DRAM without caching, matching the WC
- * write path used by root_page_init(). Hardware checks the PRESENT bit
- * (bit 0) to validate the pointer.
+ * Dispatches to the platform's get_descriptor op: TGL (Gen12, 4-level) loads the
+ * raw, page-aligned PML4 address into the context PDP0 registers, while PTL/WCL
+ * (Xe2, 5-level) return the PML5 root page as a PTE-encoded descriptor. See
+ * hal/ppgtt_tgl.c and hal/ppgtt_ptl.c.
  */
 u64 ppgtt_get_descriptor(struct iegd_ppgtt *ppgtt)
 {
-	return encode_pte(ppgtt->pt_root.root_dma_addr, true, ppgtt->dev->platform);
+	return ppgtt->dev->platform_desc->ppgtt_ops->get_descriptor(ppgtt);
 }
 
 /**

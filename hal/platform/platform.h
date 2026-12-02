@@ -7,8 +7,12 @@
 #define HAL_PLATFORM_PLATFORM_H
 
 #include "pciids.h"
+#include "iegd_caps.h"
 
 struct iegd_display_dp_ops;
+struct iegd_guc_fw_info;
+struct iegd_gt_pm_ops;
+struct iegd_lrc_ops;
 
 /**
  * enum iegd_platform - Supported Intel display platform identifiers
@@ -37,6 +41,10 @@ enum iegd_platform
  * @display_dp_ops: DisplayPort-specific hardware operations for this platform
  * @interrupt_ops: Interrupt operations for this platform
  * @ggtt_ops: GGTT operations on this platform
+ * @guc_fw_info: GuC firmware and operations for this platform (NULL when render is not built)
+ * @gt_pm_ops: GT frequency, C-state, and topology operations
+ * @ppgtt_ops: PPGTT operations on this platform
+ * @mocs_ops: MOCS operations on this platform
  */
 struct iegd_platform_desc
 {
@@ -44,6 +52,8 @@ struct iegd_platform_desc
 	const char *name;
 	unsigned int num_ddi_ports;
 	unsigned int dbuf_size_blocks;
+
+	u32 caps; /* IEGD_CAP_* architectural capabilities */
 
 	const struct iegd_gmbus_map_ops *gmbus_map_ops;
 	const struct iegd_device_platform_ops *device_ops;
@@ -53,6 +63,11 @@ struct iegd_platform_desc
 	const struct iegd_display_dp_ops *display_dp_ops;
 	const struct iegd_interrupt_ops *interrupt_ops;
 	const struct iegd_ggtt_ops *ggtt_ops;
+	const struct iegd_guc_fw_info *guc_fw_info;
+	const struct iegd_gt_pm_ops *gt_pm_ops;
+	const struct iegd_ppgtt_ops *ppgtt_ops;
+	const struct iegd_mocs_ops *mocs_ops;
+	const struct iegd_lrc_ops *lrc_ops;
 
 	const struct iegd_display_phy_info *display_phy_info;
 };

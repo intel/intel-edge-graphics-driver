@@ -654,13 +654,24 @@ void disable_pipe_and_transcoder(u8 pipe)
 	 * rmmod causes the transcoder to silently ignore the re-enable write on
 	 * the next insmod, producing a blank display.
 	 */
+	DBG("iegd: pipe %u: reading TRANS_DDI_FUNC_CTL (0x%x)\n", pipe, trans_base + TRANS_DDI_FUNC_CTL);
 	hal_read_reg(trans_base + TRANS_DDI_FUNC_CTL, &val);
-	if (val & (TRANS_DDI_FUNC_ENABLE | TRANS_DDI_SELECT_MASK | TRANS_DDI_MODE_SELECT_MASK)) {
+	DBG("iegd: pipe %u: TRANS_DDI_FUNC_CTL = 0x%08x\n", pipe, val);
+	/*
+	 * Only a transcoder whose function is enabled or routed to a DDI needs
+	 * this: that is what the rising-edge re-latch on the next init requires.
+	 * With ENABLE and DDI_SELECT clear, any leftover MODE_SELECT bits are
+	 * meaningless, so there is nothing to write.
+	 */
+	if (val & (TRANS_DDI_FUNC_ENABLE | TRANS_DDI_SELECT_MASK)) {
+		const u32 old_val = val;
+
 		val &= ~(TRANS_DDI_FUNC_ENABLE | TRANS_DDI_SELECT_MASK | TRANS_DDI_MODE_SELECT_MASK);
+		DBG("iegd: pipe %u: TRANS_DDI_FUNC_CTL 0x%08x -> 0x%08x\n", pipe, old_val, val);
 		hal_write_reg(trans_base + TRANS_DDI_FUNC_CTL, val);
 		INFO("iegd: TRANS_DDI_FUNC_CTL routing/enable fields cleared for pipe %u\n", pipe);
 	} else {
-		INFO("iegd: TRANS_DDI_FUNC_CTL routing/enable fields for pipe %u are already clear\n", pipe);
+		INFO("iegd: TRANS_DDI_FUNC_CTL for pipe %u is not enabled or routed; left untouched\n", pipe);
 	}
 
 	/*
@@ -668,6 +679,7 @@ void disable_pipe_and_transcoder(u8 pipe)
 	 * a clean slate; configure_transcoder_timing() also clears it (on an
 	 * already-inactive transcoder) as a belt-and-suspenders measure.
 	 */
+	DBG("iegd: pipe %u: reading TRANS_VRR_CTL (0x%x)\n", pipe, trans_base + TRANS_VRR_CTL);
 	hal_read_reg(trans_base + TRANS_VRR_CTL, &val);
 	if (val) {
 		hal_write_reg(trans_base + TRANS_VRR_CTL, 0);

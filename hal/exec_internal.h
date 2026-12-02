@@ -95,7 +95,7 @@ void iegd_exec_queue_destroy(struct iegd_exec_queue *q);
 
 int iegd_lrc_init(struct iegd_lrc *lrc, struct iegd_hw_engine *hwe, struct iegd_ppgtt *ppgtt, size_t ring_size);
 void iegd_lrc_fini(struct iegd_lrc *lrc);
-u32 iegd_lrc_size(enum iegd_engine_class class);
+u32 iegd_lrc_size(const struct iegd_hw_engine *hwe);
 u32 iegd_lrc_pphwsp_offset(struct iegd_lrc *lrc);
 
 void iegd_lrc_write_ring(struct iegd_lrc *lrc, const void *data, u32 size);

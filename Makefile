@@ -202,10 +202,11 @@ HAL_SRCS := $(filter-out hal/display/edid.c hal/display/info.c,$(HAL_SRCS))
 endif
 
 ifeq ($(IEGD_ENABLE_RENDER),0)
-HAL_SRCS := $(filter-out hal/exec_queue.c hal/exec_queue_seqno.c hal/guc.c hal/guc_ct.c hal/guc_pc.c hal/guc_submit.c \
+HAL_SRCS := $(filter-out hal/exec_queue.c hal/exec_queue_seqno.c hal/guc.c hal/guc_ct.c hal/guc_pc.c hal/guc_pc_ptl.c hal/guc_pc_tgl.c hal/guc_submit.c \
 	hal/guc_fence_wait.c hal/buffer_bind.c \
 	hal/gt_irq.c hal/hangcheck.c hal/hw_engine.c hal/hw_fence.c hal/lrc.c hal/mocs.c hal/ppgtt.c hal/render.c hal/render_buffer.c \
 	hal/ring_ops.c \
+	hal/lrc_ptl.c hal/lrc_tgl.c hal/mocs_ptl.c hal/mocs_tgl.c hal/ppgtt_ptl.c hal/ppgtt_tgl.c \
 	hal/telemetry.c hal/wopcm.c hal/pmu/%.c,$(HAL_SRCS))
 IAL_SRCS := $(filter-out ial/iegd_sysfs.c ial/iegd_ioctl_render.c,$(IAL_SRCS))
 endif

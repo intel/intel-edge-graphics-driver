@@ -6,6 +6,7 @@ ggtt_format
 alloc_gpuvm_api
 free_gpuvm_api
 import_gpuvm_api
+gpuvm_address_api
 exec_queue_create_api
 exec_queue_destroy_api
 exec_batchbuffer_api

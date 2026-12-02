@@ -38,18 +38,6 @@ int configure_pipe_runtime_controls(struct iegd_device *iegd_dev, u8 pipe, u32 w
 }
 
 /**
- * normalize_tiling - Normalize the display tiling mode for the platform
- * @iegd_dev: IEGD device providing the platform-specific output backend
- * @tiling: Display tiling mode
- *
- * Return: Normalized display tiling mode
- */
-enum display_tiling normalize_tiling(struct iegd_device *iegd_dev, enum display_tiling tiling)
-{
-	return iegd_dev->platform_desc->display_output_ops->normalize_tiling(tiling);
-}
-
-/**
  * configure_cdclk - Configure the CDCLK (Core Display Clock) for the platform
  * @iegd_dev: IEGD device providing the platform-specific output backend
  * @pixel_clock_khz: Pixel clock in kHz

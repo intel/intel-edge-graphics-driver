@@ -66,7 +66,6 @@
 /* PLANE_CTL tiling mode bits [12:10] */
 #define PLANE_TILING_NONE (0 << 10)
 #define PLANE_TILING_X (1 << 10)
-#define PLANE_TILING_4 (5 << 10) /* Tile-4 (XE_LPD+): 128B x 32 rows */
 /* Flat-CCS render decompression: display engine reads compressed BO and
  * decompresses on-the-fly per PAT COMP_EN. Stable across Xe2/MTL/LNL/PTL. */
 #define PLANE_CTL_RENDER_DECOMPRESSION_ENABLE (1 << 15)

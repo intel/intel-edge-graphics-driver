@@ -86,11 +86,11 @@ install:
 # PCI ID sync
 #
 # testcases/get_info_api.c contains a hand-copied table of PCI IDs
-# sourced from hal/pciids.h.  Run 'make check-pci-ids-sync' (run in CI) to
+# sourced from cmn/pciids.h.  Run 'make check-pci-ids-sync' (run in CI) to
 # verify the three are in sync.  Update the table manually
-# when hal/pciids.h gains or removes IDs.
+# when cmn/pciids.h gains or removes IDs.
 # ---------------------------------------------------------------------------
-PCIIDS_H := ../../hal/pciids.h
+PCIIDS_H := ../../cmn/pciids.h
 
 check-pci-ids-sync:
 	@if [ ! -f "$(PCIIDS_H)" ]; then \

@@ -51,8 +51,23 @@
 #include "iegd_ccs_helper.h"
 #include "iegd_test_err.h"
 #include "iegd_tiles_helper.h"
+#include "iegd_platform_helper.h"
 
 #include "iegd_prism_client.h"
+
+/* Platform-selected tiling for compositor-owned surfaces, set in prism_init()
+ * after the device opens. On TGL: Tile-Y for both the background/scanout source
+ * and the filtered/scaled sampled textures (the FPS digits) — the Gen12 sampler
+ * cannot bilinear-filter a linear source, and TGL scans out Tile-Y directly.
+ * Xe2 keeps Tile-4 everywhere. */
+static uint32_t g_prism_tiling = IEGD_TILING_4;
+static uint32_t g_prism_tilemode = TILEMODE_TILE64;
+static uint32_t g_prism_tex_tiling = IEGD_TILING_4;
+static uint32_t g_prism_tex_tilemode = TILEMODE_TILE64;
+
+/* Whether the platform supports flat-CCS; set in prism_init() from device
+ * caps. When false, compositor surfaces are never allocated/promoted compressed. */
+static int g_prism_flat_ccs = 1;
 
 /* ── Limits ──────────────────────────────────────────────────────────── */
 #define BB_SIZE (16 * 1024)
@@ -372,8 +387,8 @@ static int load_bg_image(struct prism_monitor *ps, const char *exe_path)
 	   nearest-neighbour scale the image during the CPU copy. */
 	uint32_t dst_w = ps->fb_w;
 	uint32_t dst_h = ps->fb_h;
-	uint32_t stride = compute_stride(dst_w, IEGD_TILING_4);
-	uint32_t size = compute_buf_size(stride, dst_h, IEGD_TILING_4);
+	uint32_t stride = compute_stride(dst_w, g_prism_tiling);
+	uint32_t size = compute_buf_size(stride, dst_h, g_prism_tiling);
 
 	struct iegd_alloc_gpuvm alloc;
 	void *map = NULL;
@@ -382,20 +397,17 @@ static int load_bg_image(struct prism_monitor *ps, const char *exe_path)
 		return -1;
 	}
 
-	/* RGBA -> BGRA, nearest-neighbour scale into Tile-4 layout */
+	/* RGBA -> BGRA, nearest-neighbour scale into the compositor tiling */
 	const uint8_t *src = data;
-	uint8_t *dst = (uint8_t *)map;
-	memset(dst, 0, size);
+	memset(map, 0, size);
 	for (uint32_t dy = 0; dy < dst_h; dy++) {
 		uint32_t sy = (uint32_t)((uint64_t)dy * (uint32_t)h / dst_h);
 		for (uint32_t dx = 0; dx < dst_w; dx++) {
 			uint32_t sx = (uint32_t)((uint64_t)dx * (uint32_t)w / dst_w);
 			int si = (int)((sy * (uint32_t)w + sx) * 4);
-			uint32_t off = tile4_offset(dx, dy, stride);
-			dst[off + 0] = src[si + 2];
-			dst[off + 1] = src[si + 1];
-			dst[off + 2] = src[si + 0];
-			dst[off + 3] = src[si + 3];
+			uint32_t px = (uint32_t)src[si + 2] | ((uint32_t)src[si + 1] << 8) | ((uint32_t)src[si + 0] << 16) |
+						  ((uint32_t)src[si + 3] << 24);
+			put_pixel(map, dx, dy, stride, g_prism_tiling, px);
 		}
 	}
 	munmap(map, size);
@@ -404,13 +416,16 @@ static int load_bg_image(struct prism_monitor *ps, const char *exe_path)
 	/* Promote CPU-filled staging GPUVM to flat-CCS via the selected compose
 	 * engine. On failure, fall back to the uncompressed staging GPUVM. */
 	uint32_t bg_compression = 0;
-	int promote_ok = ps->use_rcs ? iegd_ccs_promote_gpuvm_to_compressed_rcs(ps->fd, dst_w, dst_h, stride, size, &alloc)
+	int promote_ok = -1;
+	if (g_prism_flat_ccs) {
+		promote_ok = ps->use_rcs ? iegd_ccs_promote_gpuvm_to_compressed_rcs(ps->fd, dst_w, dst_h, stride, size, &alloc)
 								 : iegd_ccs_promote_gpuvm_to_compressed_bcs(ps->fd, dst_w, dst_h, stride, size, &alloc);
+	}
 	if (promote_ok == 0) {
 		bg_compression = CMF_R8_G8_B8_A8;
 		INFO("Background promoted to flat-CCS via %s (handle=0x%x)\n", ps->use_rcs ? "RCS" : "BCS", alloc.handle);
 	} else {
-		INFO("Background stays uncompressed (promote failed)\n");
+		INFO("Background stays uncompressed (%s)\n", g_prism_flat_ccs ? "promote failed" : "flat-CCS unsupported");
 	}
 
 	ps->bg_handle = alloc.handle;
@@ -419,7 +434,7 @@ static int load_bg_image(struct prism_monitor *ps, const char *exe_path)
 		.height = dst_h,
 		.stride = stride,
 		.format = SURFACEFORMAT_B8G8R8A8_UNORM,
-		.tiling = TILEMODE_TILE64,
+		.tiling = g_prism_tilemode,
 		.mocs_index = 2, /* IG_PAT: defer to PAT (WB, or WB+COMP_EN when promoted) */
 		.gpu_addr = alloc.gpu_addr,
 		.compression_format = bg_compression,
@@ -455,8 +470,8 @@ static int load_digits_image(struct prism_monitor *ps, const char *exe_path)
 		return 0;
 	}
 
-	uint32_t stride = compute_stride((uint32_t)w, IEGD_TILING_4);
-	uint32_t size = compute_buf_size(stride, (uint32_t)h, IEGD_TILING_4);
+	uint32_t stride = compute_stride((uint32_t)w, g_prism_tex_tiling);
+	uint32_t size = compute_buf_size(stride, (uint32_t)h, g_prism_tex_tiling);
 
 	struct iegd_alloc_gpuvm alloc;
 	void *map = NULL;
@@ -465,18 +480,15 @@ static int load_digits_image(struct prism_monitor *ps, const char *exe_path)
 		return -1;
 	}
 
-	/* RGBA → BGRA into Tile-4 layout */
+	/* RGBA -> BGRA into the sampled-texture tiling */
 	const uint8_t *src = data;
-	uint8_t *dst = (uint8_t *)map;
-	memset(dst, 0, size);
+	memset(map, 0, size);
 	for (int y2 = 0; y2 < h; y2++) {
 		for (int x2 = 0; x2 < w; x2++) {
 			int si = (y2 * w + x2) * 4;
-			uint32_t off = tile4_offset((uint32_t)x2, (uint32_t)y2, stride);
-			dst[off + 0] = src[si + 2];
-			dst[off + 1] = src[si + 1];
-			dst[off + 2] = src[si + 0];
-			dst[off + 3] = src[si + 3];
+			uint32_t px = (uint32_t)src[si + 2] | ((uint32_t)src[si + 1] << 8) | ((uint32_t)src[si + 0] << 16) |
+						  ((uint32_t)src[si + 3] << 24);
+			put_pixel(map, (uint32_t)x2, (uint32_t)y2, stride, g_prism_tex_tiling, px);
 		}
 	}
 	munmap(map, size);
@@ -488,7 +500,7 @@ static int load_digits_image(struct prism_monitor *ps, const char *exe_path)
 		.height = (uint32_t)h,
 		.stride = stride,
 		.format = SURFACEFORMAT_B8G8R8A8_UNORM,
-		.tiling = TILEMODE_TILE64,
+		.tiling = g_prism_tex_tilemode,
 		.gpu_addr = alloc.gpu_addr,
 	};
 	ps->digits_loaded = 1;
@@ -606,6 +618,15 @@ static void handle_register(struct prism_compositor *comp, const struct prism_ms
 	if (!win) {
 		pthread_mutex_unlock(&mon->mutex);
 		send_error(app_mq, "max apps reached");
+		mq_close(app_mq);
+		return;
+	}
+
+	const struct iegd_dev_info *dev_info = iegd_dev_from_fd(comp->fd);
+	if (!dev_info || !iegd_caps_validate_tiling(dev_info->caps, msg->reg.tiling) ||
+		(dev_info->platform == IEGD_TEST_PLATFORM_TGL && mon->use_rcs && msg->reg.tiling != IEGD_TILING_Y)) {
+		pthread_mutex_unlock(&mon->mutex);
+		send_error(app_mq, "unsupported buffer tiling for platform/engine");
 		mq_close(app_mq);
 		return;
 	}
@@ -991,7 +1012,7 @@ static int init_framebuffers(struct prism_monitor *ps)
 	 * IEGD_ALLOC_WB. */
 	/* Read once during startup before worker threads are created. */
 	const char *scanout_comp_env = getenv("IEGD_PRISM_SCANOUT_COMP"); // NOLINT(concurrency-mt-unsafe)
-	int scanout_compressed = !(scanout_comp_env && scanout_comp_env[0] == '0');
+	int scanout_compressed = g_prism_flat_ccs && !(scanout_comp_env && scanout_comp_env[0] == '0');
 	uint32_t scanout_flags = IEGD_ALLOC_SCANOUT | (scanout_compressed ? IEGD_ALLOC_COMPRESSED : 0u);
 
 	for (int i = 0; i < 2; i++) {
@@ -1122,20 +1143,7 @@ static int paint_background(struct prism_monitor *ps)
 				.src_compression_format = (uint8_t)ps->bg_surf.compression_format,
 				.dst_compression_format = (uint8_t)ps->fb_surf.compression_format,
 			};
-			build_ok = build_block_copy(&cctx, &bop) == 0;
-			if (build_ok) {
-				/* Manual CCS-aware epilogue (MI_FLUSH_DW | MI_FLUSH_DW_CCS
-				 * + MI_BATCH_BUFFER_END) — same as compose_frame_output(). */
-				if (cctx.ci + 5 > cctx.batch_dwords) {
-					build_ok = 0;
-				} else {
-					cctx.batch[cctx.ci++] = MI_FLUSH_DW | MI_FLUSH_DW_CCS;
-					cctx.batch[cctx.ci++] = 0;
-					cctx.batch[cctx.ci++] = 0;
-					cctx.batch[cctx.ci++] = 0;
-					cctx.batch[cctx.ci++] = MI_BATCH_BUFFER_END;
-				}
-			}
+			build_ok = build_bcs_copy(&cctx, &bop) == 0 && build_bcs_copy_end(&cctx) == 0;
 		}
 
 		if (!build_ok) {
@@ -1357,6 +1365,21 @@ static int prism_init(struct prism_compositor *comp, const char *argv0, int use_
 	if (comp->fd < 0) {
 		ERR("Failed to open /dev/iegd: %s\n", IEGD_TEST_STRERR(errno));
 		return -1;
+	}
+
+	/* Gen12/TGL: flat-CCS is absent and the blitter/render encodings differ, so
+	 * use the Gen12 command encodings. Both BCS (XY_FAST_COPY_BLT) and RCS
+	 * (Gen12 3D) are supported; compositor surfaces use the platform default
+	 * Tile-Y (TGL scans out Tile-Y). Xe2 keeps Tile-4 + flat-CCS. */
+	uint32_t caps = iegd_caps_from_fd(comp->fd);
+	g_prism_flat_ccs = !!(caps & IEGD_CAP_FLAT_CCS);
+	if (iegd_platform_from_fd(comp->fd) == IEGD_TEST_PLATFORM_TGL) {
+		bb_set_gen12(1);
+		g_prism_tiling = IEGD_TILING_Y;
+		g_prism_tilemode = TILEMODE_YMAJOR;
+		g_prism_tex_tiling = IEGD_TILING_Y;
+		g_prism_tex_tilemode = TILEMODE_YMAJOR;
+		INFO("TGL: Tile-Y compositor surfaces + Gen12 %s\n", comp->use_rcs ? "RCS (3D)" : "BCS (XY_FAST_COPY_BLT)");
 	}
 
 	if (init_monitors(comp) < 0) {
@@ -1639,8 +1662,8 @@ static int compose_frame_output(struct prism_monitor *ps, uint32_t *frame_cnt, u
 				.src_compression_format = (uint8_t)ps->bg_surf.compression_format,
 				.dst_compression_format = (uint8_t)ps->fb_surf.compression_format,
 			};
-			if (build_block_copy(&cctx, &bop) < 0) {
-				ERR("build_block_copy failed for bg\n");
+			if (build_bcs_copy(&cctx, &bop) < 0) {
+				ERR("build_bcs_copy failed for bg\n");
 				goto fail;
 			}
 			gpuvm_handles_add(gpuvm_handles, &gpuvm_count, ps->bg_handle);
@@ -1698,8 +1721,8 @@ static int compose_frame_output(struct prism_monitor *ps, uint32_t *frame_cnt, u
 				.src_compression_format = (uint8_t)snap->buf_compression_format,
 				.dst_compression_format = (uint8_t)ps->fb_surf.compression_format,
 			};
-			if (build_block_copy(&cctx, &bop) < 0) {
-				ERR("build_block_copy failed for window %u (skipping)\n", snap->id);
+			if (build_bcs_copy(&cctx, &bop) < 0) {
+				ERR("build_bcs_copy failed for window %u (skipping)\n", snap->id);
 				continue;
 			}
 			gpuvm_handles_add(gpuvm_handles, &gpuvm_count, snap->local_handles[idx]);
@@ -1716,22 +1739,11 @@ static int compose_frame_output(struct prism_monitor *ps, uint32_t *frame_cnt, u
 			gpuvm_handles_add(gpuvm_handles, &gpuvm_count, ps->digits_handle);
 		}
 
-		/* Manual epilogue: MI_FLUSH_DW | MI_FLUSH_DW_CCS to flush the
-		 * CCS L1 alongside the DW flush, then MI_BATCH_BUFFER_END.
-		 * Replaces build_copy_end() which uses plain MI_FLUSH_DW. */
-		{
-			uint32_t *batch = cctx.batch;
-			uint32_t ci = cctx.ci;
-			if (ci + 5 > cctx.batch_dwords) {
-				ERR("BCS composite: batch out of room for CCS epilogue\n");
-				goto fail;
-			}
-			batch[ci++] = MI_FLUSH_DW | MI_FLUSH_DW_CCS;
-			batch[ci++] = 0;
-			batch[ci++] = 0;
-			batch[ci++] = 0;
-			batch[ci++] = MI_BATCH_BUFFER_END;
-			cctx.ci = ci;
+		/* Epilogue: platform-appropriate flush (+ CCS L1 on Xe2) then
+		 * MI_BATCH_BUFFER_END. */
+		if (build_bcs_copy_end(&cctx) < 0) {
+			ERR("BCS composite: batch out of room for epilogue\n");
+			goto fail;
 		}
 	}
 

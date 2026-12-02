@@ -2,14 +2,16 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2026 Intel Corporation
  *
- * Standalone PTL (Xe2) render copy batch builder.
+ * Header-only Gen12/Xe2 batch-buffer builders for IEGD tests.
  *
- * Emits the same batch buffer as xe2_render_copyfunc() / _gen9_render_op()
- * for linear surfaces, but WITHOUT calling any IGT library functions.
- * All dwords are written directly into a caller-provided uint32_t buffer.
+ * Provides RCS 3D-primitive (build_primitive_*), RCS render/blit
+ * (build_blit_*), and BCS copy (build_copy_* / build_bcs_copy) builders that
+ * write dwords directly into a caller-provided buffer, WITHOUT calling any IGT
+ * library functions. The Gen12-vs-Xe2 command ISA is selected via
+ * bb_set_gen12().
  *
- * This is a header-only library — all functions are static. Include it
- * directly from any test program that needs render batch building.
+ * All functions are static; include it directly from any test program that
+ * needs batch building.
  */
 #ifndef BUILD_RENDER_BB_H
 #define BUILD_RENDER_BB_H
@@ -193,6 +195,8 @@ enum render_mode
 
 /* Drawing rectangle (Xe2 fast variant) */
 #define GENXE2_3DSTATE_DRAWING_RECTANGLE_FAST GEN4_3D(3, 0, 0)
+/* Drawing rectangle (Gen9-Gen12 regular variant) */
+#define GEN6_3DSTATE_DRAWING_RECTANGLE GEN4_3D(3, 1, 0)
 
 /* Vertex buffers / elements */
 #define GEN4_3DSTATE_VERTEX_BUFFERS GEN4_3D(3, 0, 8)
@@ -302,14 +306,18 @@ enum render_mode
 #define TILEMODE_LINEAR 0
 #define TILEMODE_TILE64 1
 #define TILEMODE_XMAJOR 2
+/* Gen12/TGL RENDER_SURFACE_STATE DW0 Tile Mode value for Y-major tiling.
+ * Tile-Y is the Gen12 render/texture tiling (replaced by Tile-4/64 on XE_LPD+). */
+#define TILEMODE_YMAJOR 3
 
 /**
  * @brief Convert IEGD_TILING_* (ioctl ABI) to TILEMODE_* (HW surface state).
- * @param iegd_tiling Value from iegd_fb_info.tiling (IEGD_TILING_LINEAR/X/4)
+ * @param iegd_tiling Value from iegd_fb_info.tiling (IEGD_TILING_LINEAR/X/4/Y)
  * @return HW tiling mode for render_surface.tiling.
  *
  * IEGD_TILING_4 is mapped to TILEMODE_TILE64 intentionally for this test
- * stack's Tile64 super-tile VA ordering (see note above).
+ * stack's Tile64 super-tile VA ordering (see note above). IEGD_TILING_Y maps
+ * to TILEMODE_YMAJOR for Gen12/TGL, whose render engine has no Tile-4/64.
  */
 static inline uint32_t iegd_tiling_to_tilemode(uint32_t iegd_tiling)
 {
@@ -318,10 +326,19 @@ static inline uint32_t iegd_tiling_to_tilemode(uint32_t iegd_tiling)
 		return TILEMODE_XMAJOR;
 	case IEGD_TILING_4:
 		return TILEMODE_TILE64;
+	case IEGD_TILING_Y:
+		return TILEMODE_YMAJOR;
 	default:
 		return TILEMODE_LINEAR;
 	}
 }
+
+/* BCS blitter command encoding differs between Gen12 (TGL) and Xe2+: the
+ * XY_FAST_COPY_BLT DW1 TILE4 bits are Xe2-only, and Tile-Y uses DW0 value 2
+ * (YMAJOR) on Gen12. Set once at startup via bb_set_gen12(). */
+static int g_bb_gen12;
+
+static inline void bb_set_gen12(int gen12) { g_bb_gen12 = gen12; }
 
 /* Rect topology */
 #define _3DPRIM_RECTLIST 0x0F
@@ -351,6 +368,18 @@ static const uint32_t xe2_render_copy_kernel[] = {
 	0x80122031, 0x0c240000, 0x20027114, 0x00800000, 0x8010c031, 0x00000004, 0x58000c24, 0x00c40000,
 };
 
+/* ── Gen12 (TGL) pixel shader kernel ────────────────────────────────── */
+/* From IGT lib/rendercopy_gen9.c gen12_render_copy[] (gen12_render_copy.asm). */
+static const uint32_t gen12_render_copy_kernel[] = {
+	0x8003005b, 0x200002f0, 0x0a0a0664, 0x06040205, 0x8003005b, 0x71040fa8, 0x0a0a2001, 0x06240305,
+	0x8003005b, 0x200002f0, 0x0a0a0664, 0x06040405, 0x8003005b, 0x72040fa8, 0x0a0a2001, 0x06240505,
+	0x8003005b, 0x200002f0, 0x0a0a06e4, 0x06840205, 0x8003005b, 0x73040fa8, 0x0a0a2001, 0x06a40305,
+	0x8003005b, 0x200002f0, 0x0a0a06e4, 0x06840405, 0x8003005b, 0x74040fa8, 0x0a0a2001, 0x06a40505,
+	0x80049031, 0x0c440000, 0x20027124, 0x01000000, 0x00042061, 0x71050aa0, 0x00460c05, 0x00000000,
+	0x00040061, 0x73050aa0, 0x00460e05, 0x00000000, 0x00040061, 0x75050aa0, 0x00461005, 0x00000000,
+	0x00040061, 0x77050aa0, 0x00461205, 0x00000000, 0x80040131, 0x00000004, 0x50007144, 0x00c40000,
+};
+
 /* ── Helper: convert float to uint32_t (bit-exact) ─────────────────── */
 /**
  * @brief Reinterpret a float as a uint32_t (type-punning helper).
@@ -376,560 +405,6 @@ static inline uint32_t f2u(float f)
  * @return Aligned value.
  */
 static inline uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
-
-/**
- * @brief Build a complete batch buffer for a PTL (Xe2) render operation
- *
- * Supports two modes:
- *   - RENDER_MODE_COPY: 1:1 copy of src_rect to dst at dst_rect.(x,y).
- *     dst_rect.(w,h) are ignored (derived from src_rect). Uses NEAREST sampling.
- *   - RENDER_MODE_TEXTURE: Texture-map src_rect onto dst_rect, which may be
- *     larger or smaller than src_rect (scaling). Uses BILINEAR sampling.
- *
- * @param batch      Caller-provided buffer, must be zeroed,
- *                   at least BATCH_STATE_SPLIT + state area bytes
- * @param batch_addr GPU virtual address of this batch buffer
- * @param mode       RENDER_MODE_COPY or RENDER_MODE_TEXTURE
- * @param src        Source surface descriptor
- * @param src_rect   Region of src to sample (normalized tex coords derived)
- * @param dst        Destination surface descriptor
- * @param dst_rect   Destination rectangle to render into
- * @return Total number of command dwords (before BATCH_STATE_SPLIT)
- */
-static BB_UNUSED uint32_t render_build_batch(uint32_t *batch, uint64_t batch_addr, enum render_mode mode,
-											 const struct render_surface *src, const struct render_rect *src_rect,
-											 const struct render_surface *dst, const struct render_rect *dst_rect)
-{
-	/* ── cmd = command pointer, st = state pointer ───────────── */
-	uint32_t ci = 0;									/* command index (dwords) */
-	uint32_t si = BATCH_STATE_SPLIT / sizeof(uint32_t); /* state index        */
-
-	/* Destination rectangle */
-	uint32_t dst_x = dst_rect->x;
-	uint32_t dst_y = dst_rect->y;
-	/* Copy mode: w/h come from src_rect; texture mode: w/h from dst_rect */
-	uint32_t dst_w = (mode == RENDER_MODE_COPY) ? src_rect->w : dst_rect->w;
-	uint32_t dst_h = (mode == RENDER_MODE_COPY) ? src_rect->h : dst_rect->h;
-
-	/* Normalized texture coordinates from src_rect */
-	float u_min = (float)src_rect->x / (float)src->width;
-	float u_max = (float)(src_rect->x + src_rect->w) / (float)src->width;
-	float v_min = (float)src_rect->y / (float)src->height;
-	float v_max = (float)(src_rect->y + src_rect->h) / (float)src->height;
-
-	/* ────────────────────────────────────────────────────────────
-	 *  STATE AREA  (bytes 2048 .. 8191)
-	 * ──────────────────────────────────────────────────────────── */
-
-	/* ---- Binding table (32-byte aligned, 32 bytes) ---- */
-	si = align_up(si, 32 / 4);
-	uint32_t binding_table_off = si * 4; /* byte offset */
-	uint32_t bt_idx = si;
-	si += 32 / 4; /* reserve 8 dwords (32 bytes) */
-
-	/* ---- DST surface state (64-byte aligned, 64 bytes = 16 dwords) ---- */
-	si = align_up(si, 64 / 4);
-	uint32_t dst_ss_off = si * 4;
-	{
-		uint32_t fmt = dst->format;
-		/* ss0: surface_type=SURFACE_2D, format, halign=1, valign=1, tiling */
-		batch[si + 0] = ((uint32_t)SURFACE_2D << 29) | (fmt << 18) | (1u << 16) | /* vertical_alignment = 1 */
-						(1u << 14) |											  /* horizontal_alignment = 1 */
-						((uint32_t)dst->tiling << 12);
-		/* ss1: mocs — Xe2 RSS DW1[28:24] */
-		batch[si + 1] = ((uint32_t)dst->mocs_index & 0x1fu) << 24;
-		/* ss2: width-1, height-1 */
-		batch[si + 2] = ((dst->height - 1) << 16) | (dst->width - 1);
-		/* ss3: pitch-1 (bytes) */
-		batch[si + 3] = dst->stride - 1;
-		/* ss5: mip_tail_start_lod = 0xf for Tile64 */
-		if (dst->tiling == TILEMODE_TILE64) {
-			batch[si + 5] = 0xfu << 8;
-		}
-		/* ss7: channel select R=4 G=5 B=6 A=7 */
-		batch[si + 7] = (4u << 25) | (5u << 22) | (6u << 19) | (7u << 16);
-		/* ss8/ss9: base address */
-		batch[si + 8] = (uint32_t)(dst->gpu_addr);
-		batch[si + 9] = (uint32_t)(dst->gpu_addr >> 32);
-		/* ss12: Xe3 UNIFIED_COMPRESSION_FORMAT (bits 3:0); ignored unless PAT COMP_EN=1.
-		 * Xe2 encodings differ — see the WARNING on the CMF_* defines. */
-		batch[si + 12] = dst->compression_format & 0xfu;
-	}
-	batch[bt_idx + 0] = dst_ss_off; /* binding_table[0] = dst */
-	si += 16;
-
-	/* ---- SRC surface state (64-byte aligned, 64 bytes = 16 dwords) ---- */
-	si = align_up(si, 64 / 4);
-	uint32_t src_ss_off = si * 4;
-	{
-		uint32_t fmt = src->format;
-		batch[si + 0] =
-			((uint32_t)SURFACE_2D << 29) | (fmt << 18) | (1u << 16) | (1u << 14) | ((uint32_t)src->tiling << 12);
-		batch[si + 1] = ((uint32_t)src->mocs_index & 0x1fu) << 24;
-		batch[si + 2] = ((src->height - 1) << 16) | (src->width - 1);
-		batch[si + 3] = src->stride - 1;
-		/* ss5: mip_tail_start_lod = 0xf for Tile64 */
-		if (src->tiling == TILEMODE_TILE64) {
-			batch[si + 5] = 0xfu << 8;
-		}
-		batch[si + 7] = (4u << 25) | (5u << 22) | (6u << 19) | (7u << 16);
-		batch[si + 8] = (uint32_t)(src->gpu_addr);
-		batch[si + 9] = (uint32_t)(src->gpu_addr >> 32);
-		batch[si + 12] = src->compression_format & 0xfu;
-	}
-	batch[bt_idx + 1] = src_ss_off; /* binding_table[1] = src */
-	si += 16;
-
-	/* ---- Sampler state (64-byte aligned, 16 bytes = 4 dwords) ---- */
-	si = align_up(si, 64 / 4);
-	uint32_t sampler_off = si * 4;
-	{
-		/* ss0: filter mode depends on render mode */
-		uint32_t filter = (mode == RENDER_MODE_TEXTURE) ? MAPFILTER_LINEAR : MAPFILTER_NEAREST;
-		batch[si + 0] = (filter << SAMPLER_SS0_MIN_FILTER_SHIFT) | (filter << SAMPLER_SS0_MAG_FILTER_SHIFT);
-		/* ss3: r/t/s wrap = CLAMP(2) */
-		batch[si + 3] = (TEXCOORDMODE_CLAMP << 0) | (TEXCOORDMODE_CLAMP << 3) | (TEXCOORDMODE_CLAMP << 6);
-	}
-	si += 4;
-
-	/* ---- PS kernel (64-byte aligned) ---- */
-	si = align_up(si, 64 / 4);
-	uint32_t kernel_off = si * 4;
-	memcpy(&batch[si], xe2_render_copy_kernel, sizeof(xe2_render_copy_kernel));
-	si += sizeof(xe2_render_copy_kernel) / 4;
-
-	/* ---- Vertex buffer data (8-byte aligned, 9 dwords) ---- */
-	si = align_up(si, 8 / 4);
-	uint32_t vb_off = si * 4;
-	{
-		/*
-		 * Tex coords map src_rect region, normalized by src dimensions.
-		 * Dst coords: from dst_rect.
-		 */
-
-		/* Vertex 0: bottom-right of dest rect, tex=(u_max, v_max) */
-		batch[si++] = (uint32_t)(int16_t)(dst_y + dst_h) << 16 | (uint32_t)(int16_t)(dst_x + dst_w);
-		batch[si++] = f2u(u_max);
-		batch[si++] = f2u(v_max);
-
-		/* Vertex 1: bottom-left of dest rect, tex=(u_min, v_max) */
-		batch[si++] = (uint32_t)(int16_t)(dst_y + dst_h) << 16 | (uint32_t)(int16_t)(dst_x);
-		batch[si++] = f2u(u_min);
-		batch[si++] = f2u(v_max);
-
-		/* Vertex 2: top-left of dest rect, tex=(u_min, v_min) */
-		batch[si++] = (uint32_t)(int16_t)(dst_y) << 16 | (uint32_t)(int16_t)(dst_x);
-		batch[si++] = f2u(u_min);
-		batch[si++] = f2u(v_min);
-	}
-
-	/* ---- CC state (64-byte aligned, 6 dwords = 24 bytes) ---- */
-	si = align_up(si, 64 / 4);
-	uint32_t cc_state_off = si * 4;
-	si += 6; /* gen6_color_calc_state: all zeros */
-
-	/* ---- Blend state (64-byte aligned, 33 dwords = 132 bytes) ---- */
-	si = align_up(si, 64 / 4);
-	uint32_t blend_state_off = si * 4;
-	{
-		/* bs0 = 0 (already zeroed) */
-		/* bs[0..15]: 2 dwords each */
-		for (int i = 0; i < 16; i++) {
-			uint32_t bs_dw0 = 0;
-			/* source_blend_factor[26:30] = BLENDFACTOR_ONE */
-			bs_dw0 |= (uint32_t)BLENDFACTOR_ONE << 26;
-			/* dest_blend_factor[21:25] = BLENDFACTOR_ZERO */
-			bs_dw0 |= (uint32_t)BLENDFACTOR_ZERO << 21;
-			/* color_blend_func[18:20] = ADD = 0 */
-			/* color_buffer_blend[31] = 0 */
-			batch[si + 1 + i * 2 + 0] = bs_dw0;
-
-			uint32_t bs_dw1 = 0;
-			/* pre_blend_color_clamp[1] = 1 */
-			bs_dw1 |= (1u << 1);
-			batch[si + 1 + i * 2 + 1] = bs_dw1;
-		}
-	}
-	si += 33;
-
-	/* ---- CC viewport (32-byte aligned, 2 dwords = 8 bytes) ---- */
-	si = align_up(si, 32 / 4);
-	uint32_t cc_viewport_off = si * 4;
-	batch[si + 0] = f2u(-1.0e35f); /* min_depth */
-	batch[si + 1] = f2u(1.0e35f);  /* max_depth */
-	si += 2;
-
-	/* ---- SF/clip viewport (64-byte aligned, 16 dwords = 64 bytes) ---- */
-	si = align_up(si, 64 / 4);
-	uint32_t sf_clip_viewport_off = si * 4;
-	{
-		/* viewport m00..m32 = 0, pad0 = 0 (8 dwords) */
-		/* guardband: xmin=0, xmax=1.0, ymin=0, ymax=1.0 */
-		batch[si + 8 + 0] = f2u(0.0f); /* xmin */
-		batch[si + 8 + 1] = f2u(1.0f); /* xmax */
-		batch[si + 8 + 2] = f2u(0.0f); /* ymin */
-		batch[si + 8 + 3] = f2u(1.0f); /* ymax */
-									   /* pad1: 4 floats = 0 */
-	}
-	si += 16;
-
-	/* ---- Scissor rect (64-byte aligned, 2 dwords = 8 bytes) ---- */
-	si = align_up(si, 64 / 4);
-	uint32_t scissor_off = si * 4;
-	/* All zeros = no scissor */
-	si += 2;
-
-	/* ────────────────────────────────────────────────────────────
-	 *  COMMAND AREA  (bytes 0 .. 2047)
-	 * ──────────────────────────────────────────────────────────── */
-
-	/* 1. Pipeline select ---------------------------------------- */
-	batch[ci++] = G4X_PIPELINE_SELECT | PIPELINE_SELECT_3D | GEN9_PIPELINE_SELECTION_MASK;
-
-	/* 2. State SIP ---------------------------------------------- */
-	batch[ci++] = GEN4_STATE_SIP | (3 - 2);
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	/* 3. Push constants ----------------------------------------- */
-	batch[ci++] = GEN7_3DSTATE_PUSH_CONSTANT_ALLOC_VS;
-	batch[ci++] = 0;
-	batch[ci++] = GEN8_3DSTATE_PUSH_CONSTANT_ALLOC_HS;
-	batch[ci++] = 0;
-	batch[ci++] = GEN8_3DSTATE_PUSH_CONSTANT_ALLOC_DS;
-	batch[ci++] = 0;
-	batch[ci++] = GEN8_3DSTATE_PUSH_CONSTANT_ALLOC_GS;
-	batch[ci++] = 0;
-	batch[ci++] = GEN7_3DSTATE_PUSH_CONSTANT_ALLOC_PS;
-	batch[ci++] = 0;
-
-	/* 4. STATE_BASE_ADDRESS (gen>=20 path: DWL=20, total 22) --- */
-	batch[ci++] = GEN4_STATE_BASE_ADDRESS | 20;
-	/* general base */
-	batch[ci++] = BASE_ADDRESS_MODIFY;
-	batch[ci++] = 0;
-	/* stateless data port */
-	batch[ci++] = BASE_ADDRESS_MODIFY;
-	/* surface state base = batch address */
-	batch[ci++] = (uint32_t)(batch_addr) | BASE_ADDRESS_MODIFY;
-	batch[ci++] = (uint32_t)(batch_addr >> 32);
-	/* dynamic state base = batch address */
-	batch[ci++] = (uint32_t)(batch_addr) | BASE_ADDRESS_MODIFY;
-	batch[ci++] = (uint32_t)(batch_addr >> 32);
-	/* indirect object */
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	/* instruction base = batch address */
-	batch[ci++] = (uint32_t)(batch_addr) | BASE_ADDRESS_MODIFY;
-	batch[ci++] = (uint32_t)(batch_addr >> 32);
-	/* general state buffer size */
-	batch[ci++] = 0xfffff000 | 1;
-	/* dynamic state buffer size */
-	batch[ci++] = (1u << 12) | 1;
-	/* indirect object buffer size */
-	batch[ci++] = 0xfffff000 | 1;
-	/* instruction buffer size */
-	batch[ci++] = (1u << 12) | 1;
-	/* bindless surface state base (3 dwords) */
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	/* bindless sampler base (3 dwords, gen>=20 only) */
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	/* 5. Binding table pool alloc ------------------------------- */
-	batch[ci++] = GEN4_3DSTATE_BINDING_TABLE_POOL_ALLOC | 2;
-	batch[ci++] = (uint32_t)(batch_addr);
-	batch[ci++] = (uint32_t)(batch_addr >> 32);
-	batch[ci++] = 1u << 12;
-
-	/* 6. Viewport state pointers -------------------------------- */
-	batch[ci++] = GEN7_3DSTATE_VIEWPORT_STATE_POINTERS_CC;
-	batch[ci++] = cc_viewport_off;
-	batch[ci++] = GEN8_3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP;
-	batch[ci++] = sf_clip_viewport_off;
-
-	/* 7. URB ----------------------------------------------------- */
-	{
-		uint32_t vs_entries = 64;
-		uint32_t vs_size = 2;
-		uint32_t vs_start = 4;
-
-		batch[ci++] = GEN7_3DSTATE_URB_VS;
-		batch[ci++] = vs_entries | ((vs_size - 1) << 16) | (vs_start << 25);
-		batch[ci++] = GEN7_3DSTATE_URB_GS;
-		batch[ci++] = vs_start << 25;
-		batch[ci++] = GEN7_3DSTATE_URB_HS;
-		batch[ci++] = vs_start << 25;
-		batch[ci++] = GEN7_3DSTATE_URB_DS;
-		batch[ci++] = vs_start << 25;
-	}
-
-	/* 8. CC (blend + cc state pointers) ------------------------- */
-	batch[ci++] = GEN7_3DSTATE_BLEND_STATE_POINTERS;
-	batch[ci++] = blend_state_off | 1;
-	batch[ci++] = GEN6_3DSTATE_CC_STATE_POINTERS;
-	batch[ci++] = cc_state_off | 1;
-
-	/* 9. Multisample -------------------------------------------- */
-	batch[ci++] = GEN8_3DSTATE_MULTISAMPLE;
-	batch[ci++] = 0;
-	batch[ci++] = GEN6_3DSTATE_SAMPLE_MASK;
-	batch[ci++] = 1;
-
-	/* 10. Null state -------------------------------------------- */
-	/* WM_HZ_OP (gen>=20: 6 dwords) */
-	batch[ci++] = GEN8_3DSTATE_WM_HZ_OP | (6 - 2);
-	batch[ci++] = 0; /* extra dword for gen>=20 */
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	/* HS (constant + state + binding + sampler) */
-	batch[ci++] = GEN7_3DSTATE_CONSTANT_HS | (11 - 2);
-	for (int i = 0; i < 10; i++) {
-		batch[ci++] = 0;
-	}
-
-	batch[ci++] = GEN7_3DSTATE_HS | (9 - 2);
-	for (int i = 0; i < 8; i++) {
-		batch[ci++] = 0;
-	}
-
-	batch[ci++] = GEN7_3DSTATE_BINDING_TABLE_POINTERS_HS;
-	batch[ci++] = 0;
-	batch[ci++] = GEN8_3DSTATE_SAMPLER_STATE_POINTERS_HS;
-	batch[ci++] = 0;
-
-	/* TE */
-	batch[ci++] = GEN7_3DSTATE_TE | (4 - 2);
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	/* GS (constant + state + binding + sampler) */
-	batch[ci++] = GEN6_3DSTATE_CONSTANT_GS | (11 - 2);
-	for (int i = 0; i < 10; i++) {
-		batch[ci++] = 0;
-	}
-
-	batch[ci++] = GEN6_3DSTATE_GS | (10 - 2);
-	for (int i = 0; i < 9; i++) {
-		batch[ci++] = 0;
-	}
-
-	batch[ci++] = GEN7_3DSTATE_BINDING_TABLE_POINTERS_GS;
-	batch[ci++] = 0;
-	batch[ci++] = GEN7_3DSTATE_SAMPLER_STATE_POINTERS_GS;
-	batch[ci++] = 0;
-
-	/* DS (constant + state + binding + sampler) */
-	batch[ci++] = GEN7_3DSTATE_CONSTANT_DS | (11 - 2);
-	for (int i = 0; i < 10; i++) {
-		batch[ci++] = 0;
-	}
-
-	batch[ci++] = GEN7_3DSTATE_DS | (11 - 2);
-	for (int i = 0; i < 10; i++) {
-		batch[ci++] = 0;
-	}
-
-	batch[ci++] = GEN7_3DSTATE_BINDING_TABLE_POINTERS_DS;
-	batch[ci++] = 0;
-	batch[ci++] = GEN8_3DSTATE_SAMPLER_STATE_POINTERS_DS;
-	batch[ci++] = 0;
-
-	/* VS (constant + binding + sampler + state) */
-	batch[ci++] = GEN6_3DSTATE_CONSTANT_VS | (11 - 2);
-	for (int i = 0; i < 10; i++) {
-		batch[ci++] = 0;
-	}
-
-	batch[ci++] = GEN7_3DSTATE_BINDING_TABLE_POINTERS_VS;
-	batch[ci++] = 0;
-	batch[ci++] = GEN7_3DSTATE_SAMPLER_STATE_POINTERS_VS;
-	batch[ci++] = 0;
-
-	batch[ci++] = GEN6_3DSTATE_VS | (9 - 2);
-	for (int i = 0; i < 8; i++) {
-		batch[ci++] = 0;
-	}
-
-	/* 11. Streamout ---------------------------------------------- */
-	batch[ci++] = GEN7_3DSTATE_STREAMOUT | (5 - 2);
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	/* 12. Clip --------------------------------------------------- */
-	batch[ci++] = GEN6_3DSTATE_CLIP | (4 - 2);
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	/* 13. SF (SBE + SBE_SWIZ + RASTER + SF) --------------------- */
-	batch[ci++] = GEN7_3DSTATE_SBE | (6 - 2);
-	batch[ci++] = (1u << GEN7_SBE_NUM_OUTPUTS_SHIFT) | GEN8_SBE_FORCE_URB_ENTRY_READ_LENGTH |
-				  GEN8_SBE_FORCE_URB_ENTRY_READ_OFFSET | (1u << GEN7_SBE_URB_ENTRY_READ_LENGTH_SHIFT) |
-				  (1u << GEN8_SBE_URB_ENTRY_READ_OFFSET_SHIFT);
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = GEN9_SBE_ACTIVE_COMPONENT_XYZW;
-	batch[ci++] = 0;
-
-	batch[ci++] = GEN8_3DSTATE_SBE_SWIZ | (11 - 2);
-	for (int i = 0; i < 10; i++) {
-		batch[ci++] = 0;
-	}
-
-	batch[ci++] = GEN8_3DSTATE_RASTER | (5 - 2);
-	batch[ci++] = GEN8_RASTER_FRONT_WINDING_CCW | GEN8_RASTER_CULL_NONE;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	batch[ci++] = GEN6_3DSTATE_SF | (4 - 2);
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	/* 14. PS state ---------------------------------------------- */
-	/* WM */
-	batch[ci++] = GEN6_3DSTATE_WM | (2 - 2);
-	batch[ci++] = GEN8_3DSTATE_PS_PERSPECTIVE_PIXEL_BARYCENTRIC;
-
-	/* CONSTANT_PS */
-	batch[ci++] = GEN6_3DSTATE_CONSTANT_PS | (11 - 2);
-	for (int i = 0; i < 10; i++) {
-		batch[ci++] = 0;
-	}
-
-	/* PS (12 dwords) */
-	batch[ci++] = GEN7_3DSTATE_PS | (12 - 2);
-	batch[ci++] = kernel_off | 1; /* kernel offset | Xe2 flag */
-	batch[ci++] = 0;			  /* kernel hi */
-	batch[ci++] = (1u << GEN6_3DSTATE_WM_SAMPLER_COUNT_SHIFT) | (2u << GEN6_3DSTATE_WM_BINDING_TABLE_ENTRY_COUNT_SHIFT);
-	batch[ci++] = 0; /* scratch */
-	batch[ci++] = 0; /* scratch hi */
-	batch[ci++] = (62u << GEN8_3DSTATE_PS_MAX_THREADS_SHIFT) | GEN6_3DSTATE_WM_16_DISPATCH_ENABLE;
-	batch[ci++] = (6u << GEN6_3DSTATE_WM_DISPATCH_START_GRF_0_SHIFT) |
-				  ((uint32_t)GENXE_KERNEL0_POLY_PACK16_FIXED << GENXE_KERNEL0_PACKING_POLICY);
-	batch[ci++] = 0; /* kernel 1 */
-	batch[ci++] = 0; /* kernel 1 hi */
-	batch[ci++] = 0; /* kernel 2 */
-	batch[ci++] = 0; /* kernel 2 hi */
-
-	/* PS_BLEND */
-	batch[ci++] = GEN8_3DSTATE_PS_BLEND | (2 - 2);
-	batch[ci++] = GEN8_PS_BLEND_HAS_WRITEABLE_RT;
-
-	/* PS_EXTRA */
-	batch[ci++] = GEN8_3DSTATE_PS_EXTRA | (2 - 2);
-	batch[ci++] = GEN8_PSX_PIXEL_SHADER_VALID | GEN8_PSX_ATTRIBUTE_ENABLE;
-
-	/* 15. Binding table / sampler pointers for PS --------------- */
-	batch[ci++] = GEN7_3DSTATE_BINDING_TABLE_POINTERS_PS;
-	batch[ci++] = binding_table_off;
-
-	batch[ci++] = GEN7_3DSTATE_SAMPLER_STATE_POINTERS_PS;
-	batch[ci++] = sampler_off;
-
-	/* 16. Scissor ------------------------------------------------ */
-	batch[ci++] = GEN8_3DSTATE_SCISSOR_STATE_POINTERS;
-	batch[ci++] = scissor_off;
-
-	/* 17. Depth / stencil ---------------------------------------- */
-	/* WM_DEPTH_STENCIL */
-	batch[ci++] = GEN8_3DSTATE_WM_DEPTH_STENCIL | (4 - 2);
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	/* DEPTH_BUFFER (HAS_4TILE: 10 dwords) */
-	batch[ci++] = GEN7_3DSTATE_DEPTH_BUFFER | (10 - 2);
-	for (int i = 0; i < 9; i++) {
-		batch[ci++] = 0;
-	}
-
-	/* HIER_DEPTH_BUFFER (5 dwords) */
-	batch[ci++] = GEN8_3DSTATE_HIER_DEPTH_BUFFER | (5 - 2);
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	/* STENCIL_BUFFER (5 dwords) */
-	batch[ci++] = GEN8_3DSTATE_STENCIL_BUFFER | (5 - 2);
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	/* gen>=20: no CLEAR_PARAMS */
-
-	/* 18. Drawing rectangle (Xe2 fast) -------------------------- */
-	batch[ci++] = GENXE2_3DSTATE_DRAWING_RECTANGLE_FAST | (4 - 2);
-	batch[ci++] = 0;
-	batch[ci++] = ((dst->height - 1) << 16) | (dst->width - 1);
-	batch[ci++] = 0;
-
-	/* 19. Vertex buffer ----------------------------------------- */
-	batch[ci++] = GEN4_3DSTATE_VERTEX_BUFFERS | (1 + 4 * 1 - 2);
-	batch[ci++] = GEN8_VB0_BUFFER_ADDR_MOD_EN | (VERTEX_SIZE << VB0_BUFFER_PITCH_SHIFT);
-	/* VB address = batch_addr + vb_off */
-	batch[ci++] = (uint32_t)(batch_addr + vb_off);
-	batch[ci++] = (uint32_t)((batch_addr + vb_off) >> 32);
-	batch[ci++] = 3 * VERTEX_SIZE; /* buffer size */
-
-	/* 20. Vertex elements --------------------------------------- */
-	batch[ci++] = GEN4_3DSTATE_VERTEX_ELEMENTS | (3 * 2 + 1 - 2);
-	/* Element 0: VUE header (store 0,0,0,0) */
-	batch[ci++] = GEN6_VE0_VALID | (SURFACEFORMAT_R32G32B32A32_FLOAT << VE0_FORMAT_SHIFT);
-	batch[ci++] =
-		(GEN4_VFCOMPONENT_STORE_0 << VE1_VFCOMPONENT_0_SHIFT) | (GEN4_VFCOMPONENT_STORE_0 << VE1_VFCOMPONENT_1_SHIFT) |
-		(GEN4_VFCOMPONENT_STORE_0 << VE1_VFCOMPONENT_2_SHIFT) | (GEN4_VFCOMPONENT_STORE_0 << VE1_VFCOMPONENT_3_SHIFT);
-	/* Element 1: destination (R16G16_SSCALED at offset 0) */
-	batch[ci++] = GEN6_VE0_VALID | (SURFACEFORMAT_R16G16_SSCALED << VE0_FORMAT_SHIFT) | (0 << VE0_OFFSET_SHIFT);
-	batch[ci++] = (GEN4_VFCOMPONENT_STORE_SRC << VE1_VFCOMPONENT_0_SHIFT) |
-				  (GEN4_VFCOMPONENT_STORE_SRC << VE1_VFCOMPONENT_1_SHIFT) |
-				  (GEN4_VFCOMPONENT_STORE_0 << VE1_VFCOMPONENT_2_SHIFT) |
-				  (GEN4_VFCOMPONENT_STORE_1_FLT << VE1_VFCOMPONENT_3_SHIFT);
-	/* Element 2: tex coord (R32G32_FLOAT at offset 4) */
-	batch[ci++] = GEN6_VE0_VALID | (SURFACEFORMAT_R32G32_FLOAT << VE0_FORMAT_SHIFT) | (4 << VE0_OFFSET_SHIFT);
-	batch[ci++] = (GEN4_VFCOMPONENT_STORE_SRC << VE1_VFCOMPONENT_0_SHIFT) |
-				  (GEN4_VFCOMPONENT_STORE_SRC << VE1_VFCOMPONENT_1_SHIFT) |
-				  (GEN4_VFCOMPONENT_STORE_0 << VE1_VFCOMPONENT_2_SHIFT) |
-				  (GEN4_VFCOMPONENT_STORE_1_FLT << VE1_VFCOMPONENT_3_SHIFT);
-
-	/* 21. VF topology ------------------------------------------- */
-	batch[ci++] = GEN8_3DSTATE_VF_TOPOLOGY;
-	batch[ci++] = _3DPRIM_RECTLIST;
-
-	/* 22. Primitive --------------------------------------------- */
-	batch[ci++] = GEN8_3DSTATE_VF | (2 - 2);
-	batch[ci++] = 0;
-
-	batch[ci++] = GEN8_3DSTATE_VF_INSTANCING | (3 - 2);
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	batch[ci++] = GEN4_3DPRIMITIVE | (7 - 2);
-	batch[ci++] = 0;
-	batch[ci++] = 3; /* vertex count */
-	batch[ci++] = 0;
-	batch[ci++] = 1; /* instance count */
-	batch[ci++] = 0;
-	batch[ci++] = 0;
-
-	/* 23. Batch buffer end -------------------------------------- */
-	batch[ci++] = MI_BATCH_BUFFER_END;
-
-	return ci;
-}
 
 /* ══════════════════════════════════════════════════════════════════════
  *  3D PRIMITIVE BUILDER — build_primitive_start / build_primitive /
@@ -989,6 +464,21 @@ static const uint32_t ps_solid_color_kernel[] = {
 	0x80100061, 0x0e054220, 0x00000000, 0x00000000, /* mov r14 = 0.0 (B) */
 	0x80100061, 0x0f054220, 0x00000000, 0x3F800000, /* mov r15 = 1.0 (A) */
 	0x8010c031, 0x00000004, 0x58000c24, 0x00c40000, /* send.rc r12 EOT   */
+};
+
+/* ── Gen12 (TGL) solid-color pixel shader ───────────────────────────── */
+/* Same layout/size as ps_solid_color_kernel (20 dwords, RGBA immediates at
+ * dwords 3/7/11/15 for build_primitive_color() to patch).  Derived from the
+ * proven gen12_render_copy RT-write tail (payload r113/r115/r117/r119 ->
+ * send.rc EOT, IGT ps/gen12_render_copy.asm) with the four source MOVs changed
+ * to SIMD16 float immediates: Gen12 immediate-source = DW1 bit14 set, DW2=0,
+ * DW3=imm (encoding taken from gen12_gpgpu_kernel). */
+static const uint32_t gen12_ps_solid_color_kernel[] = {
+	0x00040061, 0x71054aa0, 0x00000000, 0x3F800000, /* mov (16) r113 = 1.0 (R) [dword 3]  */
+	0x00040061, 0x73054aa0, 0x00000000, 0x00000000, /* mov (16) r115 = 0.0 (G) [dword 7]  */
+	0x00040061, 0x75054aa0, 0x00000000, 0x00000000, /* mov (16) r117 = 0.0 (B) [dword 11] */
+	0x00040061, 0x77054aa0, 0x00000000, 0x3F800000, /* mov (16) r119 = 1.0 (A) [dword 15] */
+	0x80040131, 0x00000004, 0x50007144, 0x00c40000, /* send.rc r113 EOT (Render Target Write) */
 };
 
 /* ── Fill mode constants ──────────────────────────────────────────── */
@@ -1125,6 +615,8 @@ static BB_UNUSED int build_primitive_start(struct primitive_ctx *ctx, uint32_t *
 		batch[s + 3] = fb_stride - 1;
 		if (fb_tiling == TILEMODE_TILE64) {
 			batch[s + 5] = 0xfu << 8;
+		} else if (g_bb_gen12) {
+			batch[s + 5] = 1u << 8; /* Gen12: MipTailStartLOD = 1 (IGT) */
 		}
 		batch[s + 7] = (4u << 25) | (5u << 22) | (6u << 19) | (7u << 16);
 		batch[s + 8] = (uint32_t)(fb_gpu);
@@ -1132,12 +624,13 @@ static BB_UNUSED int build_primitive_start(struct primitive_ctx *ctx, uint32_t *
 	}
 	batch[bt_si + 0] = dst_ss_off;
 
-	/* PS kernel (64-byte aligned) */
+	/* PS kernel (64-byte aligned) — platform-specific EU ISA (same size) */
 	uint32_t kernel_off = prim_alloc_top(ctx, sizeof(ps_solid_color_kernel) / 4, 64);
 	if (kernel_off == (uint32_t)-1) {
 		return -1;
 	}
-	memcpy(&batch[ctx->si], ps_solid_color_kernel, sizeof(ps_solid_color_kernel));
+	memcpy(&batch[ctx->si], g_bb_gen12 ? gen12_ps_solid_color_kernel : ps_solid_color_kernel,
+		   sizeof(ps_solid_color_kernel));
 	ctx->kernel_si = ctx->si; /* save for color patching */
 
 	/* CC state (64-byte aligned, 6 dwords) */
@@ -1295,9 +788,9 @@ static BB_UNUSED int build_primitive_start(struct primitive_ctx *ctx, uint32_t *
 	OUT(GEN6_3DSTATE_SAMPLE_MASK);
 	OUT(1);
 
-	/* 10. WM_HZ_OP (6 dw) */
-	OUT(GEN8_3DSTATE_WM_HZ_OP | (6 - 2));
-	for (i = 0; i < 5; i++) {
+	/* 10. WM_HZ_OP (Gen12: 5 DW, Xe2: 6 DW) */
+	OUT(GEN8_3DSTATE_WM_HZ_OP | (g_bb_gen12 ? (5 - 2) : (6 - 2)));
+	for (i = 0; i < (g_bb_gen12 ? 4 : 5); i++) {
 		OUT(0);
 	}
 
@@ -1416,14 +909,15 @@ static BB_UNUSED int build_primitive_start(struct primitive_ctx *ctx, uint32_t *
 
 	/* PS (12 dwords) — solid color: 0 samplers, 1 BT entry */
 	OUT(GEN7_3DSTATE_PS | (12 - 2));
-	OUT(kernel_off | 1);
+	OUT(g_bb_gen12 ? kernel_off : (kernel_off | 1));
 	OUT(0);
 	OUT(1u << GEN6_3DSTATE_WM_BINDING_TABLE_ENTRY_COUNT_SHIFT);
 	OUT(0);
 	OUT(0);
 	OUT((62u << GEN8_3DSTATE_PS_MAX_THREADS_SHIFT) | GEN6_3DSTATE_WM_16_DISPATCH_ENABLE);
+	/* Xe2 adds a packing-policy field in DW7; Gen12 has only dispatch GRF start. */
 	OUT((6u << GEN6_3DSTATE_WM_DISPATCH_START_GRF_0_SHIFT) |
-		((uint32_t)GENXE_KERNEL0_POLY_PACK16_FIXED << GENXE_KERNEL0_PACKING_POLICY));
+		(g_bb_gen12 ? 0u : ((uint32_t)GENXE_KERNEL0_POLY_PACK16_FIXED << GENXE_KERNEL0_PACKING_POLICY)));
 	OUT(0);
 	OUT(0);
 	OUT(0);
@@ -1451,8 +945,8 @@ static BB_UNUSED int build_primitive_start(struct primitive_ctx *ctx, uint32_t *
 	OUT(0);
 	OUT(0);
 
-	OUT(GEN7_3DSTATE_DEPTH_BUFFER | (10 - 2));
-	for (i = 0; i < 9; i++) {
+	OUT(GEN7_3DSTATE_DEPTH_BUFFER | (g_bb_gen12 ? (8 - 2) : (10 - 2)));
+	for (i = 0; i < (g_bb_gen12 ? 7 : 9); i++) {
 		OUT(0);
 	}
 	OUT(GEN8_3DSTATE_HIER_DEPTH_BUFFER | (5 - 2));
@@ -1464,8 +958,8 @@ static BB_UNUSED int build_primitive_start(struct primitive_ctx *ctx, uint32_t *
 		OUT(0);
 	}
 
-	/* 18. Drawing rectangle */
-	OUT(GENXE2_3DSTATE_DRAWING_RECTANGLE_FAST | (4 - 2));
+	/* 18. Drawing rectangle (Gen12: regular, Xe2: fast) */
+	OUT((g_bb_gen12 ? GEN6_3DSTATE_DRAWING_RECTANGLE : GENXE2_3DSTATE_DRAWING_RECTANGLE_FAST) | (4 - 2));
 	OUT(0);
 	OUT(((fb_h - 1) << 16) | (fb_w - 1));
 	OUT(0);
@@ -1543,7 +1037,8 @@ static BB_UNUSED int build_primitive_color(struct primitive_ctx *ctx, float r, f
 			return -1;
 		}
 
-		memcpy(&batch[ctx->si], ps_solid_color_kernel, sizeof(ps_solid_color_kernel));
+		memcpy(&batch[ctx->si], g_bb_gen12 ? gen12_ps_solid_color_kernel : ps_solid_color_kernel,
+			   sizeof(ps_solid_color_kernel));
 		ctx->kernel_si = ctx->si;
 	}
 
@@ -1571,14 +1066,14 @@ static BB_UNUSED int build_primitive_color(struct primitive_ctx *ctx, float r, f
 		batch[ci++] = (v);                                                                                             \
 	} while (0)
 	OUT(GEN7_3DSTATE_PS | (12 - 2));
-	OUT(kernel_off | 1); /* kernel offset | Xe2 flag */
+	OUT(g_bb_gen12 ? kernel_off : (kernel_off | 1)); /* Xe2 sets bit0 */
 	OUT(0);
 	OUT(1u << GEN6_3DSTATE_WM_BINDING_TABLE_ENTRY_COUNT_SHIFT);
 	OUT(0);
 	OUT(0);
 	OUT((62u << GEN8_3DSTATE_PS_MAX_THREADS_SHIFT) | GEN6_3DSTATE_WM_16_DISPATCH_ENABLE);
 	OUT((6u << GEN6_3DSTATE_WM_DISPATCH_START_GRF_0_SHIFT) |
-		((uint32_t)GENXE_KERNEL0_POLY_PACK16_FIXED << GENXE_KERNEL0_PACKING_POLICY));
+		(g_bb_gen12 ? 0u : ((uint32_t)GENXE_KERNEL0_POLY_PACK16_FIXED << GENXE_KERNEL0_PACKING_POLICY)));
 	OUT(0);
 	OUT(0);
 	OUT(0);
@@ -1884,6 +1379,8 @@ static BB_UNUSED int build_blit_start(struct blit_ctx *ctx, uint32_t *batch, uin
 		batch[s + 3] = dst->stride - 1;
 		if (dst->tiling == TILEMODE_TILE64) {
 			batch[s + 5] = 0xfu << 8;
+		} else if (g_bb_gen12) {
+			batch[s + 5] = 1u << 8; /* Gen12: MipTailStartLOD = 1 (IGT) */
 		}
 		batch[s + 7] = (4u << 25) | (5u << 22) | (6u << 19) | (7u << 16);
 		batch[s + 8] = (uint32_t)(dst->gpu_addr);
@@ -1892,12 +1389,15 @@ static BB_UNUSED int build_blit_start(struct blit_ctx *ctx, uint32_t *batch, uin
 	}
 	ctx->dst_ss_off = dst_ss_off;
 
-	/* PS kernel (64-byte aligned) */
-	uint32_t kernel_off = blit_alloc_top(ctx, sizeof(xe2_render_copy_kernel) / 4, 64);
+	/* PS kernel (64-byte aligned) — platform-specific EU ISA */
+	const uint32_t *ps_kernel = g_bb_gen12 ? gen12_render_copy_kernel : xe2_render_copy_kernel;
+	uint32_t ps_kernel_bytes =
+		g_bb_gen12 ? (uint32_t)sizeof(gen12_render_copy_kernel) : (uint32_t)sizeof(xe2_render_copy_kernel);
+	uint32_t kernel_off = blit_alloc_top(ctx, ps_kernel_bytes / 4, 64);
 	if (kernel_off == (uint32_t)-1) {
 		return -1;
 	}
-	memcpy(&batch[ctx->si], xe2_render_copy_kernel, sizeof(xe2_render_copy_kernel));
+	memcpy(&batch[ctx->si], ps_kernel, ps_kernel_bytes);
 
 	/* Sampler state — LINEAR (64-byte aligned, 4 dwords) */
 	uint32_t linear_sampler_off = blit_alloc_top(ctx, 4, 64);
@@ -2069,9 +1569,9 @@ static BB_UNUSED int build_blit_start(struct blit_ctx *ctx, uint32_t *batch, uin
 	OUT(GEN6_3DSTATE_SAMPLE_MASK);
 	OUT(1);
 
-	/* 10. WM_HZ_OP (6 dw) */
-	OUT(GEN8_3DSTATE_WM_HZ_OP | (6 - 2));
-	for (i = 0; i < 5; i++) {
+	/* 10. WM_HZ_OP (Gen12: 5 DW, Xe2: 6 DW) */
+	OUT(GEN8_3DSTATE_WM_HZ_OP | (g_bb_gen12 ? (5 - 2) : (6 - 2)));
+	for (i = 0; i < (g_bb_gen12 ? 4 : 5); i++) {
 		OUT(0);
 	}
 
@@ -2186,14 +1686,15 @@ static BB_UNUSED int build_blit_start(struct blit_ctx *ctx, uint32_t *batch, uin
 
 	/* PS (12 dwords) — sampler kernel: 1 sampler, 2 BT entries */
 	OUT(GEN7_3DSTATE_PS | (12 - 2));
-	OUT(kernel_off | 1);
+	OUT(g_bb_gen12 ? kernel_off : (kernel_off | 1));
 	OUT(0);
 	OUT((1u << GEN6_3DSTATE_WM_SAMPLER_COUNT_SHIFT) | (2u << GEN6_3DSTATE_WM_BINDING_TABLE_ENTRY_COUNT_SHIFT));
 	OUT(0);
 	OUT(0);
 	OUT((62u << GEN8_3DSTATE_PS_MAX_THREADS_SHIFT) | GEN6_3DSTATE_WM_16_DISPATCH_ENABLE);
+	/* Xe2 adds a packing-policy field in DW7; Gen12 has only dispatch GRF start. */
 	OUT((6u << GEN6_3DSTATE_WM_DISPATCH_START_GRF_0_SHIFT) |
-		((uint32_t)GENXE_KERNEL0_POLY_PACK16_FIXED << GENXE_KERNEL0_PACKING_POLICY));
+		(g_bb_gen12 ? 0u : ((uint32_t)GENXE_KERNEL0_POLY_PACK16_FIXED << GENXE_KERNEL0_PACKING_POLICY)));
 	OUT(0);
 	OUT(0);
 	OUT(0);
@@ -2224,8 +1725,8 @@ static BB_UNUSED int build_blit_start(struct blit_ctx *ctx, uint32_t *batch, uin
 	OUT(0);
 	OUT(0);
 
-	OUT(GEN7_3DSTATE_DEPTH_BUFFER | (10 - 2));
-	for (i = 0; i < 9; i++) {
+	OUT(GEN7_3DSTATE_DEPTH_BUFFER | (g_bb_gen12 ? (8 - 2) : (10 - 2)));
+	for (i = 0; i < (g_bb_gen12 ? 7 : 9); i++) {
 		OUT(0);
 	}
 	OUT(GEN8_3DSTATE_HIER_DEPTH_BUFFER | (5 - 2));
@@ -2237,8 +1738,8 @@ static BB_UNUSED int build_blit_start(struct blit_ctx *ctx, uint32_t *batch, uin
 		OUT(0);
 	}
 
-	/* 18. Drawing rectangle */
-	OUT(GENXE2_3DSTATE_DRAWING_RECTANGLE_FAST | (4 - 2));
+	/* 18. Drawing rectangle (Gen12: regular, Xe2: fast) */
+	OUT((g_bb_gen12 ? GEN6_3DSTATE_DRAWING_RECTANGLE : GENXE2_3DSTATE_DRAWING_RECTANGLE_FAST) | (4 - 2));
 	OUT(0);
 	OUT(((dst->height - 1) << 16) | (dst->width - 1));
 	OUT(0);
@@ -2338,6 +1839,8 @@ static BB_UNUSED int build_blit(struct blit_ctx *ctx, const struct blit_op *op)
 		batch[s + 3] = src->stride - 1;
 		if (src->tiling == TILEMODE_TILE64) {
 			batch[s + 5] = 0xfu << 8;
+		} else if (g_bb_gen12) {
+			batch[s + 5] = 1u << 8; /* Gen12: MipTailStartLOD = 1 (IGT) */
 		}
 		batch[s + 7] = (4u << 25) | (5u << 22) | (6u << 19) | (7u << 16);
 		batch[s + 8] = (uint32_t)(src->gpu_addr);
@@ -2516,8 +2019,11 @@ static BB_UNUSED int build_blit_end(struct blit_ctx *ctx)
 #define XY_FAST_COPY_BLT_DEPTH_32 (3u << 24)
 #define XY_FAST_COPY_BLT_MOCS(idx) ((uint32_t)(idx) << 20)
 
-/* Tiling type values for DW0 src_tiling/dst_tiling fields */
+/* Tiling type values for DW0 src_tiling/dst_tiling fields.
+ * Gen9-Gen12 (i915 intel_gpu_commands.h): LINEAR=0, XMAJOR=1, YMAJOR=2, TILE_64=3. */
 #define FAST_COPY_TILING_LINEAR 0
+#define FAST_COPY_TILING_XMAJOR 1
+#define FAST_COPY_TILING_YMAJOR 2
 #define FAST_COPY_TILING_TILE4 2
 #define FAST_COPY_TILING_TILE64 3
 
@@ -2564,8 +2070,13 @@ static BB_UNUSED uint32_t fast_copy_tiling_val(uint32_t tilemode)
 	switch (tilemode) {
 	case TILEMODE_TILE64:
 		return FAST_COPY_TILING_TILE64;
+	case TILEMODE_YMAJOR:
+		return FAST_COPY_TILING_YMAJOR; /* Gen12 Tile-Y (DW0 value 2) */
 	case TILEMODE_XMAJOR:
-		/* X-tiled surfaces are not supported by XY_FAST_COPY_BLT */
+		if (g_bb_gen12) {
+			return FAST_COPY_TILING_XMAJOR;
+		}
+		/* Xe2 XY_FAST_COPY_BLT does not support X-tiled surfaces */
 		fprintf(stderr, "ERROR: TILEMODE_XMAJOR not supported by fast copy\n");
 		return (uint32_t)-1;
 	default:
@@ -2654,10 +2165,13 @@ static BB_UNUSED int build_copy(struct copy_ctx *ctx, const struct copy_op *op)
 	uint32_t dst_pitch = dst_tl ? (dst->stride / 4) : dst->stride;
 	uint32_t src_pitch = src_tl ? (src->stride / 4) : src->stride;
 
-	/* DW1: type_y flags (mandatory on Xe2) + color depth + MOCS + dst pitch */
+	/* DW1: type_y flags (Xe2 Tile4 addressing; not present on Gen12) + color
+	 * depth + MOCS + dst pitch */
 	uint32_t dw1 = 0;
-	dw1 |= XY_FAST_COPY_BLT_D1_SRC_TYPE_Y; /* must be 1 on Xe2 */
-	dw1 |= XY_FAST_COPY_BLT_D1_DST_TYPE_Y; /* must be 1 on Xe2 */
+	if (!g_bb_gen12) {
+		dw1 |= XY_FAST_COPY_BLT_D1_SRC_TYPE_Y; /* Xe2 only */
+		dw1 |= XY_FAST_COPY_BLT_D1_DST_TYPE_Y; /* Xe2 only */
+	}
 	dw1 |= XY_FAST_COPY_BLT_DEPTH_32;	   /* 32 bpp */
 	dw1 |= XY_FAST_COPY_BLT_MOCS(dst->mocs_index);
 	dw1 |= dst_pitch; /* dst pitch (dwords for tiled) */
@@ -2913,6 +2427,53 @@ static BB_UNUSED int build_block_copy(struct copy_ctx *ctx, const struct block_c
 	/* DW21: src_mip_tail_start_lod = 0xf */
 	batch[ci++] = (0xfu << 8);
 
+	ctx->ci = ci;
+	return 0;
+}
+
+/**
+ * @brief Emit a BCS copy with the platform-appropriate command.
+ *
+ * Gen12 (TGL) has no flat-CCS, so it uses XY_FAST_COPY_BLT (compression fields
+ * ignored). Xe2+ uses the flat-CCS-capable XY_BLOCK_COPY_BLT.
+ *
+ * @return 0 on success, -1 on failure.
+ */
+static BB_UNUSED int build_bcs_copy(struct copy_ctx *ctx, const struct block_copy_op *op)
+{
+	if (g_bb_gen12) {
+		struct copy_op cop = {
+			.src = op->src,
+			.src_rect = op->src_rect,
+			.dst = op->dst,
+			.dst_rect = op->dst_rect,
+		};
+
+		return build_copy(ctx, &cop);
+	}
+	return build_block_copy(ctx, op);
+}
+
+/**
+ * @brief Emit the BCS copy-batch epilogue (flush + MI_BATCH_BUFFER_END).
+ *
+ * Gen12 uses a plain MI_FLUSH_DW; Xe2+ adds MI_FLUSH_DW_CCS for the flat-CCS L1.
+ *
+ * @return 0 on success, -1 if the batch is out of room.
+ */
+static BB_UNUSED int build_bcs_copy_end(struct copy_ctx *ctx)
+{
+	uint32_t *batch = ctx->batch;
+	uint32_t ci = ctx->ci;
+
+	if (ci + 5 > ctx->batch_dwords) {
+		return -1;
+	}
+	batch[ci++] = g_bb_gen12 ? MI_FLUSH_DW : (MI_FLUSH_DW | MI_FLUSH_DW_CCS);
+	batch[ci++] = 0;
+	batch[ci++] = 0;
+	batch[ci++] = 0;
+	batch[ci++] = MI_BATCH_BUFFER_END;
 	ctx->ci = ci;
 	return 0;
 }

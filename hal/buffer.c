@@ -731,8 +731,8 @@ void iegd_gpuvm_put(struct iegd_gpuvm *gpuvm) { oal_kref_put(&gpuvm->refcount, g
  * @param handle Pointer to output handle value (set to INVALID_HANDLE on error)
  * @param bind   If true, request an immediate PPGTT binding. On render-enabled
  *               devices, callers must also request @alloc_va for the binding
- *               to be created; without render (display-only builds, or Tiger
- *               Lake), this request fails with -EOPNOTSUPP.
+ *               to be created; without render (display-only builds), this
+ *               request fails with -EOPNOTSUPP.
  * @param alloc_va If true, allocate a PPGTT VAM node on render-enabled devices.
  *               Ignored without render, which creates no PPGTT state.
  * @param count_committed If true, account the backing buffer size against the

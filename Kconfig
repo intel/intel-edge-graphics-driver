@@ -5,19 +5,27 @@ mainmenu "Intel Embedded / Edge Graphics Driver (IEGD) Configuration"
 
 menu "Platform Support"
 
-# PTL is not selectable: it is promptless and always y.
-# IEGD_PLATFORM_PCI_IDS (hal/platform/platform.h) expands to the PTL/WCL IDs,
-# plus the TGL IDs when IEGD_ENABLE_TGL is set.
+# At least one platform must be built in, or the module registers an empty PCI
+# device table and cannot bind to any GPU.  Kconfig cannot express that for two
+# independently selectable options, so the Makefile rejects a configuration
+# with neither and the configurator enforces it (see iegd-require-one-of).
+# IEGD_PLATFORM_PCI_IDS (hal/platform/platform.h) expands to the PCI IDs of
+# each enabled platform.
 config IEGD_ENABLE_PTL
-	bool
+	bool "Intel Panther Lake / Wildcat Lake (PTL/WCL) platform code"
+	# iegd-prune: hal/device_ptl.c hal/display/dp_ptl.c hal/display/gmbus_map_ptl.c hal/display/gmbus_map_wcl.c hal/display/output_ptl.c hal/display/phy_ptl.c hal/display/phy_ptl.h hal/display/power_ptl.c hal/ggtt_ptl.c hal/guc_pc_ptl.c hal/interrupt_ptl.c hal/lrc_ptl.c hal/mocs_ptl.c hal/platform/platform_ptl.c hal/platform/platform_wcl.c hal/ppgtt_ptl.c hal/regs/ptl_display_regs.h hal/regs/ptl_gmbus_regs.h hal/regs/ptl_gt_regs.h hal/regs/ptl_guc_regs.h hal/regs/ptl_irq_regs.h
 	default y
 	help
-	  Enable support for Intel Panther Lake and Wildcat Lake platforms.
-	  This symbol is not user-selectable; support for these platforms is
-	  always built in.
+	  Build the Panther Lake and Wildcat Lake platform descriptors, display
+	  and GT backends, and GMBUS pin mappings, and register their PCI IDs.
+	  WCL shares the PTL code, so the two cannot be selected separately.
+	  Without this option the driver does not bind to Panther Lake or
+	  Wildcat Lake hardware.
 
 config IEGD_ENABLE_TGL
 	bool "Intel Tiger Lake (TGL) platform code"
+	# iegd-require-one-of: IEGD_ENABLE_PTL
+	# iegd-prune: hal/device_tgl.c hal/display/dp_tgl.c hal/display/gmbus_map_tgl.c hal/display/output_tgl.c hal/display/phy_tgl.c hal/display/power_tgl.c hal/ggtt_tgl.c hal/guc_pc_tgl.c hal/interrupt_tgl.c hal/lrc_tgl.c hal/mocs_tgl.c hal/platform/platform_tgl.c hal/ppgtt_tgl.c hal/regs/tgl_display_regs.h hal/regs/tgl_gmbus_regs.h hal/regs/tgl_gt_regs.h hal/regs/tgl_irq_regs.h
 	default y
 	help
 	  Build Tiger Lake support: the platform descriptor, the Tiger Lake
@@ -25,17 +33,21 @@ config IEGD_ENABLE_TGL
 	  Tiger Lake backends (device initialization, GGTT, interrupts,
 	  display output/PHY/power, and the GMBUS pin mapping).
 
-	  Tiger Lake is display-only: GPU rendering, the GuC and the GT
-	  sysfs controls are not available on it, even when GPU rendering
-	  is enabled.  Without this option the driver does not bind to
-	  Tiger Lake hardware.
+	  GPU rendering, GuC support, and GT sysfs controls are available on
+	  Tiger Lake when IEGD_ENABLE_RENDER is enabled. OpenGL user-space
+	  integration also requires IEGD_ENABLE_OPENGL_FEATURES. With rendering
+	  disabled, Tiger Lake builds are display-only. Without this option the
+	  driver does not bind to Tiger Lake hardware.
+
+	  At least one of this and Panther Lake / Wildcat Lake support must be
+	  enabled.
 
 endmenu
 
 menu "Display Support"
 
-# At least one display protocol must be built in.  HDMI is the fallback, the
-# same way PTL is for the platforms above.
+# At least one display protocol must be built in.  HDMI is the fallback: its
+# prompt disappears, and it is forced on, once DP is disabled.
 config IEGD_ENABLE_HDMI
 	bool "HDMI display output" if IEGD_ENABLE_DP
 	# iegd-prune: hal/display/hdmi.c hal/display/hdmi.h
@@ -68,7 +80,7 @@ menu "Rendering & 3D Acceleration"
 
 config IEGD_ENABLE_RENDER
 	bool "GPU rendering and command submission"
-	# iegd-prune: hal/exec_queue.c hal/guc.c hal/guc_ct.c hal/guc_pc.c hal/guc_submit.c hal/gt_irq.c hal/hangcheck.c hal/hw_engine.c hal/hw_fence.c hal/lrc.c hal/mocs.c hal/ppgtt.c hal/render.c hal/render_buffer.c hal/render_buffer.h hal/ring_ops.c hal/telemetry.c hal/wopcm.c hal/pmu/pmu_engines.c ial/iegd_ioctl_render.c
+	# iegd-prune: hal/exec_queue.c hal/guc.c hal/guc_ct.c hal/guc_pc.c hal/guc_pc_platform.h hal/guc_pc_ptl.c hal/guc_pc_tgl.c hal/guc_submit.c hal/gt_irq.c hal/hangcheck.c hal/hw_engine.c hal/hw_fence.c hal/lrc.c hal/lrc_platform.h hal/lrc_ptl.c hal/lrc_tgl.c hal/mocs.c hal/mocs_platform.h hal/mocs_ptl.c hal/mocs_tgl.c hal/ppgtt.c hal/ppgtt_platform.h hal/ppgtt_ptl.c hal/ppgtt_tgl.c hal/render.c hal/render_buffer.c hal/render_buffer.h hal/ring_ops.c hal/telemetry.c hal/wopcm.c hal/pmu/pmu_engines.c ial/iegd_ioctl_render.c
 	default y
 	help
 	  Enable GPU command submission, GuC firmware, engine scheduling,

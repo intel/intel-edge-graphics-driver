@@ -41,10 +41,12 @@ struct iegd_info
  * @IEGD_TILING_LINEAR: No tiling — linear pixel layout, stride aligned to 64B
  * @IEGD_TILING_X:      X-Tile (512B wide x 8 rows = 4KB per tile)
  * @IEGD_TILING_4:      Tile-4 (128B wide x 32 rows = 4KB per tile, XE_LPD+)
+ * @IEGD_TILING_Y:      Tile-Y (128B wide x 32 rows = 4KB per tile, Gen12/TGL)
  */
 #define IEGD_TILING_LINEAR 0
 #define IEGD_TILING_X 1
 #define IEGD_TILING_4 2
+#define IEGD_TILING_Y 3
 
 /**
  * IEGD-private DRM format modifier for GPU-direct scanout on Xe2 (PTL).
@@ -123,9 +125,9 @@ enum iegd_display_proto
  *                     On render-enabled devices the gpuvm is also pinned in
  *                     the context PPGTT (equivalent to IEGD_ALLOC_BIND), so
  *                     @gpu_addr is valid for GPU access until CLOSE_GPUVM.
- *                     Without render (display-only builds, or Tiger Lake) there
- *                     is no PPGTT to pin into, so @gpu_addr is always 0; callers
- *                     must not treat it as a usable GPU address.
+ *                     Without render (display-only builds) there is no PPGTT
+ *                     to pin into, so @gpu_addr is always 0; callers must not
+ *                     treat it as a usable GPU address.
  * @IEGD_ALLOC_COMPRESSED: Map the gpuvm through a PAT entry with COMP_EN=1,
  *                     enabling Xe2 flat-CCS render compression.  Requires
  *                     BIOS to have enabled the flat-CCS metadata region
@@ -133,8 +135,8 @@ enum iegd_display_proto
  *                     RENDER_SURFACE_STATE with a matching Compression
  *                     Format for the surface to actually be compressed.
  *                     Compressed allocations, including compressed scanout,
- *                     are rejected with -EOPNOTSUPP without render (display-only
- *                     builds, or Tiger Lake).
+ *                     are rejected with -EOPNOTSUPP when render is disabled
+ *                     or flat-CCS is unavailable (including Tiger Lake).
  */
 #define IEGD_ALLOC_WB (1U << 0)
 #define IEGD_ALLOC_GLOBAL (1U << 1)
@@ -159,9 +161,8 @@ enum iegd_display_proto
  *                  IEGD_ALLOC_BIND, IEGD_ALLOC_SCANOUT,
  *                  IEGD_ALLOC_COMPRESSED, IEGD_ALLOC_NO_VA)
  * @gpu_addr:       [out] PPGTT-mapped GPU virtual address, or zero when
- *                  IEGD_ALLOC_NO_VA is set.  Always 0 without render
- *                  (display-only builds, or Tiger Lake), since there is no
- *                  PPGTT to map into
+ *                  IEGD_ALLOC_NO_VA is set or render is disabled (display-only
+ *                  builds), since there is no PPGTT to map into
  * @global_handle:  [out] Device-global handle (non-zero if IEGD_ALLOC_GLOBAL)
  * @display_name:   [in] User-facing display name, such as HDMI-0 or DP-1
  * @pad:            Reserved, must be zero
@@ -225,8 +226,9 @@ struct iegd_bind_gpuvm
  * @handle:         [out] Per-context handle for local mmap/submit/free
  * @flags:          [in]  IEGD_BIND_NO_VA to import pages without allocating
  *                        a PPGTT VAM node; otherwise bind automatically.
- * @gpu_addr:       [out] PPGTT-mapped GPU virtual address in importer's space;
- *                  always 0 without render (display-only builds, or Tiger Lake)
+ * @gpu_addr:       [out] PPGTT-mapped GPU virtual address in importer's space,
+ *                  or zero when IEGD_BIND_NO_VA is set or render is disabled
+ *                  (display-only builds)
  */
 struct iegd_import_gpuvm
 {

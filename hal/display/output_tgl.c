@@ -78,17 +78,6 @@ static int configure_pipe_runtime_controls_tgl(u8 pipe, u32 width, u32 height, u
 }
 
 /**
- * normalize_tiling_tgl - Restrict TGL scanout to linear tiling
- * @tiling: Requested display tiling mode
- *
- * Return: DISPLAY_TILING_LINEAR regardless of the requested mode.
- */
-static enum display_tiling normalize_tiling_tgl(enum display_tiling tiling)
-{
-	return tiling == DISPLAY_TILING_LINEAR ? tiling : DISPLAY_TILING_LINEAR;
-}
-
-/**
  * configure_cdclk_tgl - Validate the BIOS CDCLK against the requested pixel rate
  * @pixel_clock_khz: Pixel clock of the target mode in kHz
  *
@@ -283,7 +272,6 @@ static u32 ddi_buf_ctl_reg_tgl(u8 port) { return GEN12_DDI_BUF_CTL(port); }
 const struct iegd_display_output_ops iegd_display_output_tgl_ops = {
 	.configure_pipe_misc = configure_pipe_misc_tgl,
 	.configure_pipe_runtime_controls = configure_pipe_runtime_controls_tgl,
-	.normalize_tiling = normalize_tiling_tgl,
 	.configure_cdclk = configure_cdclk_tgl,
 	.enable_trans_ddi_func = enable_trans_ddi_func_tgl,
 	.enable_ddi_buf = enable_ddi_buf_tgl,

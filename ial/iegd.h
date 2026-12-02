@@ -341,7 +341,8 @@ struct iegd_device
 	 * Flat-CCS availability.  False at probe time.  The platform's
 	 * flat_ccs_probe() sets it to true on Xe2 platforms if BIOS carved out
 	 * the metadata region (XE2_FLAT_CCS_BASE_RANGE_LOWER enable bit set); it
-	 * stays false on devices without render (display-only builds, Tiger Lake).
+	 * stays false on platforms without flat-CCS support (including TGL) and in
+	 * display-only builds.
 	 * Compressed-GPUVM allocation should reject when this is false.
 	 */
 	bool has_flat_ccs;
@@ -420,15 +421,13 @@ struct iegd_device
 	bool rc6_seeded;	 /* rc6_prev_raw primed on first read */
 
 	/*
-	 * Cached frequency-clamp state (telemetry, per device).  @freq_rp0_ratio
-	 * is the static RP0 (max) ratio used to reject bogus CAGF reads;
-	 * @freq_last_act_ratio is the last valid actual ratio, used to mask
-	 * transient all-ones reads.  freq_lock serialises updates against
-	 * concurrent GET_TELEMETRY calls.
+	 * Cached frequency-clamp state (telemetry, per device).
+	 * @freq_last_act_mhz is the last valid actual frequency, used to mask
+	 * transient all-ones CAGF reads (rejected when above the RP0 cap).
+	 * freq_lock serialises updates against concurrent GET_TELEMETRY calls.
 	 */
 	oal_spinlock_t freq_lock;
-	u32 freq_rp0_ratio;
-	u32 freq_last_act_ratio;
+	u32 freq_last_act_mhz;
 
 	/*
 	 * Cached fuse-static telemetry values, read once at iegd_telemetry_init()
@@ -510,6 +509,8 @@ extern u32 iegd_height;
 extern u32 iegd_port;
 extern u32 iegd_pipe;
 extern uint iegd_proto;
+/* fb_tiling module param: IEGD_FB_TILING_AUTO = pick the platform default. */
+#define IEGD_FB_TILING_AUTO 0xFFFFFFFFu
 extern uint iegd_fb_tiling;
 extern u32 iegd_refresh;
 extern char *iegd_display0;

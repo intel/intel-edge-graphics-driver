@@ -18,6 +18,12 @@ PROGRAMS := $(SOURCES:.c=)
 
 # Set the object directory
 OBJDIR := obj
+.DEFAULT_GOAL := all
+
+TILE_HELPER_PROGRAMS := cpu_scanout_demo display_image_copy_bmp play_intel_animation
+TILE_HELPER_DEPS := ../iegd_tiles_helper.h ../../cmn/iegd_ioctl.h
+$(TILE_HELPER_PROGRAMS): $(TILE_HELPER_DEPS)
+$(addprefix $(OBJDIR)/,$(addsuffix .o,$(TILE_HELPER_PROGRAMS))): $(TILE_HELPER_DEPS)
 
 # Default target builds all programs
 all: $(PROGRAMS)
@@ -34,7 +40,7 @@ all: $(PROGRAMS)
 $(OBJDIR)/%.o: %.c
 	@echo "Compiling $<..."
 	@mkdir -p $(OBJDIR)
-	@$(CC) $(DBG_FLAGS) $(CFLAGS) -c $< -o $@
+	@$(CC) $(DBG_FLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
 debug:
 	@export DBG_FLAGS='-g -D DEBUGON'; \

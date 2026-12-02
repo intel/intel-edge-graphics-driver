@@ -213,10 +213,20 @@ static int iegd_ioctl_alloc_gpuvm(struct iegd_file_private *iegd_priv, struct ie
 		return -EINVAL;
 	}
 
-	/* Reject compressed allocations when flat-CCS is not available. */
-	if ((args->flags & IEGD_ALLOC_COMPRESSED) && !dev->has_flat_ccs) {
-		ERR("iegd: IEGD_ALLOC_COMPRESSED requested but flat-CCS is disabled\n");
-		return -EOPNOTSUPP;
+	/* Reject compressed allocations on parts without flat-CCS support.
+	 * First the architectural capability (silicon cannot do it at all),
+	 * then the effective runtime state (BIOS disabled the metadata
+	 * carveout) — the PTE would carry COMP_EN but the HW has no CCS
+	 * backing, producing garbled reads. */
+	if (args->flags & IEGD_ALLOC_COMPRESSED) {
+		if (!(dev->platform_desc->caps & IEGD_CAP_FLAT_CCS)) {
+			ERR("iegd: IEGD_ALLOC_COMPRESSED unsupported on this platform\n");
+			return -EOPNOTSUPP;
+		}
+		if (!dev->has_flat_ccs) {
+			ERR("iegd: IEGD_ALLOC_COMPRESSED requested but flat-CCS is disabled\n");
+			return -EOPNOTSUPP;
+		}
 	}
 
 	if (args->flags & IEGD_ALLOC_SCANOUT) {
@@ -291,14 +301,17 @@ static int iegd_ioctl_alloc_gpuvm(struct iegd_file_private *iegd_priv, struct ie
 	 * on every return path from here on.
 	 */
 	/* Unbound allocations (bind=false) have no VAM node and therefore no VA. */
-	args->gpu_addr = IEGD_RENDER_GPUVM_GPU_ADDR(gpuvm);
+	args->gpu_addr = iegd_gpu_va_canonical(IEGD_RENDER_GPUVM_GPU_ADDR(gpuvm));
 	args->global_handle = 0;
 
 	if (args->flags & IEGD_ALLOC_SCANOUT) {
 		bo->stride = (int)display_info.stride;
 		bo->tiling = (int)display_info.tiling;
 
-		if (scanout_tiling == DISPLAY_TILING_LINEAR) {
+		if (scanout_tiling == DISPLAY_TILING_LINEAR || !(dev->platform_desc->caps & IEGD_CAP_FLAT_CCS)) {
+			/* Linear (all platforms), and any tiled mode on parts without
+			 * flat-CCS (TGL, no DPT), map 1:1 into GGTT — the display reads the
+			 * pre-tiled pixels directly. DPT is the Xe2 flat-CCS/super-tile remap. */
 			if (!bind_buffer_to_ggtt(&dev->ggtt, bo)) {
 				ret = -ENOMEM;
 				goto out_cleanup;
@@ -648,7 +661,7 @@ static long iegd_ioctl_import_gpuvm(struct iegd_device *dev, struct iegd_file_pr
 	 * thread's concurrent CLOSE_GPUVM. Drop it via iegd_gpuvm_put() on
 	 * every return path from here on.
 	 */
-	import_args.gpu_addr = IEGD_RENDER_GPUVM_GPU_ADDR(gpuvm);
+	import_args.gpu_addr = iegd_gpu_va_canonical(IEGD_RENDER_GPUVM_GPU_ADDR(gpuvm));
 
 	if (copy_to_user((void __user *)arg, &import_args, sizeof(import_args))) {
 		ret = -EFAULT;

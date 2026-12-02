@@ -8,15 +8,17 @@
  * driver, adapted for IEGD's non-DRM architecture.
  *
  * Frequency read paths:
- *   act_freq - MMIO MTL_MIRROR_TARGET_WP1 (CAGF field)
+ *   act_freq - MMIO CAGF field (Gen12/TGL: GEN12_RPSTAT1; MTL/Xe2: MTL_MIRROR_TARGET_WP1)
  *   cur_freq - MMIO RPNSWREQ (REQ_RATIO_MASK field)
- *   rp0/rpn  - MMIO MTL_RP_STATE_CAP fused values
- *   rpe      - MMIO MTL_GT_RPE_FREQUENCY
+ *   rp0/rpn  - MMIO fused caps (Gen12/TGL: GEN6_RP_STATE_CAP; MTL/Xe2: MTL_RP_STATE_CAP)
+ *   rpe      - MMIO MTL_GT_RPE_FREQUENCY (MTL/Xe2); GEN10_FREQ_INFO_REC (Gen12/TGL)
  *
  * Frequency write paths (min/max policy):
  *   SLPC H2G PARAMETER_SET action, params 6 (min) and 7 (max)
  *
- * All register values use: MHz = raw * 50 / 3
+ * Ratio encoding: MHz = raw * 50 / 3 for the 16.67 MHz "hw unit" fields (CAGF,
+ * RPNSWREQ, MTL caps). Gen12/TGL RP_STATE_CAP fields are in 50 MHz units and
+ * are scaled by GT_FREQUENCY_SCALER before decode so the result is field * 50.
  */
 
 #include "oal.h"
@@ -25,6 +27,7 @@
 #include "buffer.h"
 #include "iegd.h"
 #include "guc_pc.h"
+#include "guc_pc_platform.h"
 #include "regs/cmn_gt_regs.h"
 #include "regs/cmn_display_regs.h"
 
@@ -35,7 +38,7 @@
 #define GT_FREQUENCY_MULTIPLIER 50
 #define GT_FREQUENCY_SCALER 3
 
-static u32 decode_freq(u32 raw) { return DIV_ROUND_CLOSEST(raw * GT_FREQUENCY_MULTIPLIER, GT_FREQUENCY_SCALER); }
+u32 iegd_guc_pc_decode_freq(u32 raw) { return DIV_ROUND_CLOSEST(raw * GT_FREQUENCY_MULTIPLIER, GT_FREQUENCY_SCALER); }
 
 /* -------------------------------------------------------------------------
  * SLPC H2G constants (from Xe abi/guc_actions_slpc_abi.h)
@@ -74,14 +77,11 @@ static u32 decode_freq(u32 raw) { return DIV_ROUND_CLOSEST(raw * GT_FREQUENCY_MU
 /**
  * iegd_guc_pc_get_act_freq() - Actual frequency reported by pcode.
  *
- * Reads MTL_MIRROR_TARGET_WP1 (CAGF field). Returns 0 when GT is in RC6.
+ * Reads the CAGF field. Returns 0 when GT is in RC6. The register and CAGF
+ * field differ by platform: Gen12/TGL uses GEN12_RPSTAT1, MTL/Xe2 uses
+ * MTL_MIRROR_TARGET_WP1.
  */
-u32 iegd_guc_pc_get_act_freq(struct iegd_device *dev)
-{
-	u32 val = mmio_read32(dev->mmio_base, MTL_MIRROR_TARGET_WP1);
-
-	return decode_freq(REG_FIELD_GET(MTL_CAGF_MASK, val));
-}
+u32 iegd_guc_pc_get_act_freq(struct iegd_device *dev) { return dev->platform_desc->gt_pm_ops->get_act_freq(dev); }
 
 /**
  * iegd_guc_pc_get_cur_freq() - SLPC-requested GT frequency (force-wake read).
@@ -103,7 +103,7 @@ u32 iegd_guc_pc_get_cur_freq(struct iegd_device *dev)
 	val = mmio_read32(dev->mmio_base, RPNSWREQ);
 	force_wake_put(dev, XE_GT_TYPE_MAIN);
 
-	return decode_freq(REG_FIELD_GET(REQ_RATIO_MASK, val));
+	return iegd_guc_pc_decode_freq(REG_FIELD_GET(REQ_RATIO_MASK, val));
 }
 
 /**
@@ -121,23 +121,75 @@ u32 iegd_guc_pc_get_cur_freq_cold(struct iegd_device *dev)
 {
 	u32 val = mmio_read32(dev->mmio_base, RPNSWREQ);
 
-	return decode_freq(REG_FIELD_GET(REQ_RATIO_MASK, val));
+	return iegd_guc_pc_decode_freq(REG_FIELD_GET(REQ_RATIO_MASK, val));
+}
+
+/**
+ * iegd_guc_pc_get_throttle_reasons() - Decode why pcode caps the GT frequency.
+ *
+ * Reads GT0_PERF_LIMIT_REASONS (status bits) under force-wake and maps the
+ * hardware bits to the stable IEGD_THROTTLE_* flags. Returns 0 on success and
+ * writes the mask to @reasons, or returns a negative errno on failure.
+ */
+int iegd_guc_pc_get_throttle_reasons(struct iegd_device *dev, u32 *reasons)
+{
+	u32 raw = 0;
+	u32 out = 0;
+	const struct iegd_gt_pm_ops *ops = dev->platform_desc->gt_pm_ops;
+	u32 reason_mask = GT0_PERF_LIMIT_REASONS_MASK | ops->extra_throttle_mask();
+	int ret = 0;
+
+	if (!reasons) {
+		return -EINVAL;
+	}
+	*reasons = 0;
+	ret = force_wake_get(dev, XE_GT_TYPE_MAIN);
+	if (ret) {
+		oal_warn("iegd: throttle_reasons forcewake failed\n");
+		return ret;
+	}
+	raw = mmio_read32(dev->mmio_base, GT0_PERF_LIMIT_REASONS) & reason_mask;
+	force_wake_put(dev, XE_GT_TYPE_MAIN);
+
+	if (raw & PERF_LIMIT_PROCHOT_MASK) {
+		out |= IEGD_THROTTLE_PROCHOT;
+	}
+	if (raw & PERF_LIMIT_THERMAL_MASK) {
+		out |= IEGD_THROTTLE_THERMAL;
+	}
+	if (raw & PERF_LIMIT_RATL_MASK) {
+		out |= IEGD_THROTTLE_RATL;
+	}
+	if (raw & PERF_LIMIT_VR_THERMAL_MASK) {
+		out |= IEGD_THROTTLE_VR_THERMAL;
+	}
+	if (raw & PERF_LIMIT_VR_TDC_MASK) {
+		out |= IEGD_THROTTLE_VR_TDC;
+	}
+	if (raw & PERF_LIMIT_PL1_MASK) {
+		out |= IEGD_THROTTLE_PL1;
+	}
+	if (raw & PERF_LIMIT_PL2_MASK) {
+		out |= IEGD_THROTTLE_PL2;
+	}
+	if (raw & PERF_LIMIT_PL4_MASK) {
+		out |= IEGD_THROTTLE_PL4;
+	}
+	out |= ops->extra_throttle_reasons(raw);
+	*reasons = out;
+	return 0;
 }
 
 /*
  * struct iegd_gt_freq_caps is defined in guc_pc.h (public).
  *
- * iegd_guc_pc_get_freq_caps() - Read all hardware frequency caps (3 MMIO reads).
- * All registers are above the GT GSI range and not force-wake-gated.
+ * iegd_guc_pc_get_freq_caps() - Read all hardware frequency caps.
+ * RP0/RPn/RPa come from the fused cap register; RPe is the pcode-resolved
+ * efficient frequency in GEN10_FREQ_INFO_REC (Gen12/TGL).
  */
 void iegd_guc_pc_get_freq_caps(struct iegd_device *dev, struct iegd_gt_freq_caps *caps)
 {
-	u32 cap_reg = mmio_read32(dev->mmio_base, MTL_RP_STATE_CAP);
-
-	caps->rp0 = decode_freq(REG_FIELD_GET(MTL_RP0_CAP_MASK, cap_reg));
-	caps->rpn = decode_freq(REG_FIELD_GET(MTL_RPN_CAP_MASK, cap_reg));
-	caps->rpe = decode_freq(REG_FIELD_GET(MTL_RPE_MASK, mmio_read32(dev->mmio_base, MTL_GT_RPE_FREQUENCY)));
-	caps->rpa = decode_freq(REG_FIELD_GET(MTL_RPA_MASK, mmio_read32(dev->mmio_base, MTL_GT_RPA_FREQUENCY)));
+	dev->platform_desc->gt_pm_ops->get_freq_caps(dev, caps);
 }
 
 /* -------------------------------------------------------------------------
@@ -204,7 +256,7 @@ static int slpc_get_policy_freq(struct iegd_device *dev, u32 mask, u32 *freq_mhz
 
 	base = (const u8 *)BUFFER_VIRT_ADDR(dev->guc.slpc_buf);
 	val = READ_ONCE(*(const u32 *)(base + SLPC_TASK_STATE_FREQ_OFFSET));
-	*freq_mhz = decode_freq(REG_FIELD_GET(mask, val));
+	*freq_mhz = iegd_guc_pc_decode_freq(REG_FIELD_GET(mask, val));
 	return 0;
 }
 

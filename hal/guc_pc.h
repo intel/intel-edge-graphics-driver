@@ -48,6 +48,23 @@ u32 iegd_guc_pc_get_act_freq(struct iegd_device *dev);
 u32 iegd_guc_pc_get_cur_freq(struct iegd_device *dev);
 u32 iegd_guc_pc_get_cur_freq_cold(struct iegd_device *dev);
 
+/* --- GT throttle (performance-limit) reasons ----------------------------- */
+
+/* Why pcode is holding the actual GT frequency below the requested one. */
+#define IEGD_THROTTLE_PROCHOT (1u << 0)
+#define IEGD_THROTTLE_THERMAL (1u << 1)
+#define IEGD_THROTTLE_RATL (1u << 2) /* running-average thermal limit */
+#define IEGD_THROTTLE_VR_THERMAL (1u << 3)
+#define IEGD_THROTTLE_VR_TDC (1u << 4)
+#define IEGD_THROTTLE_PL1 (1u << 5) /* package power limit (TDP) */
+#define IEGD_THROTTLE_PL2 (1u << 6)
+#define IEGD_THROTTLE_PL4 (1u << 7)
+#define IEGD_THROTTLE_INEFFICIENT (1u << 8) /* pcode efficiency cap (not thermal/power) */
+
+/* Returns 0 on success and writes a bitmask of IEGD_THROTTLE_* reasons to
+ * @reasons (0 = not throttled); returns a negative errno on read failure. */
+int iegd_guc_pc_get_throttle_reasons(struct iegd_device *dev, u32 *reasons);
+
 /* --- Policy frequency queries (SLPC shared data) ------------------------- */
 
 int iegd_guc_pc_get_min_freq(struct iegd_device *dev, u32 *freq_mhz);

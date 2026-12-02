@@ -34,10 +34,9 @@ uint iegd_proto = IEGD_ENABLE_HDMI ? IEGD_PROTO_HDMI : IEGD_PROTO_DP;
 module_param_named(proto, iegd_proto, uint, 0444);
 MODULE_PARM_DESC(proto, "Display protocol: 0=HDMI, 1=DP, 2=DP/USB-C (default: build default)");
 
-uint iegd_fb_tiling = 2;
+uint iegd_fb_tiling = IEGD_FB_TILING_AUTO;
 module_param_named(fb_tiling, iegd_fb_tiling, uint, 0444);
-MODULE_PARM_DESC(fb_tiling,
-				 "Framebuffer tiling mode: 0=linear, 1=xtile, 2=tile4 (default: 2; Tiger Lake always uses linear)");
+MODULE_PARM_DESC(fb_tiling, "Framebuffer tiling mode: 0=linear, 1=xtile, 2=tile4, 3=tile-y (default: per-platform)");
 
 u32 iegd_refresh = 60;
 module_param_named(refresh, iegd_refresh, uint, 0444);

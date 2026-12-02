@@ -75,6 +75,7 @@
 #include "stb_image.h"
 #include "iegd_test_err.h"
 #include "iegd_tiles_helper.h"
+#include "iegd_platform_helper.h"
 #define PRISM_CLIENT_IMPLEMENTATION
 #include "iegd_prism_client.h"
 
@@ -906,6 +907,10 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
+	/* Gen12/TGL has no Tile-64; request the platform default shared-buffer
+	 * tiling (Tile-Y on TGL, Tile-4 on Xe2) so Prism composites them. */
+	uint32_t prism_req_tiling = iegd_caps_default_tiling(iegd_caps_from_fd(g_fd));
+
 	/* --- Get display info ------------------------------------------------ */
 	if (target_display[0] != '\0') {
 		struct iegd_display_info found[MAX_OUTPUT_DISPLAYS] = {{0}};
@@ -949,7 +954,7 @@ int main(int argc, char *argv[])
 
 	/* --- Try Prism compositor — if available, use window mode ----------- */
 	prism_client_init(&g_pc);
-	if (prism_connect(g_fd, &g_pc, "bb", win_x, win_y, win_w, win_h, IEGD_TILING_4, 0, target_display) == 0) {
+	if (prism_connect(g_fd, &g_pc, "bb", win_x, win_y, win_w, win_h, prism_req_tiling, 0, target_display) == 0) {
 		use_prism = 1;
 		window = 1;
 		INFO("\u2713 Prism connected (id=%u, triple-buffered)\n", g_pc.id);

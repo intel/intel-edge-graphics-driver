@@ -248,6 +248,9 @@ static const char *decode_throttle_reasons(uint32_t reasons)
 	if (reasons & (1u << 11)) {
 		n += snprintf(buf + n, sizeof(buf) - n, "%sPL2", n ? "," : "");
 	}
+	if (reasons & (1u << 13)) {
+		n += snprintf(buf + n, sizeof(buf) - n, "%sINEFFICIENT", n ? "," : "");
+	}
 
 	/* Only unhandled bits were set; report the raw mask. */
 	if (n == 0) {

@@ -13,14 +13,12 @@
 #include "file_priv.h"
 #include "hw_fence.h"
 #include "buffer.h"
+#include "lrc_platform.h"
 
 #define LRC_VALID (1 << 0)
 #define LRC_PRIVILEGE (1 << 8)
 #define LRC_ADDRESSING_MODE_SHIFT 3
 #define LRC_LEGACY_64B_CONTEXT 3
-
-#define NOP(x) (BIT(7) | (x))
-#define LRI(count, flags) ((flags) << 6 | (count) | OAL_BUILD_BUG_ON_ZERO((count) >= BIT(6)))
 
 #define _MASKED_FIELD(mask, value) ((mask) << 16 | (value))
 #define MASKED_BIT_ENABLE(a)                                                                                           \
@@ -30,70 +28,12 @@
 	})
 #define MASKED_BIT_DISABLE(a) (_MASKED_FIELD((a), 0))
 
-#define POSTED BIT(0)
-#define REG(x) (((x) >> 2) | OAL_BUILD_BUG_ON_ZERO((x) >= 0x200))
-#define REG16(x) (((x) >> 9) | BIT(7) | OAL_BUILD_BUG_ON_ZERO((x) >= 0x10000)), (((x) >> 2) & 0x7f)
-#define END 0
-
 #define __iegd_lrc_pphwsp_offset iegd_lrc_pphwsp_offset
 
 #define LRC_SEQNO_PPHWSP_OFFSET 512
 #define LRC_START_SEQNO_PPHWSP_OFFSET (LRC_SEQNO_PPHWSP_OFFSET + 8)
 #define LRC_PARALLEL_PPHWSP_OFFSET 2048
 #define LRC_PPHWSP_SIZE SZ_4K
-
-#define XE2_CTX_COMMON                                                                                                 \
-	NOP(1),				 /* [0x00] */                                                                                  \
-		LRI(15, POSTED), /* [0x01] */                                                                                  \
-		REG16(0x244),	 /* [0x02] CTXT_SR_CTL */                                                                      \
-		REG(0x034),		 /* [0x04] RING_BUFFER_HEAD */                                                                 \
-		REG(0x030),		 /* [0x06] RING_BUFFER_TAIL */                                                                 \
-		REG(0x038),		 /* [0x08] RING_BUFFER_START */                                                                \
-		REG(0x03c),		 /* [0x0a] RING_BUFFER_CONTROL */                                                              \
-		REG(0x168),		 /* [0x0c] BB_ADDR_UDW */                                                                      \
-		REG(0x140),		 /* [0x0e] BB_ADDR */                                                                          \
-		REG(0x110),		 /* [0x10] BB_STATE */                                                                         \
-		REG(0x1c0),		 /* [0x12] BB_PER_CTX_PTR */                                                                   \
-		REG(0x1c4),		 /* [0x14] RCS_INDIRECT_CTX */                                                                 \
-		REG(0x1c8),		 /* [0x16] RCS_INDIRECT_CTX_OFFSET */                                                          \
-		REG(0x180),		 /* [0x18] CCID */                                                                             \
-		REG16(0x2b4),	 /* [0x1a] SEMAPHORE_TOKEN */                                                                  \
-		REG(0x120),		 /* [0x1c] PRT_BB_STATE */                                                                     \
-		REG(0x124),		 /* [0x1e] PRT_BB_STATE_UDW */                                                                 \
-                                                                                                                       \
-		NOP(1),			/* [0x20] */                                                                                   \
-		LRI(9, POSTED), /* [0x21] */                                                                                   \
-		REG16(0x3a8),	/* [0x22] CTX_TIMESTAMP */                                                                     \
-		REG16(0x3ac),	/* [0x24] CTX_TIMESTAMP_UDW */                                                                 \
-		REG(0x108),		/* [0x26] INDIRECT_RING_STATE */                                                               \
-		REG16(0x284),	/* [0x28] dummy reg */                                                                         \
-		REG16(0x280),	/* [0x2a] CS_ACC_CTR_THOLD */                                                                  \
-		REG16(0x27c),	/* [0x2c] CS_CTX_SYS_PASID */                                                                  \
-		REG16(0x278),	/* [0x2e] CS_CTX_ASID */                                                                       \
-		REG16(0x274),	/* [0x30] PTBP_UDW */                                                                          \
-		REG16(0x270)	/* [0x32] PTBP_LDW */
-
-static const u8 xe2_rcs_offsets[] = {XE2_CTX_COMMON,
-
-									 NOP(2),		 /* [0x34] */
-									 LRI(2, POSTED), /* [0x36] */
-									 REG16(0x5a8),	 /* [0x37] CONTEXT_SCHEDULING_ATTRIBUTES */
-									 REG16(0x5ac),	 /* [0x39] PREEMPTION_STATUS */
-
-									 NOP(6),	 /* [0x41] */
-									 LRI(1, 0),	 /* [0x47] */
-									 REG(0x0c8), /* [0x48] R_PWR_CLK_STATE */
-
-									 END};
-
-static const u8 xe2_bcs_offsets[] = {XE2_CTX_COMMON,
-
-									 NOP(4 + 8 + 1), /* [0x34] */
-									 LRI(2, POSTED), /* [0x41] */
-									 REG16(0x200),	 /* [0x42] BCS_SWCTRL */
-									 REG16(0x204),	 /* [0x44] BLIT_CCTL */
-
-									 END};
 
 /**
  * The per-platform tables are u8-encoded in @data. Decode @data and set the
@@ -163,37 +103,13 @@ static void set_offsets(u32 *regs, const u8 *data, const struct iegd_hw_engine *
 }
 
 /**
- * Get the per-engine register offsets for the given engine class.
- * @param class The engine class for which to get the register offsets.
- * @return Pointer to the register offsets table, or NULL if the engine class
- *         is not supported.
- */
-static const u8 *reg_offsets(enum iegd_engine_class class)
-{
-	switch (class) {
-	case IEGD_ENGINE_CLASS_RENDER:
-		return xe2_rcs_offsets;
-	case IEGD_ENGINE_CLASS_BLITTER:
-		return xe2_bcs_offsets;
-	default:
-		return NULL;
-	}
-}
-
-/**
  * Get the size of the LRC context for the given engine class.
  * @param class The engine class for which to get the LRC context size.
  * @return The size of the LRC context in bytes.
  */
-u32 iegd_lrc_size(enum iegd_engine_class class)
+u32 iegd_lrc_size(const struct iegd_hw_engine *hwe)
 {
-	switch (class) {
-	case IEGD_ENGINE_CLASS_RENDER:
-		return 4 * SZ_4K; /* RCS */
-	case IEGD_ENGINE_CLASS_BLITTER:
-	default:
-		return 2 * SZ_4K; /* BCS */
-	}
+	return hwe->dev->platform_desc->lrc_ops->context_size(hwe->class);
 }
 
 /**
@@ -213,13 +129,14 @@ static void set_context_control(u32 *regs)
  * @regs: The register array to reset the STOP_RING bit in
  * hwe: The engine for which to reset the STOP_RING bit
  */
-static void reset_stop_ring(u32 *regs)
+static void reset_stop_ring(u32 *regs, const struct iegd_hw_engine *hwe)
 {
-	int x = 0;
+	int slot = hwe->dev->platform_desc->lrc_ops->mi_mode_value_slot(hwe->class);
 
-	x = 0x70;
-	regs[x + 1] &= ~STOP_RING;
-	regs[x + 1] |= STOP_RING << 16;
+	if (slot >= 0) {
+		regs[slot] &= ~STOP_RING;
+		regs[slot] |= STOP_RING << 16;
+	}
 }
 
 /**
@@ -329,16 +246,16 @@ static void *empty_lrc_data(struct iegd_hw_engine *hwe)
 	void *data = NULL;
 	u32 *regs = NULL;
 
-	data = oal_zalloc(iegd_lrc_size(hwe->class));
+	data = oal_zalloc(iegd_lrc_size(hwe));
 	if (!data) {
 		return NULL;
 	}
 
 	/* 1st page: Per-Process of HW status Page */
 	regs = data + LRC_PPHWSP_SIZE;
-	set_offsets(regs, reg_offsets(hwe->class), hwe);
+	set_offsets(regs, hwe->dev->platform_desc->lrc_ops->reg_offsets(hwe->class), hwe);
 	set_context_control(regs);
-	reset_stop_ring(regs);
+	reset_stop_ring(regs, hwe);
 
 	return data;
 }
@@ -476,7 +393,7 @@ int iegd_lrc_init(struct iegd_lrc *lrc, struct iegd_hw_engine *hwe, struct iegd_
 	lrc->ggtt = ggtt;
 	lrc->ppgtt = ppgtt;
 
-	lrc->buf = alloc_buffer(hwe->dev, ring_size + iegd_lrc_size(hwe->class), PAGE_SIZE, false);
+	lrc->buf = alloc_buffer(hwe->dev, ring_size + iegd_lrc_size(hwe), PAGE_SIZE, false);
 	if (oal_is_err(lrc->buf)) {
 		return (int)oal_ptr_err(lrc->buf);
 	}
@@ -508,7 +425,7 @@ int iegd_lrc_init(struct iegd_lrc *lrc, struct iegd_hw_engine *hwe, struct iegd_
 	}
 
 	map = __iegd_lrc_pphwsp_map(lrc);
-	oal_memcpy(map, init_data, iegd_lrc_size(hwe->class));
+	oal_memcpy(map, init_data, iegd_lrc_size(hwe));
 	oal_free(init_data);
 
 	/* Set up PPGTT */

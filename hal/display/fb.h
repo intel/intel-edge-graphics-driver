@@ -18,6 +18,7 @@ struct iegd_display_config;
  * @DISPLAY_TILING_LINEAR: No tiling (stride aligned to 64 bytes)
  * @DISPLAY_TILING_X: Tile-X (512B wide x 8 rows = 4KB per tile)
  * @DISPLAY_TILING_4: Tile-4 (128B wide x 32 rows = 4KB per tile, XE_LPD+)
+ * @DISPLAY_TILING_Y: Tile-Y (128B wide x 32 rows = 4KB per tile, Gen12/TGL)
  * @DISPLAY_TILING_MAX: Sentinel value for array bounds validation
  */
 enum display_tiling
@@ -25,6 +26,7 @@ enum display_tiling
 	DISPLAY_TILING_LINEAR = 0,
 	DISPLAY_TILING_X,
 	DISPLAY_TILING_4,
+	DISPLAY_TILING_Y,
 	DISPLAY_TILING_MAX
 };
 
@@ -32,6 +34,7 @@ enum display_tiling
 _Static_assert(DISPLAY_TILING_LINEAR == IEGD_TILING_LINEAR, "DISPLAY_TILING_LINEAR != IEGD_TILING_LINEAR");
 _Static_assert(DISPLAY_TILING_X == IEGD_TILING_X, "DISPLAY_TILING_X != IEGD_TILING_X");
 _Static_assert(DISPLAY_TILING_4 == IEGD_TILING_4, "DISPLAY_TILING_4 != IEGD_TILING_4");
+_Static_assert(DISPLAY_TILING_Y == IEGD_TILING_Y, "DISPLAY_TILING_Y != IEGD_TILING_Y");
 
 /* Stride alignment for linear (no-tile) mode in bytes */
 #define DISPLAY_STRIDE_ALIGN_LINEAR 64
@@ -63,6 +66,8 @@ static const struct display_tile_info __maybe_unused display_tile_infos[] = {
 	[DISPLAY_TILING_LINEAR] = {0, 1, 0},
 	[DISPLAY_TILING_X] = {512, 8, 8},
 	[DISPLAY_TILING_4] = {128, 128, 8},
+	/* Tile-Y direct scanout (TGL, no DPT): 128B x 32-row tiles, no POT remap. */
+	[DISPLAY_TILING_Y] = {128, 32, 1},
 };
 
 /**

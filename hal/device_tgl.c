@@ -9,7 +9,7 @@
 #include "device_platform.h"
 #include "regs/cmn_gt_regs.h"
 
-static const u32 gen12_pat_table[] = {
+const u32 gen12_pat_table[GEN12_PAT_TABLE_SIZE] = {
 	GEN12_PAT_WB, GEN12_PAT_WC, GEN12_PAT_WT, GEN12_PAT_UC, GEN12_PAT_WB, GEN12_PAT_WB, GEN12_PAT_WB, GEN12_PAT_WB,
 };
 
@@ -121,6 +121,11 @@ const struct iegd_device_platform_ops iegd_device_tgl_ops = {
 	.flat_ccs_probe = device_tgl_flat_ccs_probe,
 	.cache_gt_types = tgl_cache_gt_types,
 	.cache_gt_count = ARRAY_SIZE(tgl_cache_gt_types),
-	.has_mocs = false,
-	.display_only = true,
+	.has_mocs = true,
+	/* render_enabled (= IEGD_ENABLE_RENDER && !display_only) gates both GuC
+	 * init and GuC G2H IRQ dispatch together, so GuC-only bring-up can't be
+	 * split from render submission without deeper surgery. Requires TGL
+	 * PPGTT 4-level PML4 + Gen12 MOCS fixes to be present; without them,
+	 * real batch submission causes a GuC CAT error and the queue is banned. */
+	.display_only = false,
 };

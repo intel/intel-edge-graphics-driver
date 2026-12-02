@@ -77,7 +77,7 @@
  * The hardware register file supports up to 64 entries at 0x4000+i*4,
  * but Xe2/Xe3 (PTL/LNL/BMG) only programs the first 16.
  */
-#define XELP_GLOBAL_MOCS(i)			XE_REG(0x4000 + ((i) * 4))
+#define GLOBAL_MOCS(i)			XE_REG(0x4000 + ((i) * 4))
 #define   MOCS_IG_PAT				REG_BIT(8)
 #define   MOCS_XE2_L3_0_WB			(0u << 4)
 #define   MOCS_XE2_L3_3_UC			(3u << 4)
@@ -92,7 +92,14 @@
  */
 #define GT0_PERF_LIMIT_REASONS			XE_REG(0x1381a8)
 #define   GT0_PERF_LIMIT_REASONS_MASK		0xde3
-
+#define   PERF_LIMIT_PROCHOT_MASK		REG_BIT(0)
+#define   PERF_LIMIT_THERMAL_MASK		REG_BIT(1)
+#define   PERF_LIMIT_RATL_MASK			REG_BIT(5)  /* running-average thermal limit */
+#define   PERF_LIMIT_VR_THERMAL_MASK		REG_BIT(6)
+#define   PERF_LIMIT_VR_TDC_MASK		REG_BIT(7)
+#define   PERF_LIMIT_PL4_MASK			REG_BIT(8)
+#define   PERF_LIMIT_PL1_MASK			REG_BIT(10) /* package power limit (TDP) */
+#define   PERF_LIMIT_PL2_MASK			REG_BIT(11)
 /*
  * GT geometry topology fuses (main-GT GSI range).  All plain MMIO reads: on a
  * single-slice iGPU the unsteered default MCR target is the only populated

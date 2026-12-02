@@ -49,11 +49,20 @@
 #include "iegd_ccs_helper.h"
 #include "iegd_test_err.h"
 #include "iegd_tiles_helper.h"
+#include "iegd_platform_helper.h"
 
 #include <libgen.h>
 #include <limits.h>
 
 static atomic_int g_quit;
+
+/* Platform-selected tiling, set in main() after the device opens.
+ * g_render_tiling/tilemode: source textures (Tile-Y on TGL for filtered sampling).
+ * g_prism_req_tiling: Prism shared render target (platform default scanout tiling:
+ * Tile-Y on TGL, Tile-4 on Xe2). */
+static uint32_t g_render_tiling = IEGD_TILING_4;
+static uint32_t g_render_tilemode = TILEMODE_TILE64;
+static uint32_t g_prism_req_tiling = IEGD_TILING_4;
 
 /**
  * @brief SIGINT/SIGTERM handler — requests graceful shutdown.
@@ -362,8 +371,18 @@ static int build_submit_wait(int fd, int eq_id, enum render_mode mode, const str
 		return -1;
 	}
 
-	memset(bb_map, 0, BB_SIZE);
-	render_build_batch((uint32_t *)bb_map, bb_alloc.gpu_addr, mode, src, src_rect, dst, dst_rect);
+	/* RCS blit via build_blit, which honors the Gen12/Xe2 ISA toggle
+	 * (bb_set_gen12) for both the pipeline state and the dst tiling. */
+	struct blit_ctx bctx;
+	if (build_blit_start(&bctx, (uint32_t *)bb_map, bb_alloc.gpu_addr, BB_SIZE, dst) < 0 ||
+		build_blit(&bctx,
+				   &(struct blit_op){
+					   .src = src, .src_rect = src_rect, .dst_rect = dst_rect, .mode = mode, .alpha = 1.0f}) < 0 ||
+		build_blit_end(&bctx) < 0) {
+		ERR("build_blit failed\n");
+		unmap_and_free(fd, bb_map, BB_SIZE, bb_alloc.handle);
+		return -1;
+	}
 
 	ret = iegd_submit(fd, eq_id, bb_alloc.gpu_addr, bb_alloc.handle, src_handle, dst_handle, &seqno);
 	if (ret < 0) {
@@ -464,8 +483,8 @@ static int load_image(int fd, const char *path, struct image_buf *buf)
 
 	buf->width = (uint32_t)w;
 	buf->height = (uint32_t)h;
-	buf->stride = compute_stride(buf->width, IEGD_TILING_4);
-	buf->size = compute_buf_size(buf->stride, buf->height, IEGD_TILING_4);
+	buf->stride = compute_stride(buf->width, g_render_tiling);
+	buf->size = compute_buf_size(buf->stride, buf->height, g_render_tiling);
 
 	/* WB (PAT 2, no COMP_EN) so the CPU tile-4 fill and the subsequent
 	 * BCS/RCS block-copy read of this staging GPUVM are L3-cached. */
@@ -474,20 +493,19 @@ static int load_image(int fd, const char *path, struct image_buf *buf)
 		return -1;
 	}
 
-	/* Convert RGBA → BGRA into Tile-4 layout */
+	/* Convert RGBA → BGRA into the platform render tiling */
 	{
 		const uint8_t *src = data;
-		uint8_t *dst = (uint8_t *)buf->map;
 
-		memset(dst, 0, buf->size);
+		memset(buf->map, 0, buf->size);
 		for (int y = 0; y < h; y++) {
 			for (int x = 0; x < w; x++) {
 				int si = (y * w + x) * 4;
-				uint32_t off = tile4_offset((uint32_t)x, (uint32_t)y, buf->stride);
-				dst[off + 0] = src[si + 2]; /* B */
-				dst[off + 1] = src[si + 1]; /* G */
-				dst[off + 2] = src[si + 0]; /* R */
-				dst[off + 3] = src[si + 3]; /* A */
+				uint32_t px = (uint32_t)src[si + 2] |		  /* B */
+							  ((uint32_t)src[si + 1] << 8) |  /* G */
+							  ((uint32_t)src[si + 0] << 16) | /* R */
+							  ((uint32_t)src[si + 3] << 24);  /* A */
+				put_pixel(buf->map, (uint32_t)x, (uint32_t)y, buf->stride, g_render_tiling, px);
 			}
 		}
 	}
@@ -505,8 +523,8 @@ static int create_red_fallback(int fd, struct image_buf *buf)
 {
 	buf->width = FALLBACK_W;
 	buf->height = FALLBACK_H;
-	buf->stride = compute_stride(FALLBACK_W, IEGD_TILING_4);
-	buf->size = compute_buf_size(buf->stride, buf->height, IEGD_TILING_4);
+	buf->stride = compute_stride(FALLBACK_W, g_render_tiling);
+	buf->size = compute_buf_size(buf->stride, buf->height, g_render_tiling);
 
 	/* WB — same rationale as load_image(). */
 	if (alloc_and_map(fd, buf->size, &buf->alloc, &buf->map, IEGD_ALLOC_BIND | IEGD_ALLOC_WB) < 0) {
@@ -517,7 +535,7 @@ static int create_red_fallback(int fd, struct image_buf *buf)
 	memset(dst, 0, buf->size);
 	for (uint32_t y = 0; y < FALLBACK_H; y++) {
 		for (uint32_t x = 0; x < FALLBACK_W; x++) {
-			*(uint32_t *)(dst + tile4_offset(x, y, buf->stride)) = RED_ARGB;
+			put_pixel(dst, x, y, buf->stride, g_render_tiling, RED_ARGB);
 		}
 	}
 
@@ -672,7 +690,7 @@ static int rt_render_frame(const struct rt_render_shared *sh, int eq_id, struct 
 									  .height = rimg->height,
 									  .stride = rimg->stride,
 									  .format = SURFACEFORMAT_B8G8R8A8_UNORM,
-									  .tiling = TILEMODE_TILE64,
+									  .tiling = g_render_tilemode,
 									  .mocs_index = 2,
 									  .gpu_addr = rimg->alloc.gpu_addr,
 									  .compression_format = rimg->compressed ? CMF_R8_G8_B8_A8 : 0};
@@ -698,7 +716,7 @@ static int rt_render_frame(const struct rt_render_shared *sh, int eq_id, struct 
 										  .height = sh->digits_img->height,
 										  .stride = sh->digits_img->stride,
 										  .format = SURFACEFORMAT_B8G8R8A8_UNORM,
-										  .tiling = TILEMODE_TILE64,
+										  .tiling = g_render_tilemode,
 										  .gpu_addr = sh->digits_img->alloc.gpu_addr};
 		if (fps_overlay_blit(&bctx, &dig_surf, cur_fps, dst_surf->width, dst_surf->height, 0.5f) < 0) {
 			return -1;
@@ -965,6 +983,25 @@ int main(int argc, char *argv[])
 	}
 	INFO("✓ Device opened (fd=%d)\n", fd);
 
+	/* Select render-surface tiling for this platform (device id via GET_INFO):
+	 * Tile-Y on Gen12/TGL, Tile-4 (Tile-64) on Xe2 (PTL/WCL). */
+	{
+		enum iegd_test_platform plat = iegd_platform_from_fd(fd);
+		uint32_t caps = iegd_caps_from_fd(fd);
+		g_render_tiling = iegd_caps_default_tiling(caps);
+		g_render_tilemode = iegd_tiling_to_tilemode(g_render_tiling);
+		g_prism_req_tiling = iegd_caps_default_tiling(caps);
+		/* Gen12/TGL uses different blit/3D command encodings than Xe2.  This
+		 * process runs its own build_blit, so it must select the Gen12 path
+		 * itself (bb_set_gen12 is per-process state), exactly like the Prism
+		 * compositor does in prism_init(). */
+		if (plat == IEGD_TEST_PLATFORM_TGL) {
+			bb_set_gen12(1);
+		}
+		INFO("  Platform: %s — texture tiling: %s, RT tiling: %s\n", iegd_name_from_fd(fd),
+			 tiling_name(g_render_tiling), tiling_name(g_prism_req_tiling));
+	}
+
 	/* Create exec queue for render engine (GUC submission) */
 	int eq_id = iegd_exec_queue_create_fn(fd);
 	if (eq_id < 0) {
@@ -976,15 +1013,18 @@ int main(int argc, char *argv[])
 
 	/* ── Display mode: try Prism compositor for window mode ──── */
 	if (!offscreen) {
-		/* Request CCS-backed shared buffers by default so the compositor
-		 * samples them via the flat-CCS pipe on both engines.  Set
-		 * IEGD_PRISM_CCS=0 to fall back to plain shared buffers. */
-		uint32_t prism_cf = CMF_R8_G8_B8_A8;
+		/* Request CCS-backed shared buffers so the compositor samples them via
+		 * the flat-CCS pipe on both engines, but only where the HW supports
+		 * flat-CCS (Gen12/TGL has none, so requesting COMPRESSED there just
+		 * draws an EOPNOTSUPP downgrade).  Set IEGD_PRISM_CCS=0 to force plain
+		 * shared buffers. */
+		uint32_t prism_cf = (g_prism_req_tiling == IEGD_TILING_4) ? CMF_R8_G8_B8_A8 : 0;
 		const char *ccs_env = getenv("IEGD_PRISM_CCS"); // NOLINT(concurrency-mt-unsafe)
 		if (ccs_env && ccs_env[0] && strcmp(ccs_env, "0") == 0) {
 			prism_cf = 0;
 		}
-		if (prism_connect(fd, &pc, "rt", win_x, win_y, win_w, win_h, IEGD_TILING_4, prism_cf, target_display) == 0) {
+		if (prism_connect(fd, &pc, "rt", win_x, win_y, win_w, win_h, g_prism_req_tiling, prism_cf, target_display) ==
+			0) {
 			use_prism = 1;
 			INFO("✓ Connected to Prism (id=%u, shared buf cf=0x%x)\n", pc.id, pc.buf_compression_format);
 		} else {
@@ -995,9 +1035,9 @@ int main(int argc, char *argv[])
 	/* Flat-CCS source-texture compression is safe in every mode: the RCS
 	 * sampler decompresses on read, and only *source* textures (loaded JPGs)
 	 * are promoted here — never the shared Prism/scanout FB, which we do not
-	 * own the allocation for. */
-	const int try_compress = 1;
-	INFO("  flat-CCS: enabled (source textures)\n");
+	 * own the allocation for.  Only attempt it where the HW supports flat-CCS. */
+	const int try_compress = !!(iegd_caps_from_fd(fd) & IEGD_CAP_FLAT_CCS);
+	INFO("  flat-CCS: %s (source textures)\n", try_compress ? "enabled" : "unsupported");
 
 	/* ── Step 2: Get framebuffer info (double-buffer aware) ──── */
 	INFO("\n[2/6] Getting framebuffer info...\n");
@@ -1072,7 +1112,7 @@ int main(int argc, char *argv[])
 		for (int d = 0; d < display_count && !offscreen; d++) {
 			struct render_display *rdisp = &displays[d];
 			char display_name[IEGD_DISPLAY_NAME_LEN];
-			int scanout_compressed = 1;
+			int scanout_compressed = try_compress;
 
 			snprintf(display_name, sizeof(display_name), "%s", rdisp->disp.display_name);
 			INFO("Output display: %s (index %u)%s\n", rdisp->disp.display_name, rdisp->disp.display_index,
@@ -1131,8 +1171,8 @@ int main(int argc, char *argv[])
 
 		fb.width = OFFSCREEN_W;
 		fb.height = OFFSCREEN_H;
-		fb.stride = compute_stride(OFFSCREEN_W, IEGD_TILING_4);
-		fb.size = compute_buf_size(fb.stride, OFFSCREEN_H, IEGD_TILING_4);
+		fb.stride = compute_stride(OFFSCREEN_W, g_render_tiling);
+		fb.size = compute_buf_size(fb.stride, OFFSCREEN_H, g_render_tiling);
 		fb.format = 0;
 
 		memset(&offscreen_alloc, 0, sizeof(offscreen_alloc));
@@ -1171,7 +1211,7 @@ int main(int argc, char *argv[])
 			.height = fb.height,
 			.stride = fb.stride,
 			.format = SURFACEFORMAT_B8G8R8A8_UNORM,
-			.tiling = TILEMODE_TILE64,
+			.tiling = g_render_tilemode,
 			.mocs_index = 2, /* IG_PAT: defer to PAT (matches xe/Mesa) */
 			.gpu_addr = fb.gpu_addr,
 			.compression_format = fb_compressed ? CMF_R8_G8_B8_A8 : 0,
@@ -1268,7 +1308,7 @@ int main(int argc, char *argv[])
 				.height = images[0].height,
 				.stride = images[0].stride,
 				.format = SURFACEFORMAT_B8G8R8A8_UNORM,
-				.tiling = TILEMODE_TILE64,
+				.tiling = g_render_tilemode,
 				.mocs_index = 2,
 				.gpu_addr = images[0].alloc.gpu_addr,
 				.compression_format = images[0].compressed ? CMF_R8_G8_B8_A8 : 0,
@@ -1347,7 +1387,7 @@ int main(int argc, char *argv[])
 			.height = bg_img->height,
 			.stride = bg_img->stride,
 			.format = SURFACEFORMAT_B8G8R8A8_UNORM,
-			.tiling = TILEMODE_TILE64,
+			.tiling = g_render_tilemode,
 			.mocs_index = 2,
 			.gpu_addr = bg_img->alloc.gpu_addr,
 			.compression_format = bg_img->compressed ? CMF_R8_G8_B8_A8 : 0,

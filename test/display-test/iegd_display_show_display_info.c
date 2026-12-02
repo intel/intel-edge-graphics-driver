@@ -22,6 +22,8 @@ static const char *tiling_name(u32 tiling)
 		return "X-tiled";
 	case IEGD_TILING_4:
 		return "Tile-4";
+	case IEGD_TILING_Y:
+		return "Tile-Y";
 	default:
 		return "Unknown";
 	}

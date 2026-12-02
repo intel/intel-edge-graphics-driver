@@ -8,14 +8,22 @@ with an optional prompt condition, `default`, `depends on`, `help`, and menus.
 Anything else is rejected rather than silently ignored, so the configurator can
 never disagree with what `make menuconfig` would do.
 
-One extension is read from comments, which Kconfig tools ignore:
+Two extensions are read from comments, which Kconfig tools ignore:
 
     config IEGD_ENABLE_DP
         bool "DisplayPort"
         # iegd-prune: hal/display/dp.c hal/display/dp.h
 
 lists the source files that are physically removed from a customer bundle when
-the symbol is disabled.
+the symbol is disabled, and
+
+    config IEGD_ENABLE_TGL
+        bool "Tiger Lake"
+        # iegd-require-one-of: IEGD_ENABLE_PTL
+
+says that at least one of this symbol and the one named must stay enabled.
+Kconfig cannot express that for two independently selectable options, so the
+Makefile rejects the configuration and the configurator enforces it.
 """
 
 from __future__ import annotations
@@ -26,6 +34,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 PRUNE_TAG = "# iegd-prune:"
+REQUIRE_TAG = "# iegd-require-one-of:"
 
 # Expression AST (JSON friendly, also evaluated by the page):
 #   ["sym", name] | ["const", bool] | ["not", e] | ["and", a, b] | ["or", a, b]
@@ -49,6 +58,8 @@ class Symbol:
     depends: Optional[Expr]
     help: tuple[str, ...]
     prune: tuple[str, ...]
+    # Symbol of which, together with this one, at least one must stay enabled.
+    require_one_of: tuple[str, ...] = ()
 
 
 def _tokenize(text: str) -> list[str]:
@@ -159,6 +170,7 @@ def parse_kconfig(path: Path) -> list[Symbol]:
                 name=cur["name"], prompt=cur["prompt"], prompt_if=cur["prompt_if"],
                 default=cur["default"], depends=cur["depends"],
                 help=tuple(cur["help"]), prune=tuple(cur["prune"]),
+                require_one_of=tuple(cur["require"]),
             ))
         cur = None
 
@@ -188,6 +200,8 @@ def parse_kconfig(path: Path) -> list[Symbol]:
         if stripped.startswith("#"):
             if cur is not None and indent > 0 and stripped.startswith(PRUNE_TAG):
                 cur["prune"].extend(stripped[len(PRUNE_TAG):].split())
+            elif cur is not None and indent > 0 and stripped.startswith(REQUIRE_TAG):
+                cur["require"].extend(stripped[len(REQUIRE_TAG):].split())
             continue
 
         keyword = stripped.split()[0]
@@ -199,7 +213,7 @@ def parse_kconfig(path: Path) -> list[Symbol]:
             finish()
             if keyword == "config":
                 cur = {"name": stripped.split()[1], "prompt": None, "prompt_if": None,
-                       "default": False, "default_seen": False, "depends": None, "help": [], "prune": []}
+                       "default": False, "default_seen": False, "depends": None, "help": [], "prune": [], "require": []}
             elif keyword == "menu":
                 menu_depth += 1
             elif keyword == "endmenu":
@@ -261,6 +275,9 @@ class KconfigModel:
             for ref in expr_symbols(sym.depends) | expr_symbols(sym.prompt_if):
                 if ref not in self.by_name:
                     raise ValueError(f"{sym.name} references undefined symbol {ref}")
+            for ref in sym.require_one_of:
+                if sym.prompt is None or ref not in self.by_name or self.by_name[ref].prompt is None:
+                    raise ValueError(f"{sym.name}: iegd-require-one-of needs two selectable symbols, got {ref}")
         self._check_acyclic()
 
     @classmethod
@@ -320,6 +337,9 @@ class KconfigModel:
         default (y); with S off, T has to stay on.  Together that is S || T.
         That only holds when nothing else can force S off, so a symbol with
         `depends on` yields no pair.
+
+        A symbol annotated `# iegd-require-one-of: T` also yields (S, T); both
+        stay independently selectable and the rule is enforced outside Kconfig.
         """
         pairs = []
         for sym in self.selectable:
@@ -329,6 +349,7 @@ class KconfigModel:
                     and sym.depends is None
                     and self.by_name[cond[1]].prompt is not None):
                 pairs.append((sym.name, cond[1]))
+            pairs.extend((sym.name, other) for other in sym.require_one_of)
         return pairs
 
     def required_on(self, name: str) -> set[str]:

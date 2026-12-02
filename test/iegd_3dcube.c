@@ -41,12 +41,23 @@
 #include <iegd_ioctl.h>
 
 #define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_HDR /* drop HDR/linear paths: they pull in pow() from libm */
+#define STBI_NO_LINEAR
 #include "stb_image.h"
 #include "iegd_tiles_helper.h"
 #include "iegd_test_err.h"
 #define PRISM_CLIENT_IMPLEMENTATION
 #include "iegd_prism_client.h"
 #include "build_render_bb.h"
+#include "iegd_platform_helper.h"
+#include "gen12_cube_shaders.h"
+
+/* Platform-selected tiling, set in main() after the device opens.
+ * Gen12/TGL: textures must be Tile-Y (no Tile-4 in HW); the compositor/RT uses
+ * the platform default (Tile-Y on TGL, which scans out Tile-Y). */
+static uint32_t g_cube_tex_tiling = IEGD_TILING_4;
+static uint32_t g_cube_tex_tilemode = TILEMODE_TILE64;
+static uint32_t g_cube_fb_req_tiling = IEGD_TILING_4;
 
 /* ══════════════════════════════════════════════════════════════════════
  *  HW constants unique to 3D cube (PTL / Xe2)
@@ -62,6 +73,12 @@
 
 #define GENXE2_3DSTATE_CONSTANT_ALL GEN4_3D(3, 0, 0x6D)
 #define CONST_ALL_ALL (0x1Fu << 8)
+
+/* Gen12 per-stage push constant command (11 DW: cmd + 2 read-length + 4x64-bit bufs) */
+#define GEN7_3DSTATE_CONSTANT_VS GEN4_3D(3, 0, 0x15)
+
+/* Gen12 depth clear value command (3 DW) */
+#define GEN7_3DSTATE_CLEAR_PARAMS GEN4_3D(3, 0, 0x04)
 
 #define GEN8_3DSTATE_VF_SGVS GEN4_3D(3, 0, 0x4A)
 #define GEN8_3DSTATE_VFG GEN4_3D(3, 0, 0x57)
@@ -266,7 +283,7 @@ static int load_textures(const char *exe_path, struct texture_info textures[6])
 
 		textures[count].width = (uint32_t)w;
 		textures[count].height = (uint32_t)h;
-		textures[count].stride = compute_stride((uint32_t)w, IEGD_TILING_4);
+		textures[count].stride = compute_stride((uint32_t)w, g_cube_tex_tiling);
 		textures[count].pixels = rgb;
 		printf("  texture[%d]: %s %dx%d\n", count, ent->d_name, w, h);
 		count++;
@@ -282,6 +299,51 @@ static int load_textures(const char *exe_path, struct texture_info textures[6])
 /* ══════════════════════════════════════════════════════════════════════
  *  Matrix math (column-major)
  * ══════════════════════════════════════════════════════════════════════ */
+
+/* Local libm-free trig/sqrt (visual-only MVP math). Avoids linking libm.so,
+ * whose symbol versions can exceed the target's glibc. sqrt uses the hardware
+ * instruction; sin/cos reduce in double precision to [-PI/2,PI/2] before a degree-9 Taylor. */
+static float lm_sqrtf(float x)
+{
+	if (x <= 0.0f) {
+		return 0.0f;
+	}
+	union
+	{
+		float f;
+		uint32_t i;
+	} u = {x};
+	u.i = (u.i >> 1) + 0x1fc00000u; /* bit-hack initial estimate */
+	float g = u.f;
+	for (int i = 0; i < 4; i++) {
+		g = 0.5f * (g + x / g); /* Newton-Raphson */
+	}
+	return g;
+}
+
+static float lm_sinf(double x)
+{
+	const double PI = 3.14159265358979323846;
+	const double HALF_PI = 1.57079632679489661923;
+	const double TWO_PI = 6.28318530717958647692;
+	x -= TWO_PI * (double)(long)((x / TWO_PI) + (x >= 0.0 ? 0.5 : -0.5));
+	if (x > PI) {
+		x -= TWO_PI;
+	} else if (x < -PI) {
+		x += TWO_PI;
+	}
+	if (x > HALF_PI) {
+		x = PI - x;
+	} else if (x < -HALF_PI) {
+		x = -PI - x;
+	}
+	double x2 = x * x;
+	return (float)(x * (1.0 + x2 * (-1.0 / 6 + x2 * (1.0 / 120 + x2 * (-1.0 / 5040 + x2 * (1.0 / 362880))))));
+}
+
+static float lm_cosf(double x) { return lm_sinf(x + 1.57079632679489661923); }
+
+static float lm_tanf(double x) { return lm_sinf(x) / lm_cosf(x); }
 
 /** mat4_identity - Set @m to the 4x4 identity matrix (column-major). */
 static void mat4_identity(float *m)
@@ -310,7 +372,7 @@ static void mat4_multiply(float *out, const float *a, const float *b)
 /** mat4_perspective - Build a perspective projection matrix (column-major). */
 static void mat4_perspective(float *m, float fovY, float aspect, float nearZ, float farZ)
 {
-	float f = 1.0f / tanf(fovY * 0.5f);
+	float f = 1.0f / lm_tanf(fovY * 0.5f);
 	for (int i = 0; i < 16; i++) {
 		m[i] = 0.0f;
 	}
@@ -331,23 +393,23 @@ static void mat4_translate(float *m, float x, float y, float z)
 }
 
 /** mat4_rotate - Build an axis-angle rotation matrix (column-major). */
-static void mat4_rotate(float *m, float angle, float ax, float ay, float az)
+static void mat4_rotate(float *m, double angle, float ax, float ay, float az)
 {
-	float c = cosf(angle), s = sinf(angle), ic = 1.0f - c;
-	float len = sqrtf(ax * ax + ay * ay + az * az);
+	float c = lm_cosf(angle), s = lm_sinf(angle), ic = 1.0f - c;
+	float len = lm_sqrtf((ax * ax) + (ay * ay) + (az * az));
 	ax /= len;
 	ay /= len;
 	az /= len;
 	mat4_identity(m);
-	m[0] = ax * ax * ic + c;
-	m[1] = ay * ax * ic + az * s;
-	m[2] = az * ax * ic - ay * s;
-	m[4] = ax * ay * ic - az * s;
-	m[5] = ay * ay * ic + c;
-	m[6] = az * ay * ic + ax * s;
-	m[8] = ax * az * ic + ay * s;
-	m[9] = ay * az * ic - ax * s;
-	m[10] = az * az * ic + c;
+	m[0] = (ax * ax * ic) + c;
+	m[1] = (ay * ax * ic) + (az * s);
+	m[2] = (az * ax * ic) - (ay * s);
+	m[4] = (ax * ay * ic) - (az * s);
+	m[5] = (ay * ay * ic) + c;
+	m[6] = (az * ay * ic) + (ax * s);
+	m[8] = (ax * az * ic) + (ay * s);
+	m[9] = (ay * az * ic) - (ax * s);
+	m[10] = (az * az * ic) + c;
 }
 
 /* Static interleaved VB: model-space XYZ (3 floats) + UV (2 floats) + faceIdx (1 float) per vertex, 24 bytes/vert */
@@ -622,15 +684,23 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 
 	/* Clear PS kernel (solid black) */
 	uint32_t pss_off = alloc_state(c, sizeof(ps_clear_black_kernel) / 4, 64);
-	memcpy(&batch[c->si], ps_clear_black_kernel, sizeof(ps_clear_black_kernel));
+	memcpy(&batch[c->si], g_bb_gen12 ? gen12_cube_clear_black_ps : ps_clear_black_kernel,
+		   sizeof(ps_clear_black_kernel));
 
 	/* Texture-sampling PS kernel (shared for all faces) */
-	uint32_t tex_ps_off = alloc_state(c, sizeof(xe2_texture_kernel) / 4, 64);
-	memcpy(&batch[c->si], xe2_texture_kernel, sizeof(xe2_texture_kernel));
+	uint32_t tex_ps_bytes =
+		g_bb_gen12 ? (uint32_t)sizeof(gen12_render_copy_kernel) : (uint32_t)sizeof(xe2_texture_kernel);
+	uint32_t tex_ps_off = alloc_state(c, tex_ps_bytes / 4, 64);
+	if (g_bb_gen12) {
+		memcpy(&batch[c->si], gen12_render_copy_kernel, sizeof(gen12_render_copy_kernel));
+	} else {
+		memcpy(&batch[c->si], xe2_texture_kernel, tex_ps_bytes);
+	}
 
 	/* VS kernel (MVP transform + UV passthrough) */
-	uint32_t vs_off = alloc_state(c, sizeof(xe2_vs_kernel) / 4, 64);
-	memcpy(&batch[c->si], xe2_vs_kernel, sizeof(xe2_vs_kernel));
+	uint32_t vs_bytes = g_bb_gen12 ? (uint32_t)sizeof(gen12_cube_vs) : (uint32_t)sizeof(xe2_vs_kernel);
+	uint32_t vs_off = alloc_state(c, vs_bytes / 4, 64);
+	memcpy(&batch[c->si], g_bb_gen12 ? (const void *)gen12_cube_vs : (const void *)xe2_vs_kernel, vs_bytes);
 
 	/* Sampler state: 6 identical samplers (LINEAR, CLAMP) — 6*4=24 DW, 64-byte aligned */
 	uint32_t sampler_off = alloc_state(c, 24, 64);
@@ -700,11 +770,18 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 		tex_ss_off[i] = alloc_state(c, 16, 64);
 		uint32_t s = c->si;
 		if (num_textures > 0) {
-			batch[s + 0] = ((uint32_t)SURFACE_2D << 29) | (1u << 28) |		   /* Surface Array */
-						   (SURFACEFORMAT_B8G8R8A8_UNORM << 18) | (1u << 16) | /* VALIGN_4 */
-						   (3u << 14) |										   /* HALIGN_128 */
-						   (TILEMODE_TILE64 << 12) |						   /* Tile-4 */
-						   0x3Fu;											   /* Cube Face Enable (all) */
+			if (g_bb_gen12) {
+				/* Gen12/TGL: plain 2D Tile-Y texture (no Tile-4, no cube array). */
+				batch[s + 0] = (SURFACE_2D << 29) | (SURFACEFORMAT_B8G8R8A8_UNORM << 18) | (1u << 16) | /* VALIGN_4 */
+							   (3u << 14) |																/* HALIGN_16 */
+							   (g_cube_tex_tilemode << 12);												/* Tile-Y */
+			} else {
+				batch[s + 0] = (SURFACE_2D << 29) | (1u << 28) |				   /* Surface Array */
+							   (SURFACEFORMAT_B8G8R8A8_UNORM << 18) | (1u << 16) | /* VALIGN_4 */
+							   (3u << 14) |										   /* HALIGN_128 */
+							   (TILEMODE_TILE64 << 12) |						   /* Tile-4 */
+							   0x3Fu;											   /* Cube Face Enable (all) */
+			}
 			batch[s + 1] = (2u << 24) |										   /* MOCS=2 */
 						   ((textures[ti].height + 3) / 4);					   /* QPitch (height/VALIGN) */
 			batch[s + 2] = ((textures[ti].height - 1) << 16) | (textures[ti].width - 1);
@@ -719,13 +796,18 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 		p->tex_ss9[i] = s + 9;
 	}
 
-	/* Per-face binding tables (bt[0]=RT, bt[1]=texture) — 8 DW, 32-byte aligned */
-	uint32_t cube_bt_off = alloc_state(c, 8, 32);
-	{
+	/* Per-face tables let Gen12 use its UV-only, single-texture pixel shader. */
+	uint32_t cube_bt_off[6] = {0};
+	for (i = 0; i < (g_bb_gen12 ? 6u : 1u); i++) {
+		cube_bt_off[i] = alloc_state(c, 8, 32);
 		uint32_t s = c->si;
-		batch[s + 0] = xss_off; /* bt[0] = render target */
-		for (i = 0; i < 6; i++) {
-			batch[s + 1 + i] = tex_ss_off[i]; /* bt[1..6] = face textures */
+		batch[s] = xss_off;
+		if (g_bb_gen12) {
+			batch[s + 1] = tex_ss_off[i];
+		} else {
+			for (uint32_t face = 0; face < 6; face++) {
+				batch[s + 1 + face] = tex_ss_off[face];
+			}
 		}
 	}
 
@@ -757,10 +839,13 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 	if (cc_off == (uint32_t)-1 || blend_off == (uint32_t)-1 || ccvp_off == (uint32_t)-1 || sfvp_off == (uint32_t)-1 ||
 		scis_off == (uint32_t)-1 || pss_off == (uint32_t)-1 || tex_ps_off == (uint32_t)-1 || vs_off == (uint32_t)-1 ||
 		sampler_off == (uint32_t)-1 || cbt_off == (uint32_t)-1 || css_off == (uint32_t)-1 || xss_off == (uint32_t)-1 ||
-		cube_bt_off == (uint32_t)-1 || cvb_off == (uint32_t)-1 || cubevb_off == (uint32_t)-1 ||
-		mvp_off == (uint32_t)-1 || tex_ss_off[0] == (uint32_t)-1 || tex_ss_off[1] == (uint32_t)-1 ||
-		tex_ss_off[2] == (uint32_t)-1 || tex_ss_off[3] == (uint32_t)-1 || tex_ss_off[4] == (uint32_t)-1 ||
-		tex_ss_off[5] == (uint32_t)-1) {
+		cube_bt_off[0] == (uint32_t)-1 ||
+		(g_bb_gen12 &&
+		 (cube_bt_off[1] == (uint32_t)-1 || cube_bt_off[2] == (uint32_t)-1 || cube_bt_off[3] == (uint32_t)-1 ||
+		  cube_bt_off[4] == (uint32_t)-1 || cube_bt_off[5] == (uint32_t)-1)) ||
+		cvb_off == (uint32_t)-1 || cubevb_off == (uint32_t)-1 || mvp_off == (uint32_t)-1 ||
+		tex_ss_off[0] == (uint32_t)-1 || tex_ss_off[1] == (uint32_t)-1 || tex_ss_off[2] == (uint32_t)-1 ||
+		tex_ss_off[3] == (uint32_t)-1 || tex_ss_off[4] == (uint32_t)-1 || tex_ss_off[5] == (uint32_t)-1) {
 		return -1;
 	}
 
@@ -827,19 +912,30 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 	O(GEN8_3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP);
 	O(sfvp_off);
 
-	/* URB (Xe2 format: 3 DW each) */
-	O(GENXE2_3DSTATE_URB_ALLOC_VS);
-	O(0x00801000);
-	O(0x17001700);
-	O(GENXE2_3DSTATE_URB_ALLOC_HS);
-	O(0x00801000);
-	O(0x00000000);
-	O(GENXE2_3DSTATE_URB_ALLOC_DS);
-	O(0x00801000);
-	O(0x00000000);
-	O(GENXE2_3DSTATE_URB_ALLOC_GS);
-	O(0x00801000);
-	O(0x00000000);
+	if (g_bb_gen12) {
+		uint32_t vs_entries = 64, vs_size = 2, vs_start = 4;
+		O(GEN7_3DSTATE_URB_VS);
+		O(vs_entries | ((vs_size - 1) << 16) | (vs_start << 25));
+		O(GEN7_3DSTATE_URB_GS);
+		O(vs_start << 25);
+		O(GEN7_3DSTATE_URB_HS);
+		O(vs_start << 25);
+		O(GEN7_3DSTATE_URB_DS);
+		O(vs_start << 25);
+	} else {
+		O(GENXE2_3DSTATE_URB_ALLOC_VS);
+		O(0x00801000);
+		O(0x17001700u);
+		O(GENXE2_3DSTATE_URB_ALLOC_HS);
+		O(0x00801000);
+		O(0x00000000);
+		O(GENXE2_3DSTATE_URB_ALLOC_DS);
+		O(0x00801000);
+		O(0x00000000);
+		O(GENXE2_3DSTATE_URB_ALLOC_GS);
+		O(0x00801000);
+		O(0x00000000);
+	}
 
 	O(GEN7_3DSTATE_BLEND_STATE_POINTERS);
 	O(blend_off | 1);
@@ -851,8 +947,8 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 	O(GEN6_3DSTATE_SAMPLE_MASK);
 	O(0xFFFF);
 
-	O(GEN8_3DSTATE_WM_HZ_OP | (6 - 2));
-	for (i = 0; i < 5; i++) {
+	O(GEN8_3DSTATE_WM_HZ_OP | (g_bb_gen12 ? (5 - 2) : (6 - 2)));
+	for (i = 0; i < (g_bb_gen12 ? 4 : 5); i++) {
 		O(0);
 	}
 
@@ -906,8 +1002,10 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 
 	/* ═══ CLEAR PASS ═══ */
 
-	O(GENXE2_3DSTATE_CONSTANT_ALL | CONST_ALL_ALL);
-	O(0x00000002);
+	if (!g_bb_gen12) {
+		O(GENXE2_3DSTATE_CONSTANT_ALL | CONST_ALL_ALL);
+		O(0x00000002);
+	}
 
 	O(GEN6_3DSTATE_VS | (9 - 2));
 	for (i = 0; i < 8; i++) {
@@ -929,11 +1027,11 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 	O(0x0003ffe0); /* Force Zero RTA, Max Point Width */
 
 	O(GEN7_3DSTATE_SBE | (6 - 2));
-	O(GEN8_SBE_FORCE_URB_ENTRY_READ_LENGTH | GEN8_SBE_FORCE_URB_ENTRY_READ_OFFSET | (2u << GEN7_SBE_NUM_OUTPUTS_SHIFT) |
-	  (1u << 21) | /* Attribute Swizzle Enable */
+	O(GEN8_SBE_FORCE_URB_ENTRY_READ_LENGTH | GEN8_SBE_FORCE_URB_ENTRY_READ_OFFSET |
+	  ((g_bb_gen12 ? 1u : 2u) << GEN7_SBE_NUM_OUTPUTS_SHIFT) | (1u << 21) | /* Attribute Swizzle Enable */
 	  (1u << GEN7_SBE_URB_ENTRY_READ_LENGTH_SHIFT) | (1u << GEN8_SBE_URB_ENTRY_READ_OFFSET_SHIFT));
 	O(0);
-	O(0x00000002); /* Constant Interpolation Enable: attr 1 (faceIdx) only */
+	O(g_bb_gen12 ? 0u : 0x00000002u); /* Xe2 uses constant-interpolated faceIdx. */
 	O(0xffffffff); /* Active Component Format: all XYZW */
 	O(0xffffffff);
 
@@ -976,17 +1074,19 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 	for (i = 0; i < 4; i++) {
 		O(0);
 	}
-	/* Null stencil (8 DW) */
-	O(GEN8_3DSTATE_STENCIL_BUFFER | (8 - 2));
+	/* Null stencil (Gen12: 5 DW, Xe2: 8 DW) */
+	O(GEN8_3DSTATE_STENCIL_BUFFER | (g_bb_gen12 ? (5 - 2) : (8 - 2)));
 	O(0xe0000000);
 	O(0);
 	O(0);
 	O(0);
-	O(0x00000002);
-	O(0);
-	O(0);
+	if (!g_bb_gen12) {
+		O(0x00000002);
+		O(0);
+		O(0);
+	}
 
-	O(GENXE2_3DSTATE_DRAWING_RECTANGLE_FAST | (4 - 2));
+	O((g_bb_gen12 ? GEN6_3DSTATE_DRAWING_RECTANGLE : GENXE2_3DSTATE_DRAWING_RECTANGLE_FAST) | (4 - 2));
 	O(0);
 	O(((fh - 1) << 16) | (fw - 1));
 	O(0);
@@ -1027,13 +1127,13 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 		O(0);
 	}
 	O(GEN7_3DSTATE_PS | (12 - 2));
-	O(pss_off | 1);
+	O(g_bb_gen12 ? pss_off : (pss_off | 1));
 	O(0);
 	O(1u << 18);
 	O(0);
 	O(0);
 	O((62u << 23) | (1u << 1));
-	O((6u << 16) | (3u << 24));
+	O((6u << 16) | (g_bb_gen12 ? 0u : (3u << 24)));
 	O(0);
 	O(0);
 	O(0);
@@ -1105,19 +1205,22 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 		/* DW5: MOCS */
 		O(0x00000002);
 		/* DW6: Tiled Mode = TILE4, Mip Tail Start LOD=1 */
-		O((3u << 30) | (1u << 26));
+		/* DW6: Gen12 depth is implicitly Y-major (no tile field); Xe2 sets Tile4. */
+		O((g_bb_gen12 ? 0u : (3u << 30)) | (1u << 26));
 		/* DW7: QPitch */
 		O((fh + 3) / 4);
 
-		/* Null stencil (8 DW) — must come before HIER_DEPTH per reference order */
-		O(GEN8_3DSTATE_STENCIL_BUFFER | (8 - 2));
+		/* Null stencil (Gen12: 5 DW, Xe2: 8 DW) — before HIER_DEPTH. */
+		O(GEN8_3DSTATE_STENCIL_BUFFER | (g_bb_gen12 ? (5 - 2) : (8 - 2)));
 		O(0xe0000000); /* SURFTYPE_NULL */
 		O(0);
 		O(0);
 		O(0);
-		O(0x00000002); /* MOCS=2 */
-		O(0);
-		O(0);
+		if (!g_bb_gen12) {
+			O(0x00000002); /* MOCS=2 */
+			O(0);
+			O(0);
+		}
 
 		/* Real HiZ buffer (5 DW) */
 		O(GEN8_3DSTATE_HIER_DEPTH_BUFFER | (5 - 2));
@@ -1135,14 +1238,23 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 	}
 
 	/* ═══ HiZ fast-clear (replaces CPU depth clear) ═══ */
+	if (g_bb_gen12) {
+		/* Gen12 takes the depth clear value from 3DSTATE_CLEAR_PARAMS (not from
+		 * a WM_HZ_OP DW), and WM_HZ_OP is 5 DW (no clear-value dword). */
+		O(GEN7_3DSTATE_CLEAR_PARAMS | 1);
+		O(0x3F800000); /* Depth Clear Value = 1.0 */
+		O(0x00000001); /* Depth Clear Value Valid */
+	}
 	/* Step 1: WM_HZ_OP — enable fast clear */
-	O(GEN8_3DSTATE_WM_HZ_OP | (6 - 2));
+	O(GEN8_3DSTATE_WM_HZ_OP | (g_bb_gen12 ? (5 - 2) : (6 - 2)));
 	O((1u << 30) |		/* Full Surface Depth and Stencil Clear */
 	  (1u << 25));		/* Depth Buffer Clear Enable */
 	O(0);				/* Clear Rectangle Min: (0, 0) */
 	O((fh << 16) | fw); /* Clear Rectangle Max: (width, height) */
 	O(0x0000FFFF);		/* Sample Mask = 0xFFFF */
-	O(0x3F800000);		/* Depth Clear Value = 1.0f */
+	if (!g_bb_gen12) {
+		O(0x3F800000); /* Xe2: Depth Clear Value = 1.0f (Gen12 uses CLEAR_PARAMS) */
+	}
 
 	/* Step 2: PIPE_CONTROL to trigger the HZ_OP */
 	O(GFX3_PIPE_CONTROL | (6 - 2));
@@ -1153,12 +1265,14 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 	O(0);
 
 	/* Step 3: WM_HZ_OP — disable (all zeros) */
-	O(GEN8_3DSTATE_WM_HZ_OP | (6 - 2));
+	O(GEN8_3DSTATE_WM_HZ_OP | (g_bb_gen12 ? (5 - 2) : (6 - 2)));
 	O(0);
 	O(0);
 	O(0);
 	O(0);
-	O(0);
+	if (!g_bb_gen12) {
+		O(0);
+	}
 
 	/* Step 4: PIPE_CONTROL — scoreboard stall + RT flush */
 	O(GFX3_PIPE_CONTROL | (6 - 2));
@@ -1172,7 +1286,7 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 	/* Reference DW1=0x00100143: DepthWriteEnable(bit20), DepthTestEnable(bit1),
 	   DepthTestFunction=LESS(2), StencilTestFunction=NEVER(1) */
 	O(GEN8_3DSTATE_WM_DEPTH_STENCIL | (4 - 2));
-	O(0x00100143);
+	O(0x00100143u); /* DepthWrite + DepthTest LESS */
 	O(0);
 	O(0);
 
@@ -1186,47 +1300,88 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 	O(0);
 	O(0x4c004808); /* Point Width=1.0 (State), Provoking Vertex settings */
 
-	/* Texture PS (SIMD32): 6 samplers, 7 BT entries, uses faceIdx for branching */
+	/* Texture PS: Xe2 branches on faceIdx; Gen12 samples one face per draw. */
 	O(GEN6_3DSTATE_CONSTANT_PS | (11 - 2));
 	for (i = 0; i < 10; i++) {
 		O(0);
 	}
 	O(GEN7_3DSTATE_PS | (12 - 2));
-	O(0); /* DW1: no kernel0 (SIMD32 only via kernel1) */
-	O(0); /* DW2 */
-	O((1u << 30) | (2u << GEN6_3DSTATE_WM_SAMPLER_COUNT_SHIFT) |
-	  (7u << GEN6_3DSTATE_WM_BINDING_TABLE_ENTRY_COUNT_SHIFT)); /* VME=1, 6 samplers, 7 BT entries */
-	O(0);														/* DW4: scratch */
-	O(0);														/* DW5 */
-	O(127u << GEN8_3DSTATE_PS_MAX_THREADS_SHIFT);				/* DW6: max threads=127, no SIMD16 */
-	O(6u << 8);													/* DW7: Dispatch GRF Start Register for kernel1 = 6 */
-	O(tex_ps_off | 3); /* DW8: Kernel1 Start Pointer + Enable(bit0) + SIMD32(bit1) */
-	O(0);			   /* DW9 */
-	O(0);			   /* DW10 */
-	O(0);			   /* DW11 */
+	if (g_bb_gen12) {
+		/* Gen12: UV-only single-texture copy shader, dispatched once per face. */
+		O(tex_ps_off); /* DW1: Kernel Start Pointer 0 */
+		O(0);		   /* DW2 */
+		O((1u << GEN6_3DSTATE_WM_SAMPLER_COUNT_SHIFT) | (2u << GEN6_3DSTATE_WM_BINDING_TABLE_ENTRY_COUNT_SHIFT));
+		O(0); /* DW4 */
+		O(0); /* DW5 */
+		O((62u << GEN8_3DSTATE_PS_MAX_THREADS_SHIFT) | GEN6_3DSTATE_WM_16_DISPATCH_ENABLE);
+		O(6u << GEN6_3DSTATE_WM_DISPATCH_START_GRF_0_SHIFT);
+		O(0); /* DW8 */
+		O(0); /* DW9 */
+		O(0); /* DW10 */
+		O(0); /* DW11 */
+	} else {
+		O(0); /* DW1: no kernel0 (SIMD32 only via kernel1) */
+		O(0); /* DW2 */
+		O((1u << 30) | (2u << GEN6_3DSTATE_WM_SAMPLER_COUNT_SHIFT) |
+		  (7u << GEN6_3DSTATE_WM_BINDING_TABLE_ENTRY_COUNT_SHIFT)); /* VME=1, 6 samplers, 7 BT entries */
+		O(0);														/* DW4: scratch */
+		O(0);														/* DW5 */
+		O(127u << GEN8_3DSTATE_PS_MAX_THREADS_SHIFT);				/* DW6: max threads=127, no SIMD16 */
+		O(6u << 8);		   /* DW7: Dispatch GRF Start Register for kernel1 = 6 */
+		O(tex_ps_off | 3); /* DW8: Kernel1 Start Pointer + Enable(bit0) + SIMD32(bit1) */
+		O(0);			   /* DW9 */
+		O(0);			   /* DW10 */
+		O(0);			   /* DW11 */
+	}
 
 	O(GEN8_3DSTATE_PS_BLEND | (2 - 2));
 	O(GEN8_PS_BLEND_HAS_WRITEABLE_RT);
 	O(GEN8_3DSTATE_PS_EXTRA | (2 - 2));
-	O(GEN8_PSX_PIXEL_SHADER_VALID);
+	O(GEN8_PSX_PIXEL_SHADER_VALID | (g_bb_gen12 ? GEN8_PSX_ATTRIBUTE_ENABLE : 0));
 
 	O(GEN7_3DSTATE_BINDING_TABLE_POINTERS_PS);
-	O(cube_bt_off);
+	O(cube_bt_off[0]);
 
 	O(GEN7_3DSTATE_SAMPLER_STATE_POINTERS_PS);
 	O(sampler_off);
 
-	/* ═══ VS push constants: MVP matrix via 3DSTATE_CONSTANT_ALL ═══ */
-	O(GENXE2_3DSTATE_CONSTANT_ALL | (1u << 8) | 2); /* VS only, DWord Length=2 */
-	O(0x00010002);									/* Pointer Buffer Mask=1, MOCS=2 */
-	p->const_vs_buf_lo = c->ci;
-	O(2); /* Read Length=2 in bits[4:0], addr_low patched at runtime */
-	p->const_vs_buf_hi = c->ci;
-	O(0); /* addr_high patched at runtime */
+	/* ═══ VS push constants: MVP matrix ═══ */
+	if (g_bb_gen12) {
+		/* Gen12 delivers VS push constants via 3DSTATE_CONSTANT_VS, not
+		 * CONSTANT_ALL. mesa places the MVP in constant buffer slot 3
+		 * (Read Length[3]=2 = 16 floats); buffers 0..2 unused. */
+		O(GEN7_3DSTATE_CONSTANT_VS | (4u << 8) | 9); /* MOCS=4, DWord Length=9 */
+		O(0);										 /* Read Length[0],[1] */
+		O(0x00020000);								 /* Read Length[3]=2 */
+		O(0);										 /* Buffer[0] lo */
+		O(0);										 /* Buffer[0] hi */
+		O(0);										 /* Buffer[1] lo */
+		O(0);										 /* Buffer[1] hi */
+		O(0);										 /* Buffer[2] lo */
+		O(0);										 /* Buffer[2] hi */
+		p->const_vs_buf_lo = c->ci;
+		O(0); /* Buffer[3] lo = MVP addr, patched at runtime */
+		p->const_vs_buf_hi = c->ci;
+		O(0); /* Buffer[3] hi, patched at runtime */
+	} else {
+		O(GENXE2_3DSTATE_CONSTANT_ALL | (1u << 8) | 2); /* VS only, DWord Length=2 */
+		O(0x00010002);									/* Pointer Buffer Mask=1, MOCS=2 */
+		p->const_vs_buf_lo = c->ci;
+		O(2); /* Read Length=2 in bits[4:0], addr_low patched at runtime */
+		p->const_vs_buf_hi = c->ci;
+		O(0); /* addr_high patched at runtime */
+	}
 
 	/* Clear PS constants (no PS push constants for cube pass) */
-	O(GENXE2_3DSTATE_CONSTANT_ALL | (1u << 12)); /* PS only, DWord Length=0 */
-	O(0x00000002);								 /* MOCS=2, Pointer Buffer Mask=0 */
+	if (g_bb_gen12) {
+		O(GEN6_3DSTATE_CONSTANT_PS | (11 - 2));
+		for (i = 0; i < 10; i++) {
+			O(0);
+		}
+	} else {
+		O(GENXE2_3DSTATE_CONSTANT_ALL | (1u << 12)); /* PS only, DWord Length=0 */
+		O(0x00000002);								 /* MOCS=2, Pointer Buffer Mask=0 */
+	}
 
 	/* ═══ Enable VS: MVP transform + UV passthrough ═══ */
 	O(GEN6_3DSTATE_VS | (9 - 2));
@@ -1236,7 +1391,7 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 	O(0);
 	O(0);
 	O(0x00201000); /* URB Read Offset=0, URB Read Length=2, Dispatch GRF Start=2 */
-	O(0x88400401); /* Enable=true, Statistics=true, Max Threads=545 */
+	O(g_bb_gen12 ? 0x88400405u : 0x88400401u); /* Enable, Statistics; Gen12 adds SIMD8 Dispatch Enable */
 	O(0);
 
 	O(GEN7_3DSTATE_BINDING_TABLE_POINTERS_VS);
@@ -1285,14 +1440,28 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 	O(0);
 	O(NUM_VERTS * CUBE_VERTEX_SIZE); /* 36 * 24 = 864 bytes */
 
-	/* Single draw call for all 36 vertices — PS branches on faceIdx */
-	O(GEN4_3DPRIMITIVE | (7 - 2));
-	O(0);
-	O(NUM_VERTS); /* 36 vertices */
-	O(0);		  /* start vertex */
-	O(1);
-	O(0);
-	O(0);
+	if (g_bb_gen12) {
+		for (i = 0; i < 6; i++) {
+			O(GEN7_3DSTATE_BINDING_TABLE_POINTERS_PS);
+			O(cube_bt_off[i]);
+			O(GEN4_3DPRIMITIVE | (7 - 2));
+			O(0);
+			O(6); /* one face */
+			O(i * 6);
+			O(1);
+			O(0);
+			O(0);
+		}
+	} else {
+		/* Xe2's pixel shader branches on faceIdx across all six faces. */
+		O(GEN4_3DPRIMITIVE | (7 - 2));
+		O(0);
+		O(NUM_VERTS);
+		O(0);
+		O(1);
+		O(0);
+		O(0);
+	}
 
 	/* End */
 	O(GFX3_PIPE_CONTROL | (6 - 2));
@@ -1388,9 +1557,15 @@ static int render_frame(int fd, struct gpuvm *bb, uint32_t *tmpl, uint32_t tmpl_
 	/* Write MVP matrix into push constant buffer area */
 	memcpy(&m[p->mvp_dw_idx], mvp, 16 * sizeof(float));
 
-	/* Patch 3DSTATE_CONSTANT_ALL buffer pointer to MVP data */
+	/* Patch VS push-constant buffer pointer to MVP data */
 	uint64_t mvp_gpu = bg + p->mvp_byte_off;
-	m[p->const_vs_buf_lo] = ((uint32_t)mvp_gpu & ~0x1Fu) | 2; /* Read Length=2 in bits[4:0] */
+	if (g_bb_gen12) {
+		/* CONSTANT_VS Buffer[3]: raw 32-byte-aligned address (read length is
+		 * carried separately in the command, not in the low address bits). */
+		m[p->const_vs_buf_lo] = (uint32_t)mvp_gpu;
+	} else {
+		m[p->const_vs_buf_lo] = ((uint32_t)mvp_gpu & ~0x1Fu) | 2; /* Read Length=2 in bits[4:0] */
+	}
 	m[p->const_vs_buf_hi] = (uint32_t)(mvp_gpu >> 32);
 
 	/* Depth buffer address */
@@ -1465,7 +1640,7 @@ struct cube_shared
  * @return 0 on success, -1 on failure.
  */
 static int cube_render_to(const struct cube_shared *sh, int eq_id, struct render_display *rdisp, uint32_t *tmpl,
-						  const struct patch_table *pts, struct local_fb_info *fb, float t, int show_fps,
+						  const struct patch_table *pts, struct local_fb_info *fb, double t, int show_fps,
 						  uint32_t cur_fps, struct gpuvm *bb, struct gpuvm *fps_bb)
 {
 	float proj[16], view[16], rotX[16], rotY[16], model[16], tmp[16], mvp[16];
@@ -1515,7 +1690,7 @@ static int cube_render_to(const struct cube_shared *sh, int eq_id, struct render
 				.height = sh->digits_h,
 				.stride = sh->digits_stride,
 				.format = SURFACEFORMAT_B8G8R8A8_UNORM,
-				.tiling = TILEMODE_TILE64,
+				.tiling = g_cube_tex_tilemode,
 				.gpu_addr = sh->digits_gpuvm->gpu,
 			};
 			struct blit_ctx bctx;
@@ -1585,7 +1760,7 @@ static void *cube_display_thread(void *arg)
 	while (!g_quit) {
 		struct timespec now;
 		clock_gettime(CLOCK_MONOTONIC, &now);
-		float t = (float)(now.tv_sec - c->sh->t0.tv_sec) + (float)(now.tv_nsec - c->sh->t0.tv_nsec) * 1e-9f;
+		double t = (double)(now.tv_sec - c->sh->t0.tv_sec) + ((double)(now.tv_nsec - c->sh->t0.tv_nsec) * 1e-9);
 
 		int back = 1 - c->rdisp->front_fb_index;
 		struct local_fb_info fb = c->rdisp->fbs[back];
@@ -1656,7 +1831,7 @@ int main(int argc, char *argv[])
 	struct gpuvm *tex_gpuvms[6] = {0};
 	uint64_t tex_gpus[6] = {0};
 	int tex_compressed[6] = {0};
-	const int try_compress = 1;
+	int try_compress = 1; /* gated on IEGD_CAP_FLAT_CCS once the device opens */
 	static uint32_t tmpls[MAX_OUTPUT_DISPLAYS][BB_SIZE / 4];
 	struct patch_table pts[MAX_OUTPUT_DISPLAYS] = {0};
 
@@ -1743,9 +1918,27 @@ int main(int argc, char *argv[])
 	signal(SIGINT, quit_handler);
 	signal(SIGTERM, quit_handler);
 
+	/* Gen12/TGL uses different 3D command encodings and EU shaders than Xe2, and
+	 * cannot tile textures as Tile-4. Select the Gen12 path for this process's
+	 * batches, Tile-Y textures, and Tile-Y compositor surfaces (TGL scans out
+	 * Tile-Y). */
+	{
+		enum iegd_test_platform plat = iegd_platform_from_fd(fd);
+		uint32_t caps = iegd_caps_from_fd(fd);
+		if (plat == IEGD_TEST_PLATFORM_TGL) {
+			bb_set_gen12(1);
+			g_cube_tex_tiling = IEGD_TILING_Y;
+			g_cube_tex_tilemode = TILEMODE_YMAJOR;
+			g_cube_fb_req_tiling = IEGD_TILING_Y;
+		}
+		/* Only attempt flat-CCS compression/promotion where the HW supports it. */
+		try_compress = !!(caps & IEGD_CAP_FLAT_CCS);
+		printf("Platform: %s\n", iegd_name_from_fd(fd));
+	}
+
 	/* ── Try Prism compositor — if available, use window mode ─── */
-	if (prism_connect(fd, &pc, "cube", win_x, win_y, win_w, win_h, IEGD_TILING_4, try_compress ? CMF_R8_G8_B8_A8 : 0,
-					  target_display) == 0) {
+	if (prism_connect(fd, &pc, "cube", win_x, win_y, win_w, win_h, g_cube_fb_req_tiling,
+					  try_compress ? CMF_R8_G8_B8_A8 : 0, target_display) == 0) {
 		use_prism = 1;
 		displays[0].fb_compressed = pc.buf_compression_format != 0;
 		printf("Prism compositor detected, connected (id=%u)%s\n", pc.id,
@@ -1910,7 +2103,7 @@ int main(int argc, char *argv[])
 		}
 		textures[0].width = fw_tex;
 		textures[0].height = fh_tex;
-		textures[0].stride = compute_stride(fw_tex, IEGD_TILING_4);
+		textures[0].stride = compute_stride(fw_tex, g_cube_tex_tiling);
 		textures[0].pixels = fallback;
 		num_textures = 1;
 		printf("  Using fallback checkerboard texture (%ux%u)\n", fw_tex, fh_tex);
@@ -1918,7 +2111,7 @@ int main(int argc, char *argv[])
 
 	/* Upload textures to GPU (Tile-4 swizzled) */
 	for (int i = 0; i < num_textures; i++) {
-		uint32_t sz = compute_buf_size(textures[i].stride, textures[i].height, IEGD_TILING_4);
+		uint32_t sz = compute_buf_size(textures[i].stride, textures[i].height, g_cube_tex_tiling);
 		tex_gpuvms[i] = alloc_gpuvm(fd, sz, IEGD_ALLOC_BIND);
 		if (!tex_gpuvms[i]) {
 			(void)dprintf(STDERR_FILENO, "ERROR: alloc_gpuvm for texture %d\n", i);
@@ -1934,7 +2127,7 @@ int main(int argc, char *argv[])
 		for (uint32_t y = 0; y < textures[i].height; y++) {
 			for (uint32_t x = 0; x < textures[i].width; x++) {
 				uint32_t pixel = ((uint32_t *)textures[i].pixels)[y * textures[i].width + x];
-				put_pixel(dst, x, y, textures[i].stride, IEGD_TILING_4, pixel);
+				put_pixel(dst, x, y, textures[i].stride, g_cube_tex_tiling, pixel);
 			}
 		}
 		munmap(dst, tex_gpuvms[i]->size);
@@ -2013,8 +2206,8 @@ int main(int argc, char *argv[])
 			}
 			digits_w = (uint32_t)dw;
 			digits_h = (uint32_t)dh;
-			digits_stride = compute_stride(digits_w, IEGD_TILING_4);
-			uint32_t dsz = compute_buf_size(digits_stride, digits_h, IEGD_TILING_4);
+			digits_stride = compute_stride(digits_w, g_cube_tex_tiling);
+			uint32_t dsz = compute_buf_size(digits_stride, digits_h, g_cube_tex_tiling);
 			digits_gpuvm = alloc_gpuvm(fd, dsz, IEGD_ALLOC_BIND);
 			if (digits_gpuvm) {
 				void *dm = map_gpuvm(fd, digits_gpuvm);
@@ -2024,7 +2217,7 @@ int main(int argc, char *argv[])
 						for (int x = 0; x < dw; x++) {
 							uint32_t px = 0;
 							memcpy(&px, &ddata[((size_t)y * dw + x) * 4], 4);
-							put_pixel(dm, (uint32_t)x, (uint32_t)y, digits_stride, IEGD_TILING_4, px);
+							put_pixel(dm, (uint32_t)x, (uint32_t)y, digits_stride, g_cube_tex_tiling, px);
 						}
 					}
 					munmap(dm, dsz);
@@ -2146,7 +2339,7 @@ int main(int argc, char *argv[])
 		while (!g_quit) {
 			struct timespec now;
 			clock_gettime(CLOCK_MONOTONIC, &now);
-			float t = (float)(now.tv_sec - sh.t0.tv_sec) + (float)(now.tv_nsec - sh.t0.tv_nsec) * 1e-9f;
+			double t = (double)(now.tv_sec - sh.t0.tv_sec) + ((double)(now.tv_nsec - sh.t0.tv_nsec) * 1e-9);
 
 			int prism_buf_idx = -1;
 			int rc = prism_next_buffer(&pc, &prism_buf_idx);

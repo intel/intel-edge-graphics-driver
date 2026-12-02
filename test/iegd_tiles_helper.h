@@ -30,6 +30,11 @@
 #define XTILE_WIDTH_B 512
 #define XTILE_HEIGHT 8
 
+/* ── Tile-Y geometry ─────────────────────────────────────────────────── */
+
+#define TILEY_WIDTH_B 128
+#define TILEY_HEIGHT 32
+
 /* ── Size helpers ────────────────────────────────────────────────────── */
 
 /**
@@ -115,6 +120,24 @@ static inline uint32_t xtile_offset(uint32_t x, uint32_t y, uint32_t stride)
 	return tile_base + local_y * XTILE_WIDTH_B + local_x;
 }
 
+/**
+ * @brief Byte offset for pixel (x, y) in a Tile-Y (Y-major) buffer.
+ *
+ * Tile-Y: 128B wide x 32 rows = 4KB tiles laid out left->right, top->bottom.
+ * Within a tile the layout is column-major in 16-byte columns: each 16B-wide
+ * column stores all 32 rows before the next column.
+ */
+static inline uint32_t tiley_offset(uint32_t x, uint32_t y, uint32_t stride)
+{
+	uint32_t byte_x = x * BYTES_PER_PIXEL;
+	uint32_t tile_row = y / TILEY_HEIGHT;
+	uint32_t tile_col = byte_x / TILEY_WIDTH_B;
+	uint32_t tile_base = (tile_row * stride * TILEY_HEIGHT) + (tile_col * (TILEY_WIDTH_B * TILEY_HEIGHT));
+	uint32_t tx = byte_x % TILEY_WIDTH_B;
+	uint32_t ty = y % TILEY_HEIGHT;
+	return tile_base + ((tx / 16) * (16 * TILEY_HEIGHT)) + (ty * 16) + (tx % 16);
+}
+
 /* ── Pixel accessors ─────────────────────────────────────────────────── */
 
 /**
@@ -131,6 +154,9 @@ static inline void put_pixel(void *map, uint32_t x, uint32_t y, uint32_t stride,
 		break;
 	case IEGD_TILING_4:
 		off = tile4_offset(x, y, stride);
+		break;
+	case IEGD_TILING_Y:
+		off = tiley_offset(x, y, stride);
 		break;
 	default: /* linear */
 		off = y * stride + x * BYTES_PER_PIXEL;
@@ -153,6 +179,9 @@ static inline uint32_t get_pixel(const void *map, uint32_t x, uint32_t y, uint32
 		break;
 	case IEGD_TILING_4:
 		off = tile4_offset(x, y, stride);
+		break;
+	case IEGD_TILING_Y:
+		off = tiley_offset(x, y, stride);
 		break;
 	default: /* linear */
 		off = y * stride + x * BYTES_PER_PIXEL;
@@ -190,6 +219,9 @@ static inline uint32_t compute_stride(uint32_t width, uint32_t tiling)
 		}
 		return s;
 	}
+	case IEGD_TILING_Y:
+		/* Y-tile pitch must be a multiple of the 128-byte tile width. */
+		return (raw + TILEY_WIDTH_B - 1) & ~(TILEY_WIDTH_B - 1);
 	default: /* linear */
 		return (raw + 63) & ~63u;
 	}
@@ -207,6 +239,10 @@ static inline uint32_t compute_buf_size(uint32_t stride, uint32_t height, uint32
 	}
 	case IEGD_TILING_4:
 		return tile64_size(stride, height);
+	case IEGD_TILING_Y: {
+		uint32_t aligned_h = (height + TILEY_HEIGHT - 1) & ~(TILEY_HEIGHT - 1);
+		return stride * aligned_h;
+	}
 	default:
 		return stride * height;
 	}
@@ -221,6 +257,8 @@ static inline const char *tiling_name(uint32_t tiling)
 		return "xtile";
 	case IEGD_TILING_4:
 		return "tile4";
+	case IEGD_TILING_Y:
+		return "tiley";
 	default:
 		return "linear";
 	}

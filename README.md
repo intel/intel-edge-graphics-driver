@@ -11,9 +11,10 @@ used as the reference implementation.
 ## Supported Hardware
 
 IEGD currently supports Panther Lake (PTL), Wildcat Lake (WCL), and Tiger Lake
-(TGL) integrated GPUs. Tiger Lake is display-only: GPU rendering is available
-on PTL and WCL only. Supported PCI device matching is defined in
-`ial/iegd_pci.c`.
+(TGL) integrated GPUs. GPU rendering is available on TGL, PTL, and WCL when
+built with `IEGD_ENABLE_RENDER=1`; OpenGL user-space integration also requires
+`IEGD_ENABLE_OPENGL_FEATURES=1`. TGL does not support flat-CCS compression.
+Supported PCI device matching is defined in `ial/iegd_pci.c`.
 
 ## Build
 
@@ -40,6 +41,9 @@ change the configuration:
 ```bash
 make menuconfig   # interactive configuration
 ```
+
+At least one platform (PTL/WCL or TGL) and one display protocol (HDMI or DP) must
+stay enabled; `make` stops with an error otherwise.
 
 `IEGD_ENABLE_<FEATURE>=...` on the `make` command line is rejected when it
 disagrees with `.config`; use the Kconfig targets instead.
@@ -113,8 +117,10 @@ Public documentation:
 
 The configurator is an optional packaging tool for producing a smaller source
 bundle for a selected implementation configuration. It currently supports
-choosing the DP, HDMI, EDID, and rendering components and generates a `.tar.gz`
-archive that contains a matching Kconfig `.config` and `defconfig`.
+choosing platforms (PTL/WCL, TGL), display components (DP, HDMI, EDID), and
+rendering, and generates a `.tar.gz` archive that contains a matching Kconfig
+`.config` and `defconfig`. At least one platform and one display protocol must
+stay selected.
 
 Run the configurator locally:
 
