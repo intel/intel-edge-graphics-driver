@@ -65,10 +65,10 @@ static void release_aux(const struct display_proto_ops *proto_ops, struct iegd_d
 
 static void disable_all_phys(struct iegd_device *iegd_dev)
 {
-	u8 port = 0;
+	unsigned int port = 0;
 
-	for (port = 0; port <= IEGD_MAX_PORT; port++) {
-		phy_disable(iegd_dev, port);
+	for (port = 0; port < iegd_dev->platform_desc->num_ddi_ports; port++) {
+		phy_disable(iegd_dev, (u8)port);
 	}
 }
 
@@ -817,8 +817,10 @@ int display_hw_init(struct iegd_device *iegd_dev, u32 width, u32 height, u32 por
 	INFO("iegd: ========================================\n");
 
 	/* Range-check the full-width values before narrowing, so e.g. port=257
-	 * is rejected instead of silently aliasing to port 1. */
-	if (port_param > IEGD_MAX_PORT || pipe_param > IEGD_MAX_PIPE) {
+	 * is rejected instead of silently aliasing to port 1.  IEGD_MAX_PORT is a
+	 * global cap: the platform decides how many of those ports it has. */
+	if (port_param > IEGD_MAX_PORT || port_param >= iegd_dev->platform_desc->num_ddi_ports ||
+		pipe_param > IEGD_MAX_PIPE) {
 		ERR("iegd: Invalid port/pipe: %u/%u\n", port_param, pipe_param);
 		return -EINVAL;
 	}
@@ -1381,7 +1383,7 @@ cleanup_dbuf:
 void display_gop_teardown_all(struct iegd_device *iegd_dev)
 {
 	u8 pipe = 0;
-	u8 port = 0;
+	unsigned int port = 0;
 	bool any_plane_active = false;
 	u8 plane = 0; // Currently, we only support plane 0 for each pipe.
 
@@ -1429,9 +1431,9 @@ void display_gop_teardown_all(struct iegd_device *iegd_dev)
 	 * port-to-pipe routing is unknown here, so power is released for all
 	 * ports and pipes at once rather than per port/pipe pair.
 	 */
-	for (port = 0; port <= IEGD_MAX_PORT; port++) {
+	for (port = 0; port < iegd_dev->platform_desc->num_ddi_ports; port++) {
 		DBG("iegd: GOP teardown: disabling DDI buffer on port %u\n", port);
-		disable_ddi_buf(iegd_dev, port);
+		disable_ddi_buf(iegd_dev, (u8)port);
 	}
 	for (pipe = 0; pipe <= IEGD_MAX_PIPE; pipe++) {
 		DBG("iegd: GOP teardown: disabling transcoder clock for pipe %u\n", pipe);

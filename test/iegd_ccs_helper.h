@@ -9,7 +9,7 @@
  * Header-only helpers extracted from iegd_render_test.c so iegd_prism (and
  * future clients) can promote CPU-filled staging GPUVMs to flat-CCS destinations
  * using the same recipe (compressed dst allocated with IEGD_ALLOC_COMPRESSED,
- * both sides MOCS 2 = IG_PAT so caching is driven by the PAT).
+ * both sides using MOCS value 2).
  *
  * This header is self-contained: it pulls in every libc/kernel header it
  * references (stdio/string/errno/unistd/sys/ioctl/sys/mman) as well as the
@@ -286,7 +286,7 @@ static inline int iegd_ccs_promote_gpuvm_to_compressed_rcs(int fd, uint32_t widt
 			.stride = stride,
 			.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 			.tiling = TILEMODE_TILE64,
-			.mocs_index = 2, /* IG_PAT: defer to PAT */
+			.mocs_index = 2, /* Xe2 MOCS value */
 			.gpu_addr = inout_alloc->gpu_addr,
 			.compression_format = 0,
 		};
@@ -296,7 +296,7 @@ static inline int iegd_ccs_promote_gpuvm_to_compressed_rcs(int fd, uint32_t widt
 			.stride = stride,
 			.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 			.tiling = TILEMODE_TILE64,
-			.mocs_index = 2, /* IG_PAT: defer to PAT */
+			.mocs_index = 2, /* Xe2 MOCS value */
 			.gpu_addr = dst_alloc.gpu_addr,
 			.compression_format = CMF_R8_G8_B8_A8,
 		};
@@ -412,7 +412,7 @@ static inline int iegd_ccs_promote_gpuvm_to_compressed_bcs(int fd, uint32_t widt
 			.stride = stride,
 			.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 			.tiling = TILEMODE_TILE64,
-			.mocs_index = 2, /* IG_PAT: defer to PAT */
+			.mocs_index = 2, /* Xe2 MOCS value */
 			.gpu_addr = inout_alloc->gpu_addr,
 			.compression_format = 0,
 		};
@@ -422,7 +422,7 @@ static inline int iegd_ccs_promote_gpuvm_to_compressed_bcs(int fd, uint32_t widt
 			.stride = stride,
 			.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 			.tiling = TILEMODE_TILE64,
-			.mocs_index = 2, /* IG_PAT: defer to PAT */
+			.mocs_index = 2, /* Xe2 MOCS value */
 			.gpu_addr = dst_alloc.gpu_addr,
 			.compression_format = CMF_R8_G8_B8_A8,
 		};

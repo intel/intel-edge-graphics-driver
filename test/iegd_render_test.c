@@ -550,7 +550,7 @@ static int create_red_fallback(int fd, struct image_buf *buf)
  * COMP_EN destination surface — same builder the framebuffer uses to
  * render into a compressed FB.
  *
- * Alloc uses WC + COMP_EN PAT 12 and MOCS 2 (IG_PAT → defer to PAT).
+ * Alloc uses WC + COMP_EN PAT 12; the surfaces use MOCS value 2 (Xe2 entry 1).
  *
  * On success the input buf is repointed at the new compressed alloc and
  * the original staging GPUVM/mapping is released; on any failure the
@@ -693,7 +693,8 @@ static int rt_render_frame(const struct rt_render_shared *sh, int eq_id, struct 
 									  .tiling = g_render_tilemode,
 									  .mocs_index = 2,
 									  .gpu_addr = rimg->alloc.gpu_addr,
-									  .compression_format = rimg->compressed ? CMF_R8_G8_B8_A8 : 0};
+									  .compression_format = rimg->compressed ? CMF_R8_G8_B8_A8 : 0,
+									  .cached = 1};
 		struct render_rect rsrc_rect = {.x = 0, .y = 0, .w = rimg->width, .h = rimg->height};
 		uint32_t width = rect->size < dst_surf->width ? rect->size : dst_surf->width;
 		uint32_t height = rect->size < dst_surf->height ? rect->size : dst_surf->height;
@@ -717,7 +718,8 @@ static int rt_render_frame(const struct rt_render_shared *sh, int eq_id, struct 
 										  .stride = sh->digits_img->stride,
 										  .format = SURFACEFORMAT_B8G8R8A8_UNORM,
 										  .tiling = g_render_tilemode,
-										  .gpu_addr = sh->digits_img->alloc.gpu_addr};
+										  .gpu_addr = sh->digits_img->alloc.gpu_addr,
+										  .cached = 1};
 		if (fps_overlay_blit(&bctx, &dig_surf, cur_fps, dst_surf->width, dst_surf->height, 0.5f) < 0) {
 			return -1;
 		}
@@ -938,7 +940,7 @@ int main(int argc, char *argv[])
 	struct prism_client pc;
 	prism_client_init(&pc);
 
-	struct image_buf images[MAX_IMAGES];
+	struct image_buf images[MAX_IMAGES] = {0};
 	int num_images = 0;
 
 	struct image_buf digits_img; /* FPS digit sprite sheet (160×16) */
@@ -1050,7 +1052,6 @@ int main(int argc, char *argv[])
 		 */
 		fb.width = (uint32_t)win_w;
 		fb.height = (uint32_t)win_h;
-		fb.stride = pc.buf_stride;
 		fb.size = pc.buf_size;
 
 		/* Pre-populate fb_surf for the pre-animation blits
@@ -1063,7 +1064,7 @@ int main(int argc, char *argv[])
 			.stride = pc.buf_stride,
 			.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 			.tiling = iegd_tiling_to_tilemode(pc.buf_tiling),
-			.mocs_index = 2, /* IG_PAT: defer to PAT (WB or WB+COMP_EN) */
+			.mocs_index = 2, /* Xe2 MOCS value; unused on Gen12 */
 			.gpu_addr = pc.bufs_alloc[0].gpu_addr,
 			.compression_format = pc.buf_compression_format,
 		};
@@ -1177,11 +1178,12 @@ int main(int argc, char *argv[])
 
 		memset(&offscreen_alloc, 0, sizeof(offscreen_alloc));
 		/* Try flat-CCS compressed alloc first when compression is allowed;
-		 * on failure fall back to a plain WC GPUVM.  Same policy as load_image(). */
+		 * on failure fall back to a plain GPUVM.  The offscreen FB is private
+		 * (never scanned out or shared), so both are WB. */
 		if (try_compress) {
 			offscreen_alloc.size = fb.size;
 			offscreen_alloc.vma_alignment = 4096;
-			offscreen_alloc.flags = IEGD_ALLOC_BIND | IEGD_ALLOC_COMPRESSED;
+			offscreen_alloc.flags = IEGD_ALLOC_BIND | IEGD_ALLOC_COMPRESSED | IEGD_ALLOC_WB;
 			if (ioctl(fd, IEGD_IOCTL_ALLOC_GPUVM, &offscreen_alloc) == 0) {
 				offscreen_map = mmap(NULL, fb.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, offscreen_alloc.handle);
 				if (offscreen_map == MAP_FAILED) {
@@ -1199,7 +1201,8 @@ int main(int argc, char *argv[])
 				INFO("  Compressed FB alloc failed — falling back to uncompressed\n");
 			}
 		}
-		if (!fb_compressed && alloc_and_map(fd, fb.size, &offscreen_alloc, &offscreen_map, IEGD_ALLOC_BIND) < 0) {
+		if (!fb_compressed &&
+			alloc_and_map(fd, fb.size, &offscreen_alloc, &offscreen_map, IEGD_ALLOC_BIND | IEGD_ALLOC_WB) < 0) {
 			ERR("Failed to allocate offscreen framebuffer\n");
 			goto out_close;
 		}
@@ -1212,9 +1215,10 @@ int main(int argc, char *argv[])
 			.stride = fb.stride,
 			.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 			.tiling = g_render_tilemode,
-			.mocs_index = 2, /* IG_PAT: defer to PAT (matches xe/Mesa) */
+			.mocs_index = 2, /* Xe2 MOCS value (matches Mesa); unused on Gen12 */
 			.gpu_addr = fb.gpu_addr,
 			.compression_format = fb_compressed ? CMF_R8_G8_B8_A8 : 0,
+			.cached = 1,
 		};
 		INFO("✓ Offscreen FB: %ux%u, stride=%u, gpu_addr=0x%016lx%s\n", fb.width, fb.height, fb.stride,
 			 (unsigned long)fb.gpu_addr, fb_compressed ? " (flat-CCS)" : "");
@@ -1312,6 +1316,7 @@ int main(int argc, char *argv[])
 				.mocs_index = 2,
 				.gpu_addr = images[0].alloc.gpu_addr,
 				.compression_format = images[0].compressed ? CMF_R8_G8_B8_A8 : 0,
+				.cached = 1,
 			};
 
 			struct render_rect red_rect = {
@@ -1391,6 +1396,7 @@ int main(int argc, char *argv[])
 			.mocs_index = 2,
 			.gpu_addr = bg_img->alloc.gpu_addr,
 			.compression_format = bg_img->compressed ? CMF_R8_G8_B8_A8 : 0,
+			.cached = 1,
 		};
 
 		struct render_rect bg_rect = {

@@ -654,6 +654,12 @@ static void iegd_hangcheck_handle_guc_reset(struct iegd_exec_queue *q, const cha
 
 	if (exec_queue_banned(q)) {
 		DBG("iegd: GuC reset for already-banned guc_id=%u (%s) — skipping\n", q->gctx->ctx_id, reason ? reason : "?");
+		/*
+		 * GuC reports the context dead.  If EXEC_QUEUE_DESTROY or closing the file banned it while a job was
+		 * running, nobody has cancelled that job's fence (hangcheck skips banned queues), so cancel it here;
+		 * it is idempotent if hangcheck already did.  No second GT reset: the ban accounted for recovery.
+		 */
+		iegd_hw_fence_cancel_ctx(&q->lrc[0].fence_ctx, -ECANCELED);
 		return;
 	}
 

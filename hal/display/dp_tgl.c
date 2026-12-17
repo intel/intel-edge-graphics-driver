@@ -7,6 +7,7 @@
 #include "iegd.h"
 #include "hal.h"
 #include "display/dp_platform.h"
+#include "display/tgl_phy.h"
 #include "regs/cmn_display_regs.h"
 
 #if IEGD_ENABLE_TGL
@@ -35,6 +36,18 @@ static int tgl_aux_init(struct iegd_device *iegd_dev, u8 port)
 		return -EOPNOTSUPP;
 	}
 
+	if (tgl_port_is_tc(port)) {
+		/*
+		 * Dekel PHY AUX: display must own the PHY, and the AUX channel must be
+		 * routed to the PHY rather than to Thunderbolt IO, before AUX power.
+		 */
+		ret = tgl_tc_port_get(port, TGL_TC_USER_AUX);
+		if (ret) {
+			return ret;
+		}
+		hal_rmw_reg(GEN12_DDI_AUX_CTL(port), GEN12_DDI_AUX_CTL_TBT_IO, 0);
+	}
+
 	hal_rmw_reg(GEN12_PWR_WELL_CTL_AUX2, 0, GEN12_AUX_IO_POWER_REQUEST(port));
 	ret = hal_wait_us(GEN12_PWR_WELL_CTL_AUX2, GEN12_AUX_IO_POWER_STATE(port), GEN12_AUX_IO_POWER_STATE(port),
 					  TGL_AUX_POWER_TIMEOUT_US, &ctl);
@@ -42,7 +55,20 @@ static int tgl_aux_init(struct iegd_device *iegd_dev, u8 port)
 		hal_rmw_reg(GEN12_PWR_WELL_CTL_AUX2, GEN12_AUX_IO_POWER_REQUEST(port), 0);
 		oal_udelay(10);
 		ERR("iegd: TGL AUX DDI-%c IO power-up timed out (AUX2=0x%08x)\n", 'A' + port, ctl);
+		tgl_tc_port_put(port, TGL_TC_USER_AUX);
 		return -ETIMEDOUT;
+	}
+
+	if (tgl_port_is_tc(port)) {
+		/* As in i915 a uC-health timeout is not fatal, but an all-ones PHY (TC-cold) is. */
+		ret = tgl_dkl_wait_uc_health(port);
+		if (ret == -EIO) {
+			hal_rmw_reg(GEN12_PWR_WELL_CTL_AUX2, GEN12_AUX_IO_POWER_REQUEST(port), 0);
+			oal_udelay(10);
+			ERR("iegd: TGL AUX DDI-%c: Dekel PHY reads all-ones (TC-cold)\n", 'A' + port);
+			tgl_tc_port_put(port, TGL_TC_USER_AUX);
+			return ret;
+		}
 	}
 
 	hal_write_reg(GEN12_DDI_AUX_CTL(port), GEN12_DDI_AUX_CTL_DONE | GEN12_DDI_AUX_CTL_TIMEOUT_ERROR |
@@ -58,6 +84,9 @@ static void tgl_aux_fini(struct iegd_device *iegd_dev, u8 port)
 
 	hal_rmw_reg(GEN12_PWR_WELL_CTL_AUX2, GEN12_AUX_IO_POWER_REQUEST(port), 0);
 	oal_udelay(10);
+	if (tgl_port_is_tc(port)) {
+		tgl_tc_port_put(port, TGL_TC_USER_AUX);
+	}
 }
 
 static u32 tgl_aux_transaction_control(u8 port)

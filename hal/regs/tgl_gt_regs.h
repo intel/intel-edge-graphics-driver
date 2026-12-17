@@ -71,8 +71,11 @@ extern const u32 gen12_pat_table[GEN12_PAT_TABLE_SIZE];
 #define LE_RSC(v)                               ((v) << 7)
 #define LE_SCC(v)                               ((v) << 8)
 #define LE_SSE(v)                               ((v) << 17)
+/* LE_0_PAGETABLE only defers to the PTE up to Gen11; on Gen12 it means the same as LE_1_UC. */
+#define LE_0_PAGETABLE                          LE_CACHEABILITY(0)
 #define LE_1_UC                                 LE_CACHEABILITY(1)
 #define LE_3_WB                                 LE_CACHEABILITY(3)
+#define LE_TC_0_PAGETABLE                       LE_TGT_CACHE(0)
 #define LE_TC_1_LLC                             LE_TGT_CACHE(1)
 
 /* LNCFCMOCS L3-value fields. */

@@ -225,7 +225,7 @@ static const char *decode_throttle_reasons(uint32_t reasons)
 
 	/* GT0_PERF_LIMIT_REASONS bits (from xe_gt_throttle_sysfs.c) */
 	if (reasons & (1u << 0)) {
-		n += snprintf(buf + n, sizeof(buf) - n, "%sPROCHOT", n ? "," : "");
+		n += snprintf(buf + n, sizeof(buf) - n, "PROCHOT");
 	}
 	if (reasons & (1u << 1)) {
 		n += snprintf(buf + n, sizeof(buf) - n, "%sTHERMAL", n ? "," : "");

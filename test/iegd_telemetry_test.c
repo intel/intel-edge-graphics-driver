@@ -195,7 +195,7 @@ static const char *decode_throttle(uint32_t reasons)
 
 	buf[0] = '\0';
 	if (reasons & (1u << 0)) {
-		pos += snprintf(buf + pos, sizeof(buf) - pos, "%sPROCHOT", pos ? "," : "");
+		pos += snprintf(buf + pos, sizeof(buf) - pos, "PROCHOT");
 	}
 	if (reasons & (1u << 1)) {
 		pos += snprintf(buf + pos, sizeof(buf) - pos, "%sTHERMAL", pos ? "," : "");
@@ -379,7 +379,8 @@ static int load_emit_render(int fd, struct load_gpuvm *bb, struct load_gpuvm *sr
 									  .format = SURFACEFORMAT_B8G8R8A8_UNORM,
 									  .tiling = TILEMODE_LINEAR,
 									  .mocs_index = 0,
-									  .gpu_addr = src->gpu_addr};
+									  .gpu_addr = src->gpu_addr,
+									  .cached = 1};
 	struct render_surface dst_surf = src_surf;
 	struct render_rect rect = {.x = 0, .y = 0, .w = LOAD_WIDTH, .h = LOAD_HEIGHT};
 	uint32_t *ptr = mmap(NULL, bb->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)bb->handle);

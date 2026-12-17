@@ -195,14 +195,16 @@ struct g2h_fence
  * @g2h_wq:             wait queue; iegd_ct_send_recv() sleeps here awaiting G2H
  * @g2h_worker:         work item queued by the GuC IRQ handler to drain the G2H ring
  * @sched_done_ctx_id:  last ctx_id for which a SCHED_CONTEXT_MODE_DONE G2H
- *                      event was received; -1 if none pending.  Written by
- *                      ct_dispatch_g2h() and read by
+ *                      event for a DISABLE was received; -1 if none pending.
+ *                      Written by ct_dispatch_g2h() and read by
  *                      iegd_ct_wait_for_sched_done().  Callers must reset
  *                      this to -1 before sending SCHED_CONTEXT_MODE_SET
  *                      DISABLE to avoid matching a stale event.
- *                      NOTE: only one concurrent DISABLE/wait is supported;
- *                      concurrent destroys on the same device may observe a
- *                      spurious 200 ms timeout (safe but slow).
+ *                      NOTE: only one concurrent DISABLE/wait is supported
+ *                      (destroy serialises on sched_done_lock, the hangcheck
+ *                      stop path does not); a second waiter can have its
+ *                      event overwritten and time out after 2 s, which
+ *                      requests a GT reset.
  */
 struct iegd_ct
 {

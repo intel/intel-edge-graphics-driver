@@ -81,15 +81,16 @@ enum iegd_display_proto
 
 /*
  * Supported port and pipe limits.
- * This driver provides register mappings/support for PTL/WCL ports A (0)
- * through TC2 (3) only; higher port indices are intentionally
- * unsupported here to avoid aliasing/mismatched register use.  The Tiger Lake
- * backend supports ports 0-2 only and rejects port 3 in its power, output and
- * PHY code.
+ * This is a global cap; each platform's num_ddi_ports says how many ports it
+ * really has, and the platform backends reject the rest.  PTL/WCL support
+ * ports A (0) through TC2 (3) only.  The Tiger Lake backend supports ports
+ * 0-2 and, with IEGD_ENABLE_TGL_DKL, the Dekel PHY ports 3 and 4.
+ * Higher port indices are intentionally unsupported to avoid
+ * aliasing/mismatched register use.
  * PTL has 4 pipes (A-D); pipe indices 0-3 are all valid.  WCL implements pipes
  * A-C only, which is not enforced here.
  */
-#define IEGD_MAX_PORT 3U
+#define IEGD_MAX_PORT 4U
 #define IEGD_MAX_PIPE 3U
 
 /**

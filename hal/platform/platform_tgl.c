@@ -46,8 +46,8 @@ static const struct iegd_guc_fw_info iegd_guc_fw_info_tgl = {
 const struct iegd_platform_desc iegd_platform_desc_tgl = {
 	.platform = IEGD_PLATFORM_TGL,
 	.name = "Tiger Lake",
-	.num_ddi_ports = 3,		  // Combo PHY DDI-A/B/C only
-	.dbuf_size_blocks = 1024, // DBUF S0 only
+	.num_ddi_ports = IEGD_ENABLE_TGL_DKL ? 5 : 3, // Combo DDI-A/B/C, plus DDI 3 and 4 (Dekel PHY) when enabled
+	.dbuf_size_blocks = 1024,					  // DBUF S0 only
 	.caps = IEGD_CAPS_TGL,
 
 	.gmbus_map_ops = &iegd_gmbus_map_tgl_ops,

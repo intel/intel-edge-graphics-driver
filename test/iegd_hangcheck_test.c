@@ -1514,7 +1514,6 @@ static int test_wedge_recovery(void)
 	int eq_id = -1;
 	struct iegd_gpuvm *bb = NULL;
 	struct iegd_gpuvm *target = NULL;
-	uint32_t *verify = NULL;
 	uint32_t gpuvm_handles[2];
 	int ret = -1;
 	int result = -1;
@@ -1573,51 +1572,9 @@ static int test_wedge_recovery(void)
 
 	/* Wait for the in-kernel recovery worker to clear the wedge. */
 	printf("  Waiting up to 15s for in-kernel recovery (GT reset + re-init)...\n");
-	for (i = 0; i < 15; i++) {
+	for (i = 0; i < 15 && !recovered; i++) {
 		te_sleep(1);
-
-		eq_id = create_exec_queue(fd, IEGD_ENGINE_CLASS_BLITTER);
-		if (eq_id < 0) {
-			continue;
-		}
-
-		bb = alloc_gpuvm(fd, 4096);
-		target = alloc_gpuvm(fd, 4096);
-		if (!bb || !target || fill_bb_store_dword(fd, bb, target, MAGIC_VALUE) != 0) {
-			goto retry_cleanup;
-		}
-
-		gpuvm_handles[0] = bb->handle;
-		gpuvm_handles[1] = target->handle;
-		/* Use sync submission so the GPU has actually written MAGIC_VALUE
-		 * before we read back the result — exec_batch() is fire-and-forget
-		 * and would race with the mmap check below. */
-		ret = exec_batch_sync(fd, eq_id, bb, gpuvm_handles, 2, 2ULL * 1000 * 1000 * 1000);
-		if (ret == 0) {
-			verify = mmap_gpuvm(fd, target);
-			if (verify && verify[0] == MAGIC_VALUE) {
-				recovered = 1;
-			}
-			if (verify) {
-				munmap(verify, target->size);
-			}
-		}
-
-	retry_cleanup:
-		if (target) {
-			free_gpuvm(fd, target);
-			target = NULL;
-		}
-		if (bb) {
-			free_gpuvm(fd, bb);
-			bb = NULL;
-		}
-		destroy_exec_queue(fd, eq_id);
-		eq_id = -1;
-
-		if (recovered) {
-			break;
-		}
+		recovered = submit_verify_one(fd, MAGIC_VALUE);
 	}
 
 	TEST_ASSERT(recovered, "device recovered in place and GPU executed again");

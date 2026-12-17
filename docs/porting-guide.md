@@ -3,7 +3,7 @@
 
 # IEGD Driver — RTOS Porting & Certification Guide
 
-**Document revision:** `bf2cb4bbf58887d199c829cd9120a50783d8c69a` (2026-11-23)
+**Document revision:** `cf8d638847e7f6eab0656f04b501c36b4d1828d9` (2026-12-12)
 
 > This document is stamped against a specific git commit hash. When the
 > driver source is updated, this document must be revised and re-stamped
@@ -58,7 +58,7 @@ matched by this driver build. The driver currently targets Intel
 
 | Platform | PCI Vendor | Notes |
 |---|---|---|
-| Tiger Lake (TGL) | 0x8086 | Gen12 combo PHY, ports A–C (0–2); rendering when enabled in the build |
+| Tiger Lake (TGL) | 0x8086 | Gen12 combo PHY, ports A–C (0–2); optional Dekel PHY on ports 3 and 4 (fixed connection, DP only; `IEGD_ENABLE_TGL_DKL`); the combo PHY is itself optional (`IEGD_ENABLE_TGL_COMBO`); rendering when enabled in the build |
 | Panther Lake (PTL) | 0x8086 | Port A = C10 PHY; ports B, TC1, TC2 = C20 PHY |
 | Wildcat Lake (WCL) | 0x8086 | Ports A, B = C10 PHY; ports TC1, TC2 = C20 PHY |
 
@@ -275,7 +275,7 @@ Key subsystems:
 |---|---|
 | `device.c` | Top-level device init/deinit; dispatches forcewake and PAT through `device_ops` |
 | `device_platform.h`, `device_ptl.c`, `device_tgl.c` | Per-platform device ops: forcewake, PAT (Xe2 table on the PTL/WCL main and media GTs; Gen12 table on the TGL main GT), flat-CCS probe, MOCS capability, display-only flag |
-| `mocs.c`, `mocs.h`, `mocs_platform.h`, `mocs_ptl.c`, `mocs_tgl.c` | MOCS (Memory Object Control State) programming and the per-platform tables (`struct iegd_mocs_ops`): Xe2 writes its table into `GLOBAL_MOCS` per GT; Gen12 writes 64 entries into `GLOBAL_MOCS` and the `LNCFCMOCS` L3 bank on the main GT |
+| `mocs.c`, `mocs.h`, `mocs_platform.h`, `mocs_ptl.c`, `mocs_tgl.c` | MOCS (Memory Object Control State) programming and the per-platform tables (`struct iegd_mocs_ops`): Xe2 writes its table into `GLOBAL_MOCS` per GT; Gen12 writes 64 entries into `GLOBAL_MOCS` and the `LNCFCMOCS` L3 bank on the main GT. On TGL, entries 0 and 1 are programmed uncached, because the display engine does not see the LLC and a scanout surface that leaves the MOCS field at 0, or selects entry 1, would otherwise be scanned out stale; the other undefined entries are filled with entry 2 (write-back), and entry 3 is uncached |
 | `registers.c` | MMIO read/write/poll primitives |
 | `interrupt.c` | Common interrupt code: MSI install/uninstall, display (vblank/underrun) dispatch `display_irq_handler()`, display IRQ reset/postinstall, pipe vblank enable/disable, GT/GuC IRQ reset |
 | `interrupt_platform.h`, `interrupt_ptl.c`, `interrupt_tgl.c` | Platform top-level ISR, reset, and postinstall (`struct iegd_interrupt_ops`) |
@@ -297,7 +297,9 @@ Key subsystems:
 | `display/init.c`, `display/pipe.c`, `display/dp.c`, `display/hdmi.c`, `display/fb.c`, `display/edid.c`, `display/info.c`, `display/gmbus_map_<platform>.c` | Display subsystem (including per-platform DDC/GMBUS pin maps) |
 | `display/output.c`, `display/output_platform.h`, `display/output_ptl.c`, `display/output_tgl.c` | Per-platform output ops: CDCLK, TRANS_DDI_FUNC_CTL, DDI buffer enable/disable, pipe misc/runtime controls, watermark levels |
 | `display/dp_platform.h`, `display/dp_ptl.c`, `display/dp_tgl.c` | Per-platform DP AUX backend: register layout, transaction control and timeout, AUX power sequencing (TGL requests AUX power before DDI IO) |
-| `display/phy.c`, `display/phy_platform.h`, `display/phy_ptl.c`, `display/phy_tgl.c` | PHY dispatcher; PTL/WCL C10/C20 over the CX0 message bus, TGL Gen12 combo PHY with DPLL0/1 allocation and Combo PHY compensation (`phy_pre_init`) |
+| `display/phy.c`, `display/phy_platform.h`, `display/phy_ptl.c`, `display/phy_tgl.c` | PHY dispatcher; PTL/WCL C10/C20 over the CX0 message bus, TGL dispatches each port to the combo or the Dekel PHY |
+| `display/combo_tgl.c` | Optional (`IEGD_ENABLE_TGL_COMBO`) TGL Gen12 combo PHY (DDI-A–C): DPLL0/1 allocation, PHY compensation (`phy_pre_init`), DP signal levels |
+| `display/dkl_tgl.c`, `display/tc_tgl.c`, `display/tgl_phy.h` | Optional (`IEGD_ENABLE_TGL_DKL`) TGL Dekel PHY support: PLL, clock routing and DP signal levels (`dkl_tgl.c`); FIA PHY-ownership and lane-count handshake (`tc_tgl.c`); shared declarations and disabled-build stubs (`tgl_phy.h`) |
 | `display/power.c`, `display/power_platform.h`, `display/power_ptl.c`, `display/power_tgl.c` | Power-well dispatcher; PTL/WCL PW_1 request, PW_2/PW_A–D and DBUF S0–S3, TGL PCH reset handshake, PW1–PW5, DDI IO A–C, DC-state disable, DBUF S0 |
 | `regs/cmn_*.h`, `regs/ptl_*.h`, `regs/tgl_*.h` | Register definitions; the `cmn_*` headers hold the shared definitions and include the platform-specific `ptl_*`/`tgl_*` headers by `IEGD_ENABLE_PTL`/`IEGD_ENABLE_TGL` |
 | `wopcm.c` | WOPCM layout computation |
@@ -691,15 +693,28 @@ enum iegd_display_proto {
 };
 ```
 
-Ports 0–3 and pipes 0–3 are valid. `IEGD_MAX_PORT = 3`, `IEGD_MAX_PIPE = 3`.
+Ports 0–4 and pipes 0–3 are valid. `IEGD_MAX_PORT = 4`, `IEGD_MAX_PIPE = 3`. The cap is global:
+each platform's `num_ddi_ports` is the real limit (PTL/WCL 4, TGL 3, or 5 with `IEGD_ENABLE_TGL_DKL`),
+and the teardown paths bound their port loops by it, so PTL/WCL never touch port 4.
 WCL implements only pipes 0–2; the driver bounds-checks against
 `IEGD_MAX_PIPE` only, so integrators must not configure pipe 3 on WCL.
-TGL implements only ports 0–2 (combo DDI-A–C): port 3 passes the
+With `IEGD_ENABLE_TGL_DKL` disabled, TGL implements only ports 0–2 (combo DDI-A–C): ports 3 and 4 pass the
 `IEGD_MAX_PORT` check but `display_hw_init()` then fails with `-EINVAL`, so the
 output is skipped (or, in legacy mode, the driver loads without a display).
-The TGL backend drives only the combo-PHY ports and has no Type-C/TCSS support;
-nothing rejects `IEGD_PROTO_DP_USBC` on TGL (it is driven as DP on the combo
-port), so configure TGL outputs as HDMI or DP.
+With `IEGD_ENABLE_TGL_DKL` (default on; run on one board, DDI 4 only) ports 3
+and 4 are driven through the Dekel (DKL) PHY. This is not Type-C support. It covers only a
+DDI wired as a fixed connection to a plain DisplayPort connector (a
+"legacy"/dedicated-external port in VBT terms): DisplayPort only (HDMI is
+rejected with `-EOPNOTSUPP`), no hot-plug mode switching, no DP-alt or
+Thunderbolt-alt, no USB and no lane reversal. The driver asks PCODE to block TC-cold
+(`TGL_PCODE_TCCOLD`, the same mailbox request i915 uses) while it holds a Dekel
+PHY, so it does not depend on firmware having done so. If the PHY still reads
+all-ones the bring-up fails with `-EIO` instead of touching the Dekel registers. Only ports 3 and 4 are reachable because `IEGD_MAX_PORT` is 4.
+Without the option the TGL backend drives only the combo-PHY ports. The combo PHY is
+optional too (`IEGD_ENABLE_TGL_COMBO`); a Tiger Lake build needs at least one of the two,
+and the Dekel PHY requires DisplayPort. Nothing rejects
+`IEGD_PROTO_DP_USBC` on TGL (it is driven as DP on the combo port), so
+configure TGL outputs as HDMI or DP.
 
 Protocol availability is build-configurable through `IEGD_ENABLE_HDMI` and
 `IEGD_ENABLE_DP` (see Section 13.4). At least one display protocol must be
@@ -1438,13 +1453,28 @@ removal has started). The worker performs steps 1–5 under the queue's
 1. Sets minimum preemption timeout to 1 µs to force the context off the engine
 2. Sends `XE_GUC_ACTION_SCHED_CONTEXT_MODE_SET` (DISABLE) via CT and waits for
    the ACK (this is an early ACK — the context is not yet fully quiesced)
-3. Waits for the async `SCHED_CONTEXT_MODE_DONE` G2H notification (up to 2 s);
+3. Waits for the async `SCHED_CONTEXT_MODE_DONE` G2H notification for that DISABLE (up to
+   2 s; the DONE an enable gets has runnable state 1 and is ignored, as in xe's
+   `handle_sched_done()`);
    DEREGISTER must not be sent until this event arrives
 4. Sends `XE_GUC_ACTION_DEREGISTER_CONTEXT` via CT
 5. Waits ~10 ms before releasing the GuC context ID, allowing GuC to finish
   asynchronous DEREGISTER processing after the ACK
 6. Frees the context ID and GuC context bookkeeping
 7. Releases the LRC buffer
+
+Once step 3 confirms the context is off the GPU, any job on the queue that has
+not completed (a hung job, or one preempted at the 1 µs timeout and never to be
+resumed) has its fence cancelled with `-ECANCELED`, so its cleanup runs and it
+releases the queue, file and GPUVM references it holds. Hangcheck does not watch
+a banned queue, so without this the job would keep those references, and the
+memory behind them, until the module is reloaded. If the disable times out, a GT
+reset is requested instead and the recovery path cancels the fences of banned
+queues once the GPU is idle; a GuC context-reset notification for a banned queue
+cancels them too. Closing a file whose queue still has a job in flight disables
+the context the same way, synchronously in `release()`: each such queue can take
+up to 640 ms plus 2 s, so a client that exits with many stuck queues is slow to
+exit. The windows this does not close are listed in Section 15.7.
 
 The `exec_queue_id` stays reserved (banned) in the per-file IDR until that
 final release, so it is not reused while jobs from the old queue are still in
@@ -1652,7 +1682,7 @@ active scanout:
 
 ```
 display/power.c   — power-well dispatcher → power_ptl.c (PW_1, PW_2/PW_A–D, DBUF S0–S3) / power_tgl.c (PW1–PW5, DDI IO, DBUF S0)
-display/phy.c     — PHY dispatcher → phy_ptl.c (C10/C20 via CX0) / phy_tgl.c (Gen12 combo PHY, DPLL0/1)
+display/phy.c     — PHY dispatcher → phy_ptl.c (C10/C20 via CX0) / phy_tgl.c → combo_tgl.c (Gen12 combo PHY, DPLL0/1) / dkl_tgl.c (Dekel PHY)
 display/output.c  — output dispatcher → output_ptl.c / output_tgl.c (CDCLK, TRANS_DDI_FUNC_CTL, DDI buffer, pipe misc/runtime, tiling)
 display/dp.c      — DisplayPort link training (AUX channel, DPCD negotiation, retry/fallback)
 display/dp_ptl.c, dp_tgl.c — per-platform DP AUX backends (register layout, timing, AUX power)
@@ -2090,6 +2120,9 @@ iegd_pci_remove()
   14. Clear drvdata and free `struct iegd_device`
 ```
 
+The sequence assumes that no client has the device open when it runs; see
+Section 15.7.
+
 ### 11.3 Power Management
 
 The driver does not explicitly call PCI power-state transition APIs during
@@ -2411,6 +2444,7 @@ test/
     │   ├── gpuvm_address_api.c       — canonical GPU virtual addresses across ALLOC/IMPORT/BIND_GPUVM
     │   ├── exec_queue_create_api.c   — EXEC_QUEUE_CREATE API contract
     │   ├── exec_queue_destroy_api.c  — EXEC_QUEUE_DESTROY API contract
+    │   ├── exec_queue_destroy_stress.c — concurrent create/submit/destroy from 16 threads; fails on any step failure or a GT reset (full suite only)
     │   ├── exec_batchbuffer_api.c    — EXEC_BATCHBUFFER API contract
     │   ├── page_flip_api.c           — PAGE_FLIP API contract
     │   ├── wait_page_flip_api.c      — WAIT_PAGE_FLIP API contract
@@ -2515,6 +2549,7 @@ safety-critical evaluation:
 | `get_info_api` | GET_INFO contract validation |
 | `alloc_gpuvm_api` / `free_gpuvm_api` / `import_gpuvm_api` | GPUVM API contract and parameter validation |
 | `exec_queue_create_api` / `exec_queue_destroy_api` / `exec_batchbuffer_api` | Exec queue and submission IOCTL contract checks, including in-fence timeout handling (`-ETIME` by default, `IEGD_EXEC_NOERROR_ON_FENCE_TIMEOUT`) and unknown-flag rejection |
+| `exec_queue_destroy_stress` | 16 threads, each with its own fd, repeat create, submit, wait and destroy 100 times; fails if a step fails or the GT reset count from `GET_TELEMETRY` rose (guards the single-slot `SCHED_CONTEXT_MODE_DONE` wait of Section 6.1; skips without telemetry) |
 | `core_exec_queue` | Exec queue lifecycle per engine class and cleanup on fd teardown |
 | `page_flip_api` / `wait_page_flip_api` | PAGE_FLIP / WAIT_PAGE_FLIP argument validation, bounded wait, scanout functional check, and per-pipe concurrent async flips with same-pipe `-EBUSY` |
 | `gpuvm_address_api` | Canonical GPU virtual addresses returned by ALLOC_GPUVM/IMPORT_GPUVM round-trip through BIND_GPUVM, and malformed high address bits are rejected with `EINVAL` (3 subtests) |
@@ -2581,7 +2616,7 @@ Known non-deterministic behaviours:
 | Async page-flip completion | `ial/iegd_page_flip_async.c` | Per-pipe vblank wait bounded at ~50 ms; cross-pipe concurrency depends on the OAL workqueue (Section 4.13) |
 | MMIO poll loops | `registers.c` | All polls have explicit timeout parameters |
 | Memory allocation latency | `oal_zalloc`, `oal_malloc_array` (per submission) | Mitigate by using bounded, pre-allocated memory pools sized during system integration |
-| Display PHY/PLL and power-well bring-up | `display/phy_ptl.c`, `display/phy_tgl.c`, `display/power*.c` | Bounded `oal_udelay` busy-waits and timed register polls |
+| Display PHY/PLL and power-well bring-up | `display/phy_ptl.c`, `display/combo_tgl.c`, `display/dkl_tgl.c`, `display/power*.c` | Bounded `oal_udelay` busy-waits and timed register polls |
 | DP AUX transaction | `display/dp.c`, `display/dp_<platform>.c` | SEND_BUSY poll bounded at 10 ms (`aux_transaction_timeout_us`), past the 1.6 ms (PTL) / 4 ms (TGL) hardware reply timer; a timeout is returned to the caller |
 | GT forcewake acquisition / GGTT TLB flush | `device_<platform>.c`, `ggtt.c` | Busy-poll bounded at 50 ms (forcewake ACK) and ~100 µs (Xe2 invalidation); runs on page flip and DPT bind only when a GGTT flush is pending; failure returns `-ETIMEDOUT` |
 
@@ -2596,7 +2631,11 @@ Static analysis is executed in CI/CD and the results are captured as pipeline
 artifacts (not committed to git):
 
 - **clang-tidy** — run via CI jobs
-- **Coverity** — run via CI jobs with project-specific integration
+- **Coverity** — run via CI jobs with project-specific integration. In addition,
+  an informational `coverity/new-issues` check on each PR compares the PR's
+  Coverity snapshot with the `dev` baseline and annotates the issues the PR adds
+  (`tools/pr-check/coverity_check.py`). It never blocks a merge and is off unless
+  the repository variable `COVERITY_PR_CHECK` is `on`.
 
 PR gating runs through `tools/pr-check/pr-check.sh` (registered as a CI runner
 in `test/runner-list.txt`), which performs four checks: every commit builds; no
@@ -2650,6 +2689,86 @@ certification program.
 - Functional testing has been performed with IOMMU both enabled and disabled.
   A formal platform-level analysis of IOMMU impact (isolation, fault
   containment, and performance) is not included in this document.
+
+### 15.7 Environmental Assumptions and Optional Hardening
+
+The driver is meant for closed systems that run a fixed, tested software stack:
+no untrusted code, no external input, and no removal of the GPU. It therefore
+leaves out protections whose only trigger is a client behaviour or event that
+such a system rules out. Every line of code in a certified system has a cost, so
+each omission is listed here as an assumption: what the integration must
+guarantee, what happens if it does not, and the shape of a mitigation with a
+rough size. A port, or a use of the driver in a different system, should check
+each assumption against its own software stack and add the mitigation for any
+that does not hold. Names are the Linux driver's; the mitigations apply to any
+OS that has the same hazard.
+
+**The GPU is never removed while a client has it open.**
+*If violated* (a PCI unbind or hot-unplug with a client connected), open files,
+queues, in-flight jobs and async workers still hold a plain pointer to
+`struct iegd_device`, which `iegd_pci_remove()` tears down and frees, so they
+then use freed memory, including a destroyed mutex and the buffer accounting
+counters. *Mitigation* (about 100 lines, plus OAL support for a completion, a
+reference-counted lifetime object and parenting the character device to it):
+count each per-file state at open and refuse new opens once removal has begun;
+make removal wait until every per-file state has been freed, including those
+kept alive by queues, jobs and workers; free the device structure only when the
+OS no longer references objects embedded in it (on Linux, a lifetime object that
+the cdev holds a reference on, which also covers an `open()` already in flight).
+A client that never closes then keeps the removal pending instead of crashing
+it. A port whose OS cannot unbind or unload a driver has nothing to add.
+
+**The number of exec queues created per power cycle is bounded.**
+A single-LRC GuC context ID is never returned to the allocator: from GuC 70.54.0
+the GuC keeps per-ID scheduler state across DEREGISTER and REGISTER, and handing
+a released ID back out gave the new context an unfair head start that starved a
+co-scheduled context. The pool holds 61 439 IDs per module load. *If violated*,
+`EXEC_QUEUE_CREATE` fails for every client once it is used up and stays failing
+until the module is reloaded; a client that created and destroyed queues in a
+loop used the pool up in about a minute. To check the assumption, count the
+queues the stack creates over its longest operating period and show the count is
+well below the pool; queues created at start-up and kept are fine, a queue per
+frame or per request is not. *Mitigation* (about 30 lines and 122 KB of RAM):
+keep released IDs in a FIFO ring, prefer never-used IDs, and reuse the least
+recently released ID only once all of them have been handed out. FIFO order only
+delays reuse. It does not clear the GuC's per-ID state, which has not been
+confirmed with the GuC firmware team, and nothing drains the GuC-to-host event
+ring before an ID is reused, so a notification still in flight for the old owner
+could resolve to the new queue.
+
+**A queue is not torn down with work in flight at the same moment as another
+fault.** Section 6.1 describes how a hung job on a destroyed or closed queue is
+cancelled. The following windows remain, and each needs a client that destroys a
+queue with a job in flight, or a submission racing its own queue's destroy, in
+the same instant as a fault or reset:
+
+- A submission from another thread that has passed its ban check while its queue
+  is destroyed can arm its fence after the cancel. That job's fence is never
+  signalled and the job leaks as before. Mitigation: take `submit_lock` before
+  cancelling, which waits for such a submission to finish arming its fence.
+- A GuC reset or fault notification is handled by a per-queue worker. If an
+  unrelated GT reset has replayed the queue before the worker runs, the late
+  notification can ban a live job or cancel its fence while the GPU still uses
+  its buffers. Mitigation: record the GT reset count when the notification is
+  queued, drop it in the worker if the count has moved, and repeat the check
+  under `submit_lock`.
+- A CAT error or engine failure on a queue the client has already destroyed
+  cancels its fences but does not request a GT reset, as the same fault on a
+  live queue does. Mitigation: carry a hardware-fault flag from the G2H handler
+  to the worker and request the reset for a banned queue when it is set.
+- If the SCHED_DISABLE message cannot be sent while a job is still pending, no
+  reset is requested and the fence is not cancelled. Mitigation: request a GT
+  reset in that case, judging "pending" from the last seqno handed out against
+  every lane of the queue.
+- A job the hardware has finished but the IRQ worker has not yet retired is
+  cancelled with `-ECANCELED` if its queue is destroyed at that moment, so a
+  concurrent `WAIT_SEQNO` fails for a job that succeeded. Mitigation: signal the
+  fence without an error when the hardware seqno has been reached, on a
+  single-LRC queue only, since on a parallel job the first lane finishing says
+  nothing about the others.
+
+Together these mitigations are about 90 lines and change the recovery state
+machine, so a port that adds them should repeat its hang and recovery tests.
 
 ---
 

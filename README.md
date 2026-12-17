@@ -35,8 +35,9 @@ KDIR=/path/to/kernel/headers make -j$(nproc)
 The driver features (platforms, DP, HDMI, EDID, rendering, sysfs controls) are
 selected with Kconfig. The first build generates `.config` from `defconfig`
 using the kernel's `scripts/kconfig/conf` tool from `KDIR`; if that tool is not
-available, seed the configuration manually with `cp defconfig .config`. To
-change the configuration:
+available, seed the configuration manually with `cp defconfig .config`. A `.config` made by
+an older checkout can lack newer options; `make olddefconfig` adds them with
+their defaults. To change the configuration:
 
 ```bash
 make menuconfig   # interactive configuration

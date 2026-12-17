@@ -191,7 +191,7 @@ void iegd_ct_arm_sched_done_capture(struct iegd_device *dev);
  * @dev:    the iegd device
  * @ctx_id: GuC context ID that was disabled
  *
- * Spin-polls the G2H ring (up to 200 ms) for the async SCHED_CONTEXT_MODE_DONE
+ * Spin-polls the G2H ring (up to 2 s) for the async SCHED_CONTEXT_MODE_DONE
  * event that GuC sends after fully quiescing a disabled context.
  * iegd_ct_arm_sched_done_capture() must be called before the DISABLE send.
  *

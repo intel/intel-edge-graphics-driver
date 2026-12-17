@@ -286,7 +286,8 @@ static int parse_clock_mhz(const char **str, const char *end, u32 *khz)
 		}
 	}
 
-	if (integral > U32_MAX / 1000) {
+	/* integral * 1000 + fractional must fit in a u32 (fractional is below 1000) */
+	if (integral > (U32_MAX - fractional) / 1000) {
 		return -ERANGE;
 	}
 	*khz = ((integral * 1000) + fractional);

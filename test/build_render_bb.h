@@ -39,12 +39,13 @@ struct render_surface
 	uint32_t stride; /* bytes  (pitch) */
 	uint32_t format; /* HW surface format (SURFACEFORMAT_*) */
 	uint32_t tiling; /* 0=linear, 2=X, 3=Y/Yf/Ys, 1=Tile64 */
-	uint32_t mocs_index;
+	uint32_t mocs_index;		 /* Xe2 MOCS; Gen12 picks its entry from .cached instead */
 	uint64_t gpu_addr;			 /* GPU virtual address of the GPUVM */
 	uint32_t compression_format; /* UNIFIED_COMPRESSION_FORMAT for DW12;
 									0 if surface is not backed by a COMP_EN PAT entry.
 									Ignored by HW unless the underlying PPGTT PAT has
 									COMP_EN=1. */
+	uint32_t cached;			 /* Gen12: private buffer (not scanout, not shared across processes) */
 };
 
 struct render_rect
@@ -340,6 +341,19 @@ static int g_bb_gen12;
 
 static inline void bb_set_gen12(int gen12) { g_bb_gen12 = gen12; }
 
+/* Gen12 MOCS field values (table index << 1). Gen12 cannot defer to the PAT and the display engine does not
+ * see the LLC, so only private buffers take the cached entry; scanout and shared buffers stay uncached. */
+#define GEN12_MOCS_UC (3u << 1)
+#define GEN12_MOCS_WB (2u << 1)
+
+static inline uint32_t bb_surface_mocs(const struct render_surface *surf)
+{
+	if (g_bb_gen12) {
+		return surf->cached ? GEN12_MOCS_WB : GEN12_MOCS_UC;
+	}
+	return surf->mocs_index & 0x1fu;
+}
+
 /* Rect topology */
 #define _3DPRIM_RECTLIST 0x0F
 
@@ -611,6 +625,9 @@ static BB_UNUSED int build_primitive_start(struct primitive_ctx *ctx, uint32_t *
 		uint32_t s = ctx->si;
 		uint32_t fmt = SURFACEFORMAT_B8G8R8A8_UNORM;
 		batch[s + 0] = ((uint32_t)SURFACE_2D << 29) | (fmt << 18) | (1u << 16) | (1u << 14) | (fb_tiling << 12);
+		if (g_bb_gen12) {
+			batch[s + 1] = GEN12_MOCS_UC << 24; /* target is a scanout or Prism shared buffer */
+		}
 		batch[s + 2] = ((fb_h - 1) << 16) | (fb_w - 1);
 		batch[s + 3] = fb_stride - 1;
 		if (fb_tiling == TILEMODE_TILE64) {
@@ -1374,7 +1391,7 @@ static BB_UNUSED int build_blit_start(struct blit_ctx *ctx, uint32_t *batch, uin
 		uint32_t fmt = dst->format;
 		batch[s + 0] =
 			((uint32_t)SURFACE_2D << 29) | (fmt << 18) | (1u << 16) | (1u << 14) | ((uint32_t)dst->tiling << 12);
-		batch[s + 1] = ((uint32_t)dst->mocs_index & 0x1fu) << 24;
+		batch[s + 1] = bb_surface_mocs(dst) << 24;
 		batch[s + 2] = ((dst->height - 1) << 16) | (dst->width - 1);
 		batch[s + 3] = dst->stride - 1;
 		if (dst->tiling == TILEMODE_TILE64) {
@@ -1834,7 +1851,7 @@ static BB_UNUSED int build_blit(struct blit_ctx *ctx, const struct blit_op *op)
 		uint32_t fmt = src->format;
 		batch[s + 0] =
 			((uint32_t)SURFACE_2D << 29) | (fmt << 18) | (1u << 16) | (1u << 14) | ((uint32_t)src->tiling << 12);
-		batch[s + 1] = ((uint32_t)src->mocs_index & 0x1fu) << 24;
+		batch[s + 1] = bb_surface_mocs(src) << 24;
 		batch[s + 2] = ((src->height - 1) << 16) | (src->width - 1);
 		batch[s + 3] = src->stride - 1;
 		if (src->tiling == TILEMODE_TILE64) {
@@ -2165,15 +2182,15 @@ static BB_UNUSED int build_copy(struct copy_ctx *ctx, const struct copy_op *op)
 	uint32_t dst_pitch = dst_tl ? (dst->stride / 4) : dst->stride;
 	uint32_t src_pitch = src_tl ? (src->stride / 4) : src->stride;
 
-	/* DW1: type_y flags (Xe2 Tile4 addressing; not present on Gen12) + color
-	 * depth + MOCS + dst pitch */
+	/* DW1: color depth + dst pitch; Xe2 adds the type_y flags (Tile4 addressing) and a MOCS field. Gen12 has
+	 * no MOCS field here: the blitter takes it from BLIT_CCTL. */
 	uint32_t dw1 = 0;
 	if (!g_bb_gen12) {
 		dw1 |= XY_FAST_COPY_BLT_D1_SRC_TYPE_Y; /* Xe2 only */
 		dw1 |= XY_FAST_COPY_BLT_D1_DST_TYPE_Y; /* Xe2 only */
+		dw1 |= XY_FAST_COPY_BLT_MOCS(dst->mocs_index);
 	}
-	dw1 |= XY_FAST_COPY_BLT_DEPTH_32;	   /* 32 bpp */
-	dw1 |= XY_FAST_COPY_BLT_MOCS(dst->mocs_index);
+	dw1 |= XY_FAST_COPY_BLT_DEPTH_32; /* 32 bpp */
 	dw1 |= dst_pitch; /* dst pitch (dwords for tiled) */
 	batch[ci++] = dw1;
 
@@ -2190,8 +2207,8 @@ static BB_UNUSED int build_copy(struct copy_ctx *ctx, const struct copy_op *op)
 	/* DW6: src x1, y1 */
 	batch[ci++] = (sr->y << 16) | sr->x;
 
-	/* DW7: src pitch (dwords for tiled) + MOCS */
-	batch[ci++] = XY_FAST_COPY_BLT_MOCS(src->mocs_index) | src_pitch;
+	/* DW7: src pitch (dwords for tiled) + MOCS (Xe2 only) */
+	batch[ci++] = (g_bb_gen12 ? 0u : XY_FAST_COPY_BLT_MOCS(src->mocs_index)) | src_pitch;
 
 	/* DW8-9: src GPU address (lo/hi) */
 	batch[ci++] = (uint32_t)(src->gpu_addr & 0xFFFFFFFFu);

@@ -435,9 +435,10 @@ static int load_bg_image(struct prism_monitor *ps, const char *exe_path)
 		.stride = stride,
 		.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 		.tiling = g_prism_tilemode,
-		.mocs_index = 2, /* IG_PAT: defer to PAT (WB, or WB+COMP_EN when promoted) */
+		.mocs_index = 2, /* Xe2 MOCS value; unused on Gen12 */
 		.gpu_addr = alloc.gpu_addr,
 		.compression_format = bg_compression,
+		.cached = 1,
 	};
 	ps->bg_loaded = 1;
 
@@ -502,6 +503,7 @@ static int load_digits_image(struct prism_monitor *ps, const char *exe_path)
 		.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 		.tiling = g_prism_tex_tilemode,
 		.gpu_addr = alloc.gpu_addr,
+		.cached = 1,
 	};
 	ps->digits_loaded = 1;
 
@@ -1072,7 +1074,7 @@ static int init_framebuffers(struct prism_monitor *ps)
 		.stride = disp.stride,
 		.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 		.tiling = iegd_tiling_to_tilemode(disp.tiling),
-		.mocs_index = 2, /* IG_PAT: defer to PAT (WC, or WC+COMP_EN when scanout is compressed) */
+		.mocs_index = 2, /* Xe2 MOCS value; unused on Gen12 */
 		.compression_format = scanout_compressed ? CMF_R8_G8_B8_A8 : 0u,
 		.gpu_addr = ps->scanout_gpu_addrs[1],
 	};
@@ -1334,7 +1336,9 @@ static int kbhit(void)
 	ch = getchar();
 
 	tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
-	fcntl(STDIN_FILENO, F_SETFL, oldf);
+	if (fcntl(STDIN_FILENO, F_SETFL, oldf) < 0) {
+		perror("fcntl(F_SETFL)");
+	}
 
 	return (ch != EOF) ? ch : 0;
 }
@@ -1595,7 +1599,7 @@ static int compose_frame_output(struct prism_monitor *ps, uint32_t *frame_cnt, u
 				.stride = src_stride,
 				.format = snap->buf_format,
 				.tiling = iegd_tiling_to_tilemode(snap->buf_tiling),
-				.mocs_index = 2, /* IG_PAT: defer to PAT */
+				.mocs_index = 2, /* Xe2 MOCS value; unused on Gen12 */
 				.gpu_addr = snap->gpu_addrs[idx],
 				.compression_format = snap->buf_compression_format,
 			};
@@ -1681,7 +1685,7 @@ static int compose_frame_output(struct prism_monitor *ps, uint32_t *frame_cnt, u
 				.stride = src_stride,
 				.format = snap->buf_format,
 				.tiling = iegd_tiling_to_tilemode(snap->buf_tiling),
-				.mocs_index = 2, /* IG_PAT: defer to PAT */
+				.mocs_index = 2, /* Xe2 MOCS value; unused on Gen12 */
 				.gpu_addr = snap->gpu_addrs[idx],
 				.compression_format = snap->buf_compression_format,
 			};
@@ -1834,13 +1838,19 @@ static void *monitor_loop(void *arg)
 				ts.tv_sec++;
 				ts.tv_nsec -= 1000000000L;
 			}
-			pthread_cond_timedwait(&ps->cond, &ps->mutex, &ts);
+			/* Re-check the predicate with the lock held so a spurious wakeup
+			 * does not end the wait early; the absolute deadline bounds it. */
+			while (!g_stop && !has_any_displayable(ps) && !ps->bg_pending) {
+				if (pthread_cond_timedwait(&ps->cond, &ps->mutex, &ts) != 0) {
+					break;
+				}
+			}
 		}
 
-		int skip_compose = g_stop || (!has_any_displayable(ps) && !ps->bg_pending);
+		int skip_compose = !has_any_displayable(ps) && !ps->bg_pending;
 		pthread_mutex_unlock(&ps->mutex);
 
-		if (!skip_compose) {
+		if (!skip_compose && !g_stop) {
 			if (compose_frame_output(ps, &ps->frame_cnt, &frames_since_fps) < 0) {
 				/* Fatal: stop every worker so main can tear down and fail. */
 				ps->failed = 1;

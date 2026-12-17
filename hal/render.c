@@ -169,6 +169,16 @@ void iegd_render_file_priv_close(struct iegd_file_private *iegd_priv)
 			break;
 		}
 		if (!destroy_work_queued) {
+			/*
+			 * A job in flight holds its own queue reference, so dropping ours would leave the GuC context
+			 * enabled.  If that job has hung, hangcheck no longer watches this banned queue.  Disable the
+			 * context now: that preempts or resets the job and cancels its fences, so its cleanup runs.
+			 */
+			if (oal_atomic_read(&q->inflight_jobs) > 0) {
+				oal_mutex_lock(&q->submit_lock);
+				iegd_guc_exec_context_disable(q);
+				oal_mutex_unlock(&q->submit_lock);
+			}
 			iegd_exec_queue_destroy(q);
 		}
 		id = 0;

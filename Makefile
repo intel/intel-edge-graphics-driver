@@ -101,7 +101,7 @@ endif
 # Load Kconfig configuration if present
 -include $(IEGD_KCONFIG_CONFIG)
 
-IEGD_FEATURES := HDMI DP SYSFS EDID RENDER PTL TGL OPENGL_FEATURES
+IEGD_FEATURES := HDMI DP SYSFS EDID RENDER PTL TGL TGL_DKL TGL_COMBO OPENGL_FEATURES
 
 ifneq ($(wildcard $(IEGD_KCONFIG_CONFIG)),)
 # The configuration is authoritative.  An IEGD_ENABLE_* value from the command
@@ -142,6 +142,8 @@ override IEGD_ENABLE_EDID := $(if $(filter y,$(CONFIG_IEGD_ENABLE_EDID)),1,0)
 override IEGD_ENABLE_RENDER := $(if $(filter y,$(CONFIG_IEGD_ENABLE_RENDER)),1,0)
 override IEGD_ENABLE_PTL := $(if $(filter y,$(CONFIG_IEGD_ENABLE_PTL)),1,0)
 override IEGD_ENABLE_TGL := $(if $(filter y,$(CONFIG_IEGD_ENABLE_TGL)),1,0)
+override IEGD_ENABLE_TGL_DKL := $(if $(filter y,$(CONFIG_IEGD_ENABLE_TGL_DKL)),1,0)
+override IEGD_ENABLE_TGL_COMBO := $(if $(filter y,$(CONFIG_IEGD_ENABLE_TGL_COMBO)),1,0)
 override IEGD_ENABLE_OPENGL_FEATURES := $(if $(filter y,$(CONFIG_IEGD_ENABLE_OPENGL_FEATURES)),1,0)
 else
 IEGD_ENABLE_HDMI ?= 1
@@ -151,6 +153,8 @@ IEGD_ENABLE_EDID ?= 1
 IEGD_ENABLE_RENDER ?= 1
 IEGD_ENABLE_PTL ?= 1
 IEGD_ENABLE_TGL ?= 1
+IEGD_ENABLE_TGL_DKL ?= 1
+IEGD_ENABLE_TGL_COMBO ?= 1
 IEGD_ENABLE_OPENGL_FEATURES ?= 1
 endif
 
@@ -161,6 +165,11 @@ endif
 
 ifeq ($(IEGD_ENABLE_PTL)$(IEGD_ENABLE_TGL),00)
 $(error At least one platform must be enabled)
+endif
+
+ifeq ($(IEGD_ENABLE_TGL)$(IEGD_ENABLE_TGL_COMBO)$(IEGD_ENABLE_TGL_DKL),100)
+$(error Tiger Lake needs at least one of IEGD_ENABLE_TGL_COMBO or IEGD_ENABLE_TGL_DKL. \
+A configuration made before IEGD_ENABLE_TGL_COMBO existed lacks it: run "make olddefconfig" to add it)
 endif
 endif
 
@@ -183,6 +192,15 @@ endif
 
 ifeq ($(IEGD_ENABLE_TGL),0)
 HAL_SRCS := $(filter-out $(TGL_SRCS),$(HAL_SRCS))
+endif
+
+# Tiger Lake combo and Dekel PHY support; their sources also match TGL_SRCS above.
+ifeq ($(IEGD_ENABLE_TGL_COMBO),0)
+HAL_SRCS := $(filter-out hal/display/combo_tgl.c,$(HAL_SRCS))
+endif
+
+ifeq ($(IEGD_ENABLE_TGL_DKL),0)
+HAL_SRCS := $(filter-out hal/display/dkl_tgl.c hal/display/tc_tgl.c,$(HAL_SRCS))
 endif
 
 ifeq ($(IEGD_ENABLE_DP),0)
@@ -239,6 +257,8 @@ ccflags-y += -DIEGD_ENABLE_EDID=$(IEGD_ENABLE_EDID)
 ccflags-y += -DIEGD_ENABLE_RENDER=$(IEGD_ENABLE_RENDER)
 ccflags-y += -DIEGD_ENABLE_PTL=$(IEGD_ENABLE_PTL)
 ccflags-y += -DIEGD_ENABLE_TGL=$(IEGD_ENABLE_TGL)
+ccflags-y += -DIEGD_ENABLE_TGL_DKL=$(IEGD_ENABLE_TGL_DKL)
+ccflags-y += -DIEGD_ENABLE_TGL_COMBO=$(IEGD_ENABLE_TGL_COMBO)
 ccflags-y += -DIEGD_ENABLE_OPENGL_FEATURES=$(IEGD_ENABLE_OPENGL_FEATURES)
 
 # Enhanced compiler flags for stricter checking (kernel-appropriate)

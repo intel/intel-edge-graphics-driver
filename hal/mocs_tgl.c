@@ -12,9 +12,10 @@
 #include "regs/tgl_gt_regs.h"
 
 /*
- * Gen12/TGL MOCS table — faithful copy of xe's gen12_mocs_desc (Bspec).
+ * Gen12/TGL MOCS table — xe's gen12_mocs_desc (Bspec) plus entries 0 and 1
+ * programmed as i915's tgl_mocs_table does (uncached).
  * Control values go to GLOBAL_MOCS (0x4000), L3 values to LNCFCMOCS (0xb020).
- * Undefined indices (0, 1, 16, 17, 24-47, 52-59) are programmed with the
+ * Undefined indices (16, 17, 24-47, 52-59) are programmed with the
  * workhorse entry 2 (WB), matching xe's unused_entries_index. Entry 3 (UC) is
  * what RING_CMD_CCTL selects for command-streamer reads and writes.
  */
@@ -28,6 +29,9 @@ struct gen12_mocs_entry
 #define MOCS_ENT(idx, ctrl, l3cc) [idx] = {.control = (ctrl), .l3 = (l3cc), .used = 1}
 
 static const struct gen12_mocs_entry gen12_mocs_table[GEN12_NUM_MOCS_ENTRIES] = {
+	/* i915's TGL value for 0/1: uncached, so default-MOCS scanout writes bypass the LLC. */
+	MOCS_ENT(0, LE_0_PAGETABLE | LE_TC_0_PAGETABLE, L3_1_UC),
+	MOCS_ENT(1, LE_0_PAGETABLE | LE_TC_0_PAGETABLE, L3_1_UC),
 	MOCS_ENT(2, LE_3_WB | LE_TC_1_LLC | LE_LRUM(3), L3_3_WB),
 	MOCS_ENT(3, LE_1_UC | LE_TC_1_LLC, L3_1_UC),
 	MOCS_ENT(4, LE_1_UC | LE_TC_1_LLC, L3_3_WB),

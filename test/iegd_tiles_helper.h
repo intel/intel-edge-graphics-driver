@@ -250,6 +250,21 @@ static inline uint32_t compute_buf_size(uint32_t stride, uint32_t height, uint32
 
 /* ── Name helper ─────────────────────────────────────────────────────── */
 
+enum
+{
+	IEGD_TGL_HIZ_SURFACE_ALIGN_ROWS = 16,
+};
+
+static inline uint32_t compute_tgl_hiz_surface_qpitch(uint32_t depth_height)
+{
+	return (depth_height + IEGD_TGL_HIZ_SURFACE_ALIGN_ROWS - 1) & ~(IEGD_TGL_HIZ_SURFACE_ALIGN_ROWS - 1);
+}
+
+static inline uint32_t compute_tgl_hiz_allocation_height(uint32_t depth_height)
+{
+	return (depth_height + IEGD_TGL_HIZ_SURFACE_ALIGN_ROWS - 1) & ~(IEGD_TGL_HIZ_SURFACE_ALIGN_ROWS - 1);
+}
+
 static inline const char *tiling_name(uint32_t tiling)
 {
 	switch (tiling) {

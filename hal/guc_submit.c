@@ -524,6 +524,7 @@ int iegd_guc_exec_queue_stop(struct iegd_exec_queue *q)
 void iegd_guc_exec_context_disable(struct iegd_exec_queue *q)
 {
 	u32 action[3] = {0};
+	bool quiesced = false;
 	int ret = 0;
 
 	/*
@@ -630,9 +631,21 @@ void iegd_guc_exec_context_disable(struct iegd_exec_queue *q)
 				if (iegd_ct_wait_for_sched_done(q->dev, q->gctx->ctx_id) < 0) {
 					ERR("GuC: SCHED_CONTEXT_MODE_DONE timeout for guc_id=%u — GT reset\n", q->gctx->ctx_id);
 					iegd_hangcheck_request_gt_reset(q->dev, "SCHED_DONE timeout on destroy");
+				} else {
+					quiesced = true;
 				}
 			}
 			oal_mutex_unlock(&q->dev->ct.sched_done_lock);
+
+			/*
+			 * The context is off the GPU, so a job on it that has not completed (it hung, or was preempted)
+			 * can never signal its fence.  The queue is banned, so hangcheck no longer watches it: cancel the
+			 * fences, or the job keeps its queue, file and GPUVM references for the life of the module.  If
+			 * the disable timed out, a GT reset was requested and iegd_guc_replay_inflight() cancels them.
+			 */
+			if (quiesced) {
+				iegd_hw_fence_cancel_ctx(&q->lrc[0].fence_ctx, -ECANCELED);
+			}
 		}
 
 		/* Deregister context from GuC */
@@ -1521,7 +1534,19 @@ int iegd_guc_replay_inflight(struct iegd_device *dev)
 		}
 
 		if (exec_queue_killed_or_banned_or_wedged(q)) {
-			oal_mutex_unlock(&dev->guc.submission_state.guc_id_lock);
+			/*
+			 * A banned queue is never replayed, and the reset has stopped its job, so that job's fence can
+			 * never signal.  Cancel it (idempotent if hangcheck already did) so the job releases its
+			 * references.  Take a queue reference and drop guc_id_lock first: cancelling can drop the last
+			 * reference, whose release path takes guc_id_lock.
+			 */
+			if (exec_queue_banned(q) && oal_kref_get_unless_zero(&q->refcount)) {
+				oal_mutex_unlock(&dev->guc.submission_state.guc_id_lock);
+				iegd_hw_fence_cancel_ctx(&q->lrc[0].fence_ctx, -ECANCELED);
+				iegd_exec_queue_put(q);
+			} else {
+				oal_mutex_unlock(&dev->guc.submission_state.guc_id_lock);
+			}
 			id++;
 			continue;
 		}

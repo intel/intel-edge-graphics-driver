@@ -515,6 +515,17 @@ static void cea_parse_data_blocks(const u8 *raw, u8 dtd_start, struct iegd_cea_b
 		return; /* no data block collection present */
 	}
 
+	/*
+	 * dtd_start is sink-supplied (raw[2], up to 0xFF).  The block is only
+	 * EDID_LENGTH bytes, so treat anything beyond its last byte as "data
+	 * blocks run to the end of the block"; otherwise the payload bound below
+	 * would be checked against an offset outside the buffer and the block
+	 * parsers could read past it.
+	 */
+	if (dtd_start > (u8)(EDID_LENGTH - 1U)) {
+		dtd_start = (u8)(EDID_LENGTH - 1U);
+	}
+
 	while (off < dtd_start) {
 		/* Guard: a header byte must still be within the region */
 		if (off >= (u8)(EDID_LENGTH - 1U)) {

@@ -19,13 +19,14 @@ config IEGD_ENABLE_PTL
 	  Build the Panther Lake and Wildcat Lake platform descriptors, display
 	  and GT backends, and GMBUS pin mappings, and register their PCI IDs.
 	  WCL shares the PTL code, so the two cannot be selected separately.
+	  GPU rendering is available when IEGD_ENABLE_RENDER is enabled.
 	  Without this option the driver does not bind to Panther Lake or
 	  Wildcat Lake hardware.
 
 config IEGD_ENABLE_TGL
 	bool "Intel Tiger Lake (TGL) platform code"
 	# iegd-require-one-of: IEGD_ENABLE_PTL
-	# iegd-prune: hal/device_tgl.c hal/display/dp_tgl.c hal/display/gmbus_map_tgl.c hal/display/output_tgl.c hal/display/phy_tgl.c hal/display/power_tgl.c hal/ggtt_tgl.c hal/guc_pc_tgl.c hal/interrupt_tgl.c hal/lrc_tgl.c hal/mocs_tgl.c hal/platform/platform_tgl.c hal/ppgtt_tgl.c hal/regs/tgl_display_regs.h hal/regs/tgl_gmbus_regs.h hal/regs/tgl_gt_regs.h hal/regs/tgl_irq_regs.h
+	# iegd-prune: hal/device_tgl.c hal/display/dp_tgl.c hal/display/gmbus_map_tgl.c hal/display/output_tgl.c hal/display/combo_tgl.c hal/display/phy_tgl.c hal/display/power_tgl.c hal/display/tgl_phy.h hal/ggtt_tgl.c hal/guc_pc_tgl.c hal/interrupt_tgl.c hal/lrc_tgl.c hal/mocs_tgl.c hal/platform/platform_tgl.c hal/ppgtt_tgl.c hal/regs/tgl_display_regs.h hal/regs/tgl_gmbus_regs.h hal/regs/tgl_gt_regs.h hal/regs/tgl_irq_regs.h
 	default y
 	help
 	  Build Tiger Lake support: the platform descriptor, the Tiger Lake
@@ -33,14 +34,46 @@ config IEGD_ENABLE_TGL
 	  Tiger Lake backends (device initialization, GGTT, interrupts,
 	  display output/PHY/power, and the GMBUS pin mapping).
 
-	  GPU rendering, GuC support, and GT sysfs controls are available on
-	  Tiger Lake when IEGD_ENABLE_RENDER is enabled. OpenGL user-space
-	  integration also requires IEGD_ENABLE_OPENGL_FEATURES. With rendering
-	  disabled, Tiger Lake builds are display-only. Without this option the
-	  driver does not bind to Tiger Lake hardware.
+	  GPU rendering is available on Tiger Lake when IEGD_ENABLE_RENDER is
+	  enabled, and needs iegd/tgl_guc_70.bin in the firmware search path.
+	  Tiger Lake has no flat-CCS compression. With rendering disabled,
+	  Tiger Lake builds are display-only. Without this option the driver
+	  does not bind to Tiger Lake hardware.
 
 	  At least one of this and Panther Lake / Wildcat Lake support must be
 	  enabled.
+
+config IEGD_ENABLE_TGL_DKL
+	bool "Tiger Lake Dekel PHY (DDI 3 and 4), DisplayPort only"
+	# iegd-prune: hal/display/dkl_tgl.c hal/display/tc_tgl.c
+	depends on IEGD_ENABLE_TGL && IEGD_ENABLE_DP
+	default y
+	help
+	  Drive DDI 3 and DDI 4 (indexes 3 and 4) on Tiger Lake through the
+	  Dekel PHY, for boards that wire one of them straight to a DisplayPort
+	  connector. Without this option only the combo PHY ports DDI-A to
+	  DDI-C (indexes 0 to 2) are available.
+
+	  This is not Type-C support: it is a fixed DisplayPort connection
+	  only. There is no hot-plug mode switching, DP-alt or
+	  Thunderbolt-alt, USB or HDMI; the driver only takes ownership of the
+	  PHY and keeps it out of TC-cold while it is in use. HDMI needs the
+	  combo PHY. It has been run on one board, on DDI 4 only.
+
+# A Tiger Lake build needs at least one PHY.  Like HDMI with DP, the combo PHY's
+# prompt appears only while the Dekel PHY is enabled, and is forced on otherwise.
+config IEGD_ENABLE_TGL_COMBO
+	bool "Tiger Lake combo PHY (DDI-A to DDI-C)" if IEGD_ENABLE_TGL_DKL
+	# iegd-prune: hal/display/combo_tgl.c
+	default y
+	help
+	  Drive DDI-A, DDI-B and DDI-C (indexes 0 to 2) on Tiger Lake through
+	  the combo PHY: DisplayPort and HDMI, with the DPLL selection and PHY
+	  compensation they need.
+
+	  At least one of this and the Tiger Lake Dekel PHY must be enabled, so
+	  it can be switched off only while the Dekel PHY is on. It has no effect
+	  without Tiger Lake support.
 
 endmenu
 
@@ -83,13 +116,13 @@ config IEGD_ENABLE_RENDER
 	# iegd-prune: hal/exec_queue.c hal/guc.c hal/guc_ct.c hal/guc_pc.c hal/guc_pc_platform.h hal/guc_pc_ptl.c hal/guc_pc_tgl.c hal/guc_submit.c hal/gt_irq.c hal/hangcheck.c hal/hw_engine.c hal/hw_fence.c hal/lrc.c hal/lrc_platform.h hal/lrc_ptl.c hal/lrc_tgl.c hal/mocs.c hal/mocs_platform.h hal/mocs_ptl.c hal/mocs_tgl.c hal/ppgtt.c hal/ppgtt_platform.h hal/ppgtt_ptl.c hal/ppgtt_tgl.c hal/render.c hal/render_buffer.c hal/render_buffer.h hal/ring_ops.c hal/telemetry.c hal/wopcm.c hal/pmu/pmu_engines.c ial/iegd_ioctl_render.c
 	default y
 	help
-	  Enable GPU command submission, GuC firmware, engine scheduling,
-	  telemetry, PMU, and GT controls.
+	  Enable GPU command submission, GuC firmware loading, engine
+	  scheduling, telemetry and PMU on PTL/WCL and Tiger Lake.
 	  When disabled, produces a lightweight display-only driver.
 
 config IEGD_ENABLE_OPENGL_FEATURES
 	bool "OpenGL and asynchronous page flip features"
-	# iegd-prune: hal/buffer_bind.c hal/exec_queue_seqno.c hal/guc_fence_wait.c
+	# iegd-prune: hal/buffer_bind.c hal/exec_queue_seqno.c hal/guc_fence_wait.c ial/iegd_page_flip_async.c
 	default y
 	depends on IEGD_ENABLE_RENDER
 	help
@@ -106,7 +139,8 @@ config IEGD_ENABLE_SYSFS
 	default y
 	depends on IEGD_ENABLE_RENDER
 	help
-	  Enable runtime sysfs tuning and diagnostic nodes under /sys/class/drm.
+	  Enable runtime GT frequency, power and throttle-reason tuning and
+	  diagnostic nodes under /sys/class/iegd/iegd/gt_freq/.
 	  The sysfs nodes expose GT/GuC state, so they are only available when
 	  rendering is enabled; display-only builds drop them entirely.
 

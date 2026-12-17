@@ -9,6 +9,7 @@ import_gpuvm_api
 gpuvm_address_api
 exec_queue_create_api
 exec_queue_destroy_api
+exec_queue_destroy_stress
 exec_batchbuffer_api
 core_module_load
 core_exec_queue
@@ -32,6 +33,9 @@ configurator
 [full-only]
 # core_module_load
 core_module_load@subtest_10_many_reload                          # stress
+
+# exec_queue_destroy_stress
+exec_queue_destroy_stress@subtest_01_concurrent_create_submit_destroy  # stress
 
 # display_initialization
 display_initialization@subtest_02_loadtime_proto_bringup       # run and checked by configurator KernelInitTests

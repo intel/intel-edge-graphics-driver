@@ -571,9 +571,9 @@ class HttpApiTests(unittest.TestCase):
             self.assertEqual(status, 200)
             keys = {c["key"] for c in components}
             self.assertEqual(
-                keys, {"ptl", "tgl", "hdmi", "dp", "edid", "render", "opengl_features", "sysfs"}
+                keys, {"ptl", "tgl", "tgl_dkl", "tgl_combo", "hdmi", "dp", "edid", "render", "opengl_features", "sysfs"}
             )
-            # All components must ship enabled by default (customer's baseline bundle).
+            # All components ship enabled by default (customer's baseline bundle).
             defaults = {c["key"]: c["default"] for c in components}
             self.assertEqual(defaults, {key: True for key in keys})
 
@@ -809,6 +809,8 @@ class BundleTests(BundleMixin, unittest.TestCase):
         on_display = {
             "IEGD_ENABLE_PTL": True,
             "IEGD_ENABLE_TGL": True,
+            "IEGD_ENABLE_TGL_DKL": True,
+            "IEGD_ENABLE_TGL_COMBO": True,
             "IEGD_ENABLE_HDMI": True,
             "IEGD_ENABLE_DP": True,
             "IEGD_ENABLE_EDID": True,
@@ -819,7 +821,7 @@ class BundleTests(BundleMixin, unittest.TestCase):
         expected = {
             "both": {**on_display},
             "dp_only": {**on_display, "IEGD_ENABLE_HDMI": False},
-            "hdmi_only": {**on_display, "IEGD_ENABLE_DP": False},
+            "hdmi_only": {**on_display, "IEGD_ENABLE_DP": False, "IEGD_ENABLE_TGL_DKL": False},
             "edid_disabled": {**on_display, "IEGD_ENABLE_EDID": False},
             "display_only": {
                 **on_display,
@@ -828,7 +830,7 @@ class BundleTests(BundleMixin, unittest.TestCase):
                 "IEGD_ENABLE_SYSFS": False,
             },
             "tgl_only": {**on_display, "IEGD_ENABLE_PTL": False},
-            "ptl_only": {**on_display, "IEGD_ENABLE_TGL": False},
+            "ptl_only": {**on_display, "IEGD_ENABLE_TGL": False, "IEGD_ENABLE_TGL_DKL": False},
         }
         for name, want in expected.items():
             bundle = self.bundles[name]

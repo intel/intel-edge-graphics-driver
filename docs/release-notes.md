@@ -9,16 +9,17 @@ This alpha release provides an open-source reference Linux graphics driver for
 customer porting, integration study, and early evaluation. It is intended as a
 source snapshot, not as a historical changelog.
 
-## What's New Since Alpha 1
+## What's New Since Alpha 2
 
-- **Added:** Tiger Lake (TGL) iGPU support, including display and render.
-- **Added:** Multi-display support.
-- **Added:** Kconfig-based build with per-platform selection.
-- **Changed:** The userspace API (`cmn/iegd_ioctl.h`) is not compatible with
-  Alpha 1: buffer ioctls are renamed to `*_GPUVM`, `SET_MODE` is removed, and
-  display and exec behavior changed. See `docs/porting-guide.md`.
-- **Fixed:** Display bring-up robustness and static-analysis findings.
-- **Improved:** Test coverage.
+- **Added:** TGL Dekel PHY support for fixed-connection DisplayPort on DDI 3
+  and 4.
+- **Fixed:** TGL rendering corruption (first-frame corruption at startup, and a
+  flickering bar in the 3D cube demo).
+- **Fixed:** Exec-queue teardown under concurrent load no longer triggers GT
+  resets, and a hung job's resources are released when its queue is destroyed
+  or closed.
+- **Fixed:** Hardened parsing of display sink data (EDID, `monitor.conf`) and
+  static-analysis findings.
 
 ## Supported Capabilities
 
@@ -47,13 +48,8 @@ source snapshot, not as a historical changelog.
 - Performance, power management, suspend/resume, and error recovery behavior may
   be incomplete or platform-dependent.
 - Security and robustness validation is ongoing.
-- TGL: minor rendering corruption has been observed in the 3D cube demo, which
-  is the only demo that uses a depth buffer.
-- TGL: rendering on a dual-display system with both HDMI and DisplayPort has not
-  yet been tested.
-- The parallel-submission stress test (`iegd_parallel_submit_test`) can fail at
-  higher load (for example, 16 threads and 100 iterations). It passes at the
-  default settings. This has been seen on all platforms.
+- TGL: rendering on a dual-display system with both HDMI and DisplayPort has
+  had only basic testing.
 
 ## Release Artifacts
 

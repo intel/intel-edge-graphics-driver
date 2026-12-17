@@ -24,7 +24,9 @@ MODULE_PARM_DESC(height, "Display height in pixels (0=auto-detect from EDID, def
 
 u32 iegd_port = 1;
 module_param_named(port, iegd_port, uint, 0444);
-MODULE_PARM_DESC(port, "DDI port number (0=DDI-A, 1=DDI-B, ...; 0-3 on PTL/WCL, 0-2 on TGL, default: 1)");
+MODULE_PARM_DESC(
+	port,
+	"DDI port number (0=DDI-A, 1=DDI-B, ...; 0-3 on PTL/WCL, 0-2 on TGL, 0-4 with TGL Dekel PHY support, default: 1)");
 
 u32 iegd_pipe = 0;
 module_param_named(pipe, iegd_pipe, uint, 0444);

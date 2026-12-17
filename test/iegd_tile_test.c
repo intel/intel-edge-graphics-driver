@@ -304,11 +304,11 @@ static int run_tile_test_for_display(int fd, const char *disp_name, size_t stage
 	int display_denied = 0;
 	struct local_fb_info fb;
 
-	if (disp_name && disp_name[0] != '\0') {
-		snprintf(g_target_display, sizeof(g_target_display), "%s", disp_name);
-	} else {
-		g_target_display[0] = '\0';
+	if (!disp_name) {
+		disp_name = "";
 	}
+
+	snprintf(g_target_display, sizeof(g_target_display), "%s", disp_name);
 
 	/* ════════════════════════════════════════════════════════════════
 	 * Step 1: CPU access — fill backbuffer with color blocks directly
@@ -410,8 +410,9 @@ static int run_tile_test_for_display(int fd, const char *disp_name, size_t stage
 			.stride = src_stride,
 			.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 			.tiling = iegd_tiling_to_tilemode(tt->tiling),
-			.mocs_index = 2, /* IG_PAT: defer to PAT (matches xe/Mesa) */
+			.mocs_index = 2, /* Xe2 MOCS value (matches Mesa); unused on Gen12 */
 			.gpu_addr = src_alloc.gpu_addr,
+			.cached = 1,
 		};
 		struct render_surface dst_surf = {
 			.width = dst_fb.width,
@@ -561,7 +562,10 @@ int main(int argc, char *argv[])
 		}
 		if (ret == 0) {
 			printf("Stage complete on all displays. Check for corruption. Press Enter to continue...\n");
-			getchar();
+			if (getchar() == EOF && ferror(stdin)) {
+				perror("getchar");
+				ret = -1;
+			}
 		}
 	}
 

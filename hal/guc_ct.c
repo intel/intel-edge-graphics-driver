@@ -931,30 +931,25 @@ static void ct_handle_event(struct iegd_ct *ct, u32 hxg_hdr, const u32 *payload,
 
 	case XE_GUC_ACTION_SCHED_CONTEXT_MODE_DONE:
 		/*
-		 * GuC notifies us that a SCHED_CONTEXT_MODE_SET completed.
-		 * Capture the ctx_id so iegd_ct_wait_for_sched_done() can
-		 * unblock the exec-queue stop/disable path.
+		 * GuC acknowledges every SCHED_CONTEXT_MODE_SET, enable and
+		 * disable alike.  payload[1] is the runnable state the context
+		 * was set to: 1 for the enable sent on submit (nothing
+		 * waits for it), 0 for a disable.  Only a disable may release
+		 * iegd_ct_wait_for_sched_done(): an enable done for another
+		 * context would overwrite the slot a destroy is waiting on.
 		 *
-		 * status=0  — context cleanly quiesced at a safe boundary
-		 * status!=0 — context was forcibly preempted (e.g. via a 1µs
-		 *             preemption timeout set by set_min_preemption_timeout
-		 *             before DISABLE).  This is expected behaviour for
-		 *             normal context teardown when the context was still
-		 *             executing; it is NOT an error.
+		 * Like xe's handle_sched_done(), treat 1 as the enable and any
+		 * other value as a disable, so a disable done is never dropped.
 		 */
 		if (payload_len >= 1) {
 			u32 done_ctx_id = payload[0];
-			u32 status = (payload_len >= 2) ? payload[1] : 0;
+			u32 runnable_state = (payload_len >= 2) ? payload[1] : 0;
 
-			DBG("CT: SCHED_CONTEXT_MODE_DONE ctx_id=%u status=0x%x\n", done_ctx_id, status);
+			DBG("CT: SCHED_CONTEXT_MODE_DONE ctx_id=%u runnable_state=0x%x\n", done_ctx_id, runnable_state);
 
-			/*
-			 * Always signal regardless of status so
-			 * iegd_ct_wait_for_sched_done() unblocks promptly.
-			 * The hang-recovery caller checks the DEREGISTER result
-			 * to decide whether a GT reset is needed.
-			 */
-			oal_atomic_set(&ct->sched_done_ctx_id, (int)done_ctx_id);
+			if (runnable_state != 1) {
+				oal_atomic_set(&ct->sched_done_ctx_id, (int)done_ctx_id);
+			}
 		}
 		break;
 
@@ -1298,10 +1293,8 @@ void iegd_ct_arm_sched_done_capture(struct iegd_device *dev) { oal_atomic_set(&d
  *
  * iegd_ct_arm_sched_done_capture() must be called before the DISABLE CT send.
  *
- * NOTE: only one concurrent DISABLE/wait is supported per device.  If two
- * exec queues are destroyed simultaneously the waiter for the first may
- * observe a spurious 2 s timeout (it will WARN once and continue; the
- * subsequent DEREGISTER is still sent and the context is eventually cleaned up).
+ * NOTE: only one concurrent DISABLE/wait is supported per device; see
+ * @sched_done_ctx_id in struct iegd_ct.
  *
  * Returns: 0 if the event was received, -ETIMEDOUT on timeout.
  */

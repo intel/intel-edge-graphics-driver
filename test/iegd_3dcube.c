@@ -59,6 +59,40 @@ static uint32_t g_cube_tex_tiling = IEGD_TILING_4;
 static uint32_t g_cube_tex_tilemode = TILEMODE_TILE64;
 static uint32_t g_cube_fb_req_tiling = IEGD_TILING_4;
 
+struct cube_depth_platform_ops
+{
+	uint32_t (*depth_tiling)(void);
+	uint32_t (*hiz_tiled_mode_bits)(void);
+	uint32_t (*hiz_qpitch)(uint32_t depth_height);
+	uint32_t (*hiz_alloc_height)(uint32_t depth_height);
+};
+
+static uint32_t cube_tgl_depth_tiling(void) { return IEGD_TILING_Y; }
+
+static uint32_t cube_xe2_depth_tiling(void) { return IEGD_TILING_4; }
+
+static uint32_t cube_tgl_hiz_tiled_mode_bits(void) { return 0; }
+
+static uint32_t cube_xe2_hiz_tiled_mode_bits(void) { return 3u << 22; }
+
+static uint32_t cube_xe2_hiz_height(uint32_t depth_height) { return 8u * ((depth_height + 31) / 32); }
+
+static const struct cube_depth_platform_ops cube_tgl_depth_ops = {
+	.depth_tiling = cube_tgl_depth_tiling,
+	.hiz_tiled_mode_bits = cube_tgl_hiz_tiled_mode_bits,
+	.hiz_qpitch = compute_tgl_hiz_surface_qpitch,
+	.hiz_alloc_height = compute_tgl_hiz_allocation_height,
+};
+
+static const struct cube_depth_platform_ops cube_xe2_depth_ops = {
+	.depth_tiling = cube_xe2_depth_tiling,
+	.hiz_tiled_mode_bits = cube_xe2_hiz_tiled_mode_bits,
+	.hiz_qpitch = cube_xe2_hiz_height,
+	.hiz_alloc_height = cube_xe2_hiz_height,
+};
+
+static const struct cube_depth_platform_ops *g_cube_depth_ops = &cube_xe2_depth_ops;
+
 /* ══════════════════════════════════════════════════════════════════════
  *  HW constants unique to 3D cube (PTL / Xe2)
  *
@@ -86,7 +120,7 @@ static uint32_t g_cube_fb_req_tiling = IEGD_TILING_4;
 #define GEN8_3DSTATE_PS_NONPERSPECTIVE_PIXEL_BARYCENTRIC (1u << 12)
 
 #define VB0_MOCS_SHIFT 16
-#define VB0_L3_BYPASS_DISABLE (1u << 20)
+#define VB0_L3_BYPASS_DISABLE (1u << 25)
 
 #define SURFACEFORMAT_R32G32B32_FLOAT 0x040
 #define SURFACEFORMAT_R32_FLOAT 0x0D8
@@ -640,6 +674,8 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 {
 	struct bb_ctx _c, *c = &_c;
 	int i = 0;
+	/* Gen12: the private textures, depth, HiZ and vertex buffers take the cached entry. */
+	uint32_t mocs_cached = g_bb_gen12 ? GEN12_MOCS_WB : 2u;
 	memset(c, 0, sizeof(*c));
 	memset(p, 0, sizeof(*p));
 	c->b = batch;
@@ -724,8 +760,10 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 		uint32_t s = c->si;
 		batch[s + 0] = ((uint32_t)SURFACE_2D << 29) | (SURFACEFORMAT_B8G8R8A8_UNORM << 18) | (1u << 16) | (1u << 14) |
 					   (fb_tiling << 12);
-		if (fb_compressed) {
-			batch[s + 1] = (2u << 24); /* MOCS 2 = IG_PAT (defer to PAT) */
+		if (g_bb_gen12) {
+			batch[s + 1] = GEN12_MOCS_UC << 24; /* RT is a scanout or Prism shared buffer */
+		} else if (fb_compressed) {
+			batch[s + 1] = (2u << 24); /* MOCS value 2 = Xe2 entry 1 */
 		}
 		batch[s + 2] = ((fh - 1) << 16) | (fw - 1);
 		batch[s + 3] = fs - 1;
@@ -747,8 +785,10 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 		uint32_t s = c->si;
 		batch[s + 0] = ((uint32_t)SURFACE_2D << 29) | (SURFACEFORMAT_B8G8R8A8_UNORM << 18) | (1u << 16) | (1u << 14) |
 					   (fb_tiling << 12);
-		if (fb_compressed) {
-			batch[s + 1] = (2u << 24); /* MOCS 2 = IG_PAT (defer to PAT) */
+		if (g_bb_gen12) {
+			batch[s + 1] = GEN12_MOCS_UC << 24; /* RT is a scanout or Prism shared buffer */
+		} else if (fb_compressed) {
+			batch[s + 1] = (2u << 24); /* MOCS value 2 = Xe2 entry 1 */
 		}
 		batch[s + 2] = ((fh - 1) << 16) | (fw - 1);
 		batch[s + 3] = fs - 1;
@@ -782,8 +822,8 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 							   (TILEMODE_TILE64 << 12) |						   /* Tile-4 */
 							   0x3Fu;											   /* Cube Face Enable (all) */
 			}
-			batch[s + 1] = (2u << 24) |										   /* MOCS=2 */
-						   ((textures[ti].height + 3) / 4);					   /* QPitch (height/VALIGN) */
+			batch[s + 1] = (mocs_cached << 24) |			/* MOCS */
+						   ((textures[ti].height + 3) / 4); /* QPitch (height/VALIGN) */
 			batch[s + 2] = ((textures[ti].height - 1) << 16) | (textures[ti].width - 1);
 			batch[s + 3] = textures[ti].stride - 1;
 			batch[s + 5] = (2u << 16) | (1u << 8); /* L1 Cache Control=2 (WB), Mip Tail Start LOD=1 */
@@ -1154,7 +1194,7 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 
 	/* Clear VB */
 	O(GEN4_3DSTATE_VERTEX_BUFFERS | (1 + 4 * 1 - 2));
-	O(GEN8_VB0_BUFFER_ADDR_MOD_EN | VB0_L3_BYPASS_DISABLE | (2u << VB0_MOCS_SHIFT) |
+	O(GEN8_VB0_BUFFER_ADDR_MOD_EN | VB0_L3_BYPASS_DISABLE | (mocs_cached << VB0_MOCS_SHIFT) |
 	  (CLEAR_VERTEX_SIZE << VB0_BUFFER_PITCH_SHIFT));
 	p->clear_vb_lo = c->ci;
 	O(0);
@@ -1184,7 +1224,7 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 
 	/* ═══ Depth buffer + HiZ for cube pass ═══ */
 	{
-		uint32_t depth_pitch = compute_stride(fw, IEGD_TILING_4); /* D24_UNORM_X8 = 4 bytes/pixel, Tile-4 */
+		uint32_t depth_pitch = compute_stride(fw, g_cube_depth_ops->depth_tiling()); /* D24_UNORM_X8 depth pitch */
 		uint32_t hiz_pitch = ((depth_pitch + 511) / 512) * 128;	  /* HiZ pitch formula */
 
 		/* Real depth buffer (8 DW) — with HiZ enabled */
@@ -1203,7 +1243,7 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 		/* DW4: Height[30:17] x Width[14:1] */
 		O(((fh - 1) << 17) | ((fw - 1) << 1));
 		/* DW5: MOCS */
-		O(0x00000002);
+		O(mocs_cached);
 		/* DW6: Tiled Mode = TILE4, Mip Tail Start LOD=1 */
 		/* DW6: Gen12 depth is implicitly Y-major (no tile field); Xe2 sets Tile4. */
 		O((g_bb_gen12 ? 0u : (3u << 30)) | (1u << 26));
@@ -1224,17 +1264,15 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 
 		/* Real HiZ buffer (5 DW) */
 		O(GEN8_3DSTATE_HIER_DEPTH_BUFFER | (5 - 2));
-		/* DW1: pitch, TILE4, MOCS=2 — field positions from reference 0x04c0037f */
-		O((3u << 22) |					 /* Tiled Mode = TILE4 (bits[23:22]) */
-		  (2u << 25) |					 /* MOCS = 2 (bits[27:25]) */
-		  ((hiz_pitch - 1) & 0x3FFFFu)); /* Surface Pitch (bits[17:0]) */
+		/* DW1: pitch, platform tiling, MOCS. */
+		O(g_cube_depth_ops->hiz_tiled_mode_bits() | (mocs_cached << 25) | ((hiz_pitch - 1) & 0x3FFFFu));
 		/* DW2-3: Surface Base Address (patched at runtime) */
 		p->hiz_ss2 = c->ci;
 		O(0);
 		p->hiz_ss3 = c->ci;
 		O(0);
-		/* DW4: QPitch = 8 * ceil(height/32) */
-		O(8u * ((fh + 31) / 32));
+		/* DW4: QPitch */
+		O(g_cube_depth_ops->hiz_qpitch(fh));
 	}
 
 	/* ═══ HiZ fast-clear (replaces CPU depth clear) ═══ */
@@ -1432,7 +1470,7 @@ static int build_template(uint32_t *batch, uint32_t bsz, uint32_t fw, uint32_t f
 
 	/* Cube VB: pitch=24 (R32G32B32_FLOAT pos 12B + R32G32_FLOAT uv 8B + R32_FLOAT faceIdx 4B) */
 	O(GEN4_3DSTATE_VERTEX_BUFFERS | (1 + 4 * 1 - 2));
-	O(GEN8_VB0_BUFFER_ADDR_MOD_EN | VB0_L3_BYPASS_DISABLE | (2u << VB0_MOCS_SHIFT) |
+	O(GEN8_VB0_BUFFER_ADDR_MOD_EN | VB0_L3_BYPASS_DISABLE | (mocs_cached << VB0_MOCS_SHIFT) |
 	  (CUBE_VERTEX_SIZE << VB0_BUFFER_PITCH_SHIFT));
 	p->cube_vb_lo = c->ci;
 	O(0);
@@ -1681,7 +1719,7 @@ static int cube_render_to(const struct cube_shared *sh, int eq_id, struct render
 				.stride = fb->stride,
 				.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 				.tiling = iegd_tiling_to_tilemode(fb->tiling),
-				.mocs_index = 2, /* IG_PAT: defer to PAT */
+				.mocs_index = 2, /* Xe2 MOCS value; unused on Gen12 */
 				.gpu_addr = fb->gpu_addr,
 				.compression_format = rdisp->fb_compressed ? CMF_R8_G8_B8_A8 : 0u,
 			};
@@ -1692,6 +1730,7 @@ static int cube_render_to(const struct cube_shared *sh, int eq_id, struct render
 				.format = SURFACEFORMAT_B8G8R8A8_UNORM,
 				.tiling = g_cube_tex_tilemode,
 				.gpu_addr = sh->digits_gpuvm->gpu,
+				.cached = 1,
 			};
 			struct blit_ctx bctx;
 			if (build_blit_start(&bctx, fm, fps_bb->gpu, fps_bb->size, &dst_surf) == 0 &&
@@ -1927,6 +1966,7 @@ int main(int argc, char *argv[])
 		uint32_t caps = iegd_caps_from_fd(fd);
 		if (plat == IEGD_TEST_PLATFORM_TGL) {
 			bb_set_gen12(1);
+			g_cube_depth_ops = &cube_tgl_depth_ops;
 			g_cube_tex_tiling = IEGD_TILING_Y;
 			g_cube_tex_tilemode = TILEMODE_YMAJOR;
 			g_cube_fb_req_tiling = IEGD_TILING_Y;
@@ -2157,11 +2197,12 @@ int main(int argc, char *argv[])
 
 	for (int d = 0; d < display_count; d++) {
 		struct render_display *rdisp = &displays[d];
-		uint32_t depth_pitch = compute_stride(rdisp->fbs[0].width, IEGD_TILING_4);
-		uint32_t depth_size = compute_buf_size(depth_pitch, rdisp->fbs[0].height, IEGD_TILING_4);
+		uint32_t depth_tiling = g_cube_depth_ops->depth_tiling();
+		uint32_t depth_pitch = compute_stride(rdisp->fbs[0].width, depth_tiling);
+		uint32_t depth_size = compute_buf_size(depth_pitch, rdisp->fbs[0].height, depth_tiling);
 		uint32_t hiz_pitch = ((depth_pitch + 511) / 512) * 128;
-		uint32_t hiz_qpitch = 8u * ((rdisp->fbs[0].height + 31) / 32);
-		uint32_t hiz_size = compute_buf_size(hiz_pitch, hiz_qpitch, IEGD_TILING_4);
+		uint32_t hiz_alloc_height = g_cube_depth_ops->hiz_alloc_height(rdisp->fbs[0].height);
+		uint32_t hiz_size = compute_buf_size(hiz_pitch, hiz_alloc_height, depth_tiling);
 		uint32_t fb_tiling = iegd_tiling_to_tilemode(rdisp->fbs[0].tiling);
 
 		rdisp->depth_gpuvm = alloc_gpuvm(fd, depth_size, IEGD_ALLOC_BIND);
